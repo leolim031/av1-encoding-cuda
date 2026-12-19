@@ -1,0 +1,9 @@
+/build/
+/work/
+/.venv/
+/testdata/*.y4m
+/third_party/libaom/
+__pycache__/
+*.pyc
+/.claude/
+/.projectboard.json

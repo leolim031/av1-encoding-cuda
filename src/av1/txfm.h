@@ -1,0 +1,248 @@
+// 2D transforms for square blocks. The inverse follows section 7.13.3 of the
+// AV1 specification bit for bit. The forward transform is the encoder's own
+// choice; it is built from the transposed 1D kernels with the scaling that
+// makes it the counterpart of the inverse.
+//
+// Coefficients are row-major: coef[i * tw + j] is vertical frequency i,
+// horizontal frequency j, with tw = min(width, 32). A 64x64 transform only
+// carries its top-left 32x32 coefficients.
+#pragma once
+#include "defs.h"
+
+namespace av1c {
+
+// Counts 1D butterfly outputs that break the conformance range of the
+// specification. Only compiled into the CPU reference when asked for.
+#if defined(AV1C_CHECK_TXFM_RANGE) && !defined(__CUDACC__)
+extern long long g_txfm_range_violations;
+#define AV1C_TXFM_RANGE(v, lo, hi) \
+  do { if ((v) < (lo) || (v) > (hi)) ++g_txfm_range_violations; } while (0)
+#else
+#define AV1C_TXFM_RANGE(v, lo, hi) ((void)0)
+#endif
+
+#include "av1c_txfm_gen.h"
+
+// Inverse ADST4, section 7.13.2.6.
+AV1C_HD void av1c_iadst4(int32_t* T, int r) {
+  (void)r;
+  const int32_t S1 = 1321, S2 = 2482, S3 = 3344, S4 = 3803;
+  int32_t s0 = S1 * T[0], s1 = S2 * T[0], s2 = S3 * T[1], s3 = S4 * T[2];
+  int32_t s4 = S1 * T[2], s5 = S2 * T[3], s6 = S4 * T[3];
+  int32_t b7 = T[0] - T[2] + T[3];
+  s0 = s0 + s3;
+  s1 = s1 - s4;
+  s3 = s2;
+  s2 = S3 * b7;
+  s0 = s0 + s5;
+  s1 = s1 - s6;
+  int32_t x0 = s0 + s3, x1 = s1 + s3, x2 = s2, x3 = s0 + s1 - s3;
+  T[0] = av1c_round2(x0, 12);
+  T[1] = av1c_round2(x1, 12);
+  T[2] = av1c_round2(x2, 12);
+  T[3] = av1c_round2(x3, 12);
+}
+
+// Transpose of the inverse ADST4.
+AV1C_HD void av1c_fadst4(int32_t* T) {
+  const int64_t S1 = 1321, S2 = 2482, S3 = 3344, S4 = 3803;
+  int64_t x0 = T[0], x1 = T[1], x2 = T[2], x3 = T[3];
+  T[0] = (int32_t)av1c_round2_64(S1 * x0 + S2 * x1 + S3 * x2 + S4 * x3, 12);
+  T[1] = (int32_t)av1c_round2_64(S3 * (x0 + x1 - x3), 12);
+  T[2] = (int32_t)av1c_round2_64(S4 * x0 - S1 * x1 - S3 * x2 + S2 * x3, 12);
+  T[3] = (int32_t)av1c_round2_64(S2 * x0 - S4 * x1 + S3 * x2 - S1 * x3, 12);
+}
+
+// Inverse 1D transform of length 1 << n. kind is TX_1D_DCT or TX_1D_ADST
+// (FLIPADST uses the ADST kernel; the flip is applied by the caller).
+AV1C_HD void av1c_inv_1d(int32_t* T, int n, int kind, int r) {
+  if (kind == TX_1D_DCT) {
+    switch (n) {
+      case 2: av1c_idct4(T, r); break;
+      case 3: av1c_idct8(T, r); break;
+      case 4: av1c_idct16(T, r); break;
+      case 5: av1c_idct32(T, r); break;
+      default: av1c_idct64(T, r); break;
+    }
+  } else {
+    switch (n) {
+      case 2: av1c_iadst4(T, r); break;
+      case 3: av1c_iadst8(T, r); break;
+      default: av1c_iadst16(T, r); break;
+    }
+  }
+}
+
+AV1C_HD void av1c_fwd_1d(int32_t* T, int n, int kind) {
+  if (kind == TX_1D_DCT) {
+    switch (n) {
+      case 2: av1c_fdct4(T); break;
+      case 3: av1c_fdct8(T); break;
+      case 4: av1c_fdct16(T); break;
+      case 5: av1c_fdct32(T); break;
+      default: av1c_fdct64(T); break;
+    }
+  } else {
+    switch (n) {
+      case 2: av1c_fadst4(T); break;
+      case 3: av1c_fadst8(T); break;
+      default: av1c_fadst16(T); break;
+    }
+  }
+}
+
+// Transform_Row_Shift for square sizes 4..64.
+AV1C_HD int av1c_row_shift(int n) { return n == 2 ? 0 : (n == 3 ? 1 : 2); }
+
+// Forward 2D transform of an N x N residual block (N = 1 << n).
+// resid: N rows of N samples. coef: tw rows of tw coefficients, tw = min(N, 32).
+// tmp: N rows of N int32 values. Each buffer has its own stride.
+AV1C_HD void av1c_fwd_txfm2d(const int16_t* resid, int rs, int32_t* coef, int cs, int32_t* tmp,
+                             int ts, int n, int tx_type) {
+  const int N = 1 << n;
+  const int tw = N > 32 ? 32 : N;
+  // Total scaling relative to the transposed kernels: 4x4 +2, 8x8 +1, 16x16 0,
+  // 32x32 -2, 64x64 -4 bits, split so that intermediates keep precision.
+  const int pre = n == 6 ? 0 : 2;
+  const int mid = n == 2 ? 0 : (n == 3 ? 1 : (n == 4 ? 2 : (n == 5 ? 4 : 2)));
+  const int post = n == 6 ? 2 : 0;
+  const int ckind = tx_type_col(tx_type), rkind = tx_type_row(tx_type);
+  int32_t T[64];
+  for (int j = 0; j < N; j++) {
+    if (ckind == TX_1D_FLIPADST) {
+      for (int i = 0; i < N; i++) T[i] = (int32_t)resid[(N - 1 - i) * rs + j] << pre;
+    } else {
+      for (int i = 0; i < N; i++) T[i] = (int32_t)resid[i * rs + j] << pre;
+    }
+    av1c_fwd_1d(T, n, ckind == TX_1D_DCT ? TX_1D_DCT : TX_1D_ADST);
+    for (int i = 0; i < N; i++) tmp[i * ts + j] = av1c_round2(T[i], mid);
+  }
+  for (int i = 0; i < tw; i++) {
+    if (rkind == TX_1D_FLIPADST) {
+      for (int j = 0; j < N; j++) T[j] = tmp[i * ts + (N - 1 - j)];
+    } else {
+      for (int j = 0; j < N; j++) T[j] = tmp[i * ts + j];
+    }
+    av1c_fwd_1d(T, n, rkind == TX_1D_DCT ? TX_1D_DCT : TX_1D_ADST);
+    for (int j = 0; j < tw; j++) coef[i * cs + j] = av1c_round2(T[j], post);
+  }
+}
+
+// The same with contiguous buffers: resid N x N, coef tw x tw, tmp N x N.
+AV1C_HD void av1c_fwd_txfm2d(const int16_t* resid, int32_t* coef, int32_t* tmp, int n,
+                             int tx_type) {
+  const int N = 1 << n;
+  av1c_fwd_txfm2d(resid, N, coef, N > 32 ? 32 : N, tmp, N, n, tx_type);
+}
+
+// Inverse 2D transform (section 7.13.3) followed by the reconstruction step of
+// section 7.12.3: the residual is added to dst with clipping to 8 bits.
+// dq: dequantized coefficients, tw rows of tw with stride ds. tmp: N rows of
+// N int32 values with stride ts.
+AV1C_HD void av1c_inv_txfm2d_add(const int32_t* dq, int ds, int32_t* tmp, int ts, int n,
+                                 int tx_type, uint8_t* dst, int stride) {
+  const int N = 1 << n;
+  const int tw = N > 32 ? 32 : N;
+  const int row_shift = av1c_row_shift(n);
+  const int row_clamp = 8 + 8;                // BitDepth + 8
+  const int col_clamp = 16;                   // Max(BitDepth + 6, 16)
+  const int ckind = tx_type_col(tx_type), rkind = tx_type_row(tx_type);
+  const int32_t lo = -(1 << (col_clamp - 1)), hi = (1 << (col_clamp - 1)) - 1;
+  int32_t T[64];
+  for (int i = 0; i < N; i++) {
+    if (i >= tw) {
+      for (int j = 0; j < N; j++) tmp[i * ts + j] = 0;
+      continue;
+    }
+    for (int j = 0; j < N; j++) T[j] = j < tw ? dq[i * ds + j] : 0;
+    av1c_inv_1d(T, n, rkind == TX_1D_DCT ? TX_1D_DCT : TX_1D_ADST, row_clamp);
+    for (int j = 0; j < N; j++) tmp[i * ts + j] = av1c_clamp(av1c_round2(T[j], row_shift), lo, hi);
+  }
+  const int flip_ud = ckind == TX_1D_FLIPADST, flip_lr = rkind == TX_1D_FLIPADST;
+  for (int j = 0; j < N; j++) {
+    for (int i = 0; i < N; i++) T[i] = tmp[i * ts + j];
+    av1c_inv_1d(T, n, ckind == TX_1D_DCT ? TX_1D_DCT : TX_1D_ADST, col_clamp);
+    const int xx = flip_lr ? N - 1 - j : j;
+    for (int i = 0; i < N; i++) {
+      const int yy = flip_ud ? N - 1 - i : i;
+      uint8_t* p = dst + yy * stride + xx;
+      *p = (uint8_t)av1c_clamp(*p + av1c_round2(T[i], 4), 0, 255);
+    }
+  }
+}
+
+// The same with contiguous buffers: dq tw x tw, tmp N x N.
+AV1C_HD void av1c_inv_txfm2d_add(const int32_t* dq, int32_t* tmp, int n, int tx_type,
+                                 uint8_t* dst, int stride) {
+  const int N = 1 << n;
+  av1c_inv_txfm2d_add(dq, N > 32 ? 32 : N, tmp, N, n, tx_type, dst, stride);
+}
+
+// ---- DCT_DCT by lines ---------------------------------------------------------
+//
+// The 1D passes of the two transforms above, for callers that run the lines
+// of a pass in parallel. The results are those of av1c_fwd_txfm2d and
+// av1c_inv_txfm2d_add with DCT_DCT.
+
+// Column j of the forward transform of src - pred (two pictures with stride
+// ps). Run it for every j < N. Returns the squared error of the column.
+AV1C_HD uint32_t av1c_fwd_dct_col(const uint8_t* src, const uint8_t* pred, int ps, int32_t* tmp,
+                                  int ts, int n, int j) {
+  const int N = 1 << n;
+  const int pre = n == 6 ? 0 : 2;
+  const int mid = n == 2 ? 0 : (n == 3 ? 1 : (n == 4 ? 2 : (n == 5 ? 4 : 2)));
+  int32_t T[64];
+  uint32_t sse = 0;
+  for (int i = 0; i < N; i++) {
+    const int e = src[i * ps + j] - pred[i * ps + j];
+    sse += (uint32_t)(e * e);
+    T[i] = (int32_t)e << pre;
+  }
+  av1c_fwd_1d(T, n, TX_1D_DCT);
+  for (int i = 0; i < N; i++) tmp[i * ts + j] = av1c_round2(T[i], mid);
+  return sse;
+}
+
+// Row i of the forward transform, after all columns. Run it for every
+// i < min(N, 32).
+AV1C_HD void av1c_fwd_dct_row(const int32_t* tmp, int ts, int32_t* coef, int cs, int n, int i) {
+  const int N = 1 << n;
+  const int tw = N > 32 ? 32 : N;
+  const int post = n == 6 ? 2 : 0;
+  int32_t T[64];
+  for (int j = 0; j < N; j++) T[j] = tmp[i * ts + j];
+  av1c_fwd_1d(T, n, TX_1D_DCT);
+  for (int j = 0; j < tw; j++) coef[i * cs + j] = av1c_round2(T[j], post);
+}
+
+// Row i of the inverse transform. Run it for every i < N.
+AV1C_HD void av1c_inv_dct_row(const int32_t* dq, int ds, int32_t* tmp, int ts, int n, int i) {
+  const int N = 1 << n;
+  const int tw = N > 32 ? 32 : N;
+  if (i >= tw) {
+    for (int j = 0; j < N; j++) tmp[i * ts + j] = 0;
+    return;
+  }
+  const int32_t lo = -(1 << 15), hi = (1 << 15) - 1;
+  int32_t T[64];
+  for (int j = 0; j < N; j++) T[j] = j < tw ? dq[i * ds + j] : 0;
+  av1c_inv_1d(T, n, TX_1D_DCT, 16);
+  for (int j = 0; j < N; j++)
+    tmp[i * ts + j] = av1c_clamp(av1c_round2(T[j], av1c_row_shift(n)), lo, hi);
+}
+
+// Column j of the inverse transform, after all rows: adds the residual to
+// dst. Run it for every j < N.
+AV1C_HD void av1c_inv_dct_col_add(const int32_t* tmp, int ts, int n, int j, uint8_t* dst,
+                                  int stride) {
+  const int N = 1 << n;
+  int32_t T[64];
+  for (int i = 0; i < N; i++) T[i] = tmp[i * ts + j];
+  av1c_inv_1d(T, n, TX_1D_DCT, 16);
+  for (int i = 0; i < N; i++) {
+    uint8_t* p = dst + i * stride + j;
+    *p = (uint8_t)av1c_clamp(*p + av1c_round2(T[i], 4), 0, 255);
+  }
+}
+
+}  // namespace av1c

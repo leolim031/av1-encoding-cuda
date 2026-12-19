@@ -1,0 +1,72 @@
+diff --git a/aom_dsp/bitreader.c b/aom_dsp/bitreader.c
+index 2c63c99..750bf58 100644
+--- a/aom_dsp/bitreader.c
++++ b/aom_dsp/bitreader.c
+@@ -9,12 +9,23 @@
+  * PATENTS file, you can obtain it at www.aomedia.org/license/patent.
+  */
+ 
++#include <stdlib.h>
++
+ #include "aom_dsp/bitreader.h"
+ 
++FILE *av1c_trace_file = NULL;
++static int av1c_trace_checked = 0;
++
+ int aom_reader_init(aom_reader *r, const uint8_t *buffer, size_t size) {
+   if (size && !buffer) {
+     return 1;
+   }
++  if (!av1c_trace_checked) {
++    av1c_trace_checked = 1;
++    const char *path = getenv("AV1C_TRACE");
++    if (path && path[0]) av1c_trace_file = fopen(path, "w");
++  }
++  if (av1c_trace_file) fprintf(av1c_trace_file, "T %u\n", (unsigned)size);
+   r->buffer_end = buffer + size;
+   r->buffer = buffer;
+   od_ec_dec_init(&r->ec, buffer, (uint32_t)size);
+diff --git a/aom_dsp/bitreader.h b/aom_dsp/bitreader.h
+index cd4716b..94a4db7 100644
+--- a/aom_dsp/bitreader.h
++++ b/aom_dsp/bitreader.h
+@@ -54,6 +54,14 @@
+ extern "C" {
+ #endif
+ 
++// av1cuda: symbol trace, enabled by the AV1C_TRACE environment variable.
++extern FILE *av1c_trace_file;
++#if CONFIG_ACCOUNTING
++#define AV1C_TRACE_LABEL (ACCT_STR_NAME ? ACCT_STR_NAME : "-")
++#else
++#define AV1C_TRACE_LABEL "-"
++#endif
++
+ struct aom_reader {
+   const uint8_t *buffer;
+   const uint8_t *buffer_end;
+@@ -104,6 +112,10 @@ static inline void aom_update_symb_counts(const aom_reader *r, int is_binary) {
+ static inline int aom_read_(aom_reader *r, int prob ACCT_STR_PARAM) {
+   int p = (0x7FFFFF - (prob << 15) + prob) >> 8;
+   int bit = od_ec_decode_bool_q15(&r->ec, p);
++  if (av1c_trace_file) {
++    fprintf(av1c_trace_file, "B %d %d %s\n", bit, p, AV1C_TRACE_LABEL);
++    fflush(av1c_trace_file);
++  }
+ 
+ #if CONFIG_BITSTREAM_DEBUG
+   {
+@@ -170,6 +182,13 @@ static inline int aom_read_cdf_(aom_reader *r, const aom_cdf_prob *cdf,
+   int symb;
+   assert(cdf != NULL);
+   symb = od_ec_decode_cdf_q15(&r->ec, cdf, nsymbs);
++  if (av1c_trace_file) {
++    unsigned sum = 0;
++    for (int k = 0; k < nsymbs - 1; ++k) sum += cdf[k];
++    fprintf(av1c_trace_file, "S %d %d %u %s\n", symb, nsymbs, sum,
++            AV1C_TRACE_LABEL);
++    fflush(av1c_trace_file);
++  }
+ 
+ #if CONFIG_BITSTREAM_DEBUG
+   {
