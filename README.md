@@ -124,21 +124,21 @@ Run `av1cuda` without arguments for the full list. Threads and tiles are chosen 
 ## How it works
 
 ```mermaid
-flowchart LR
-    IN["Frame in<br/>y4m file or pipe"] --> KQ{"Scene cut or<br/>key interval?"}
+flowchart TB
+    IN["Frame in: y4m file or pipe"] --> KQ{"Scene cut or<br/>key interval?"}
+    KQ -- no --> GPU
     KQ -- yes --> KEY["Key frame<br/>CPU, one thread per tile"]
-    KQ -- no --> ME
     subgraph GPU["GPU: one CUDA kernel launch per step"]
         direction LR
         ME["Motion search<br/>pyramid + wide window"] --> BS["Block sizes<br/>64 down to 8"]
         BS --> SP["Quarter-pel<br/>refinement"]
         SP --> TX["Prediction, transform,<br/>quantisation"]
         TX --> RC["Reconstruction<br/>+ deblocking"]
+        RC -. "reference for the next frame, never leaves the GPU" .-> ME
     end
-    RC -. "reference for the next frame,<br/>never leaves the GPU" .-> ME
-    RC --> EC["Entropy coding<br/>CPU, one thread per tile"]
-    KEY --> OUT["AV1 stream<br/>IVF file or pipe"]
-    EC --> OUT
+    GPU --> EC["Entropy coding<br/>CPU, one thread per tile"]
+    EC --> OUT["AV1 stream: IVF file or pipe"]
+    KEY --> OUT
 ```
 
 - **One source for CPU and GPU.** Every pixel stage is a small function in [`src/enc/inter_kernels.h`](src/enc/inter_kernels.h) that handles one element (a block, a row of a transform, an edge) and writes only what belongs to it. The same code compiles as host C++ and as a CUDA kernel, all in integers, so both give the same bits and `--gpu-check` can compare them frame by frame.

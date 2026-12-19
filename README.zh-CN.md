@@ -124,21 +124,21 @@ timing: inter frames 373  pixel 1.700 ms  entropy 0.950 ms  | key frames 2  11.7
 ## 工作原理
 
 ```mermaid
-flowchart LR
-    IN["输入帧<br/>y4m 文件或管道"] --> KQ{"场景切换或<br/>到关键帧间隔？"}
+flowchart TB
+    IN["输入帧：y4m 文件或管道"] --> KQ{"场景切换或<br/>到关键帧间隔？"}
+    KQ -- 否 --> GPU
     KQ -- 是 --> KEY["关键帧<br/>CPU，每个 tile 一个线程"]
-    KQ -- 否 --> ME
     subgraph GPU["GPU：每一步是一次 CUDA 内核启动"]
         direction LR
         ME["运动搜索<br/>金字塔 + 宽范围窗口"] --> BS["块大小<br/>64 到 8"]
         BS --> SP["1/4 像素<br/>细化"]
         SP --> TX["预测、变换、<br/>量化"]
         TX --> RC["重建<br/>+ 去块滤波"]
+        RC -. "作为下一帧的参考，一直留在 GPU 上" .-> ME
     end
-    RC -. "作为下一帧的参考，<br/>一直留在 GPU 上" .-> ME
-    RC --> EC["熵编码<br/>CPU，每个 tile 一个线程"]
-    KEY --> OUT["AV1 码流<br/>IVF 文件或管道"]
-    EC --> OUT
+    GPU --> EC["熵编码<br/>CPU，每个 tile 一个线程"]
+    EC --> OUT["AV1 码流：IVF 文件或管道"]
+    KEY --> OUT
 ```
 
 - **CPU 和 GPU 共用一份源码。** 每个像素阶段都是 [`src/enc/inter_kernels.h`](src/enc/inter_kernels.h) 里的一个小函数，只处理一个元素（一个块、变换的一行、一条边），只写属于这个元素的数据。同一份代码既编译成主机 C++，也编译成 CUDA 内核，全部用整数计算，所以两边结果逐位相同，`--gpu-check` 可以逐帧比对。
