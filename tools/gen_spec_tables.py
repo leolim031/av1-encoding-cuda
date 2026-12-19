@@ -21,8 +21,24 @@ WANTED = [
     r"Mag_Ref_Offset_With_Tx_Class",
     r"Cdef_Uv_Dir", r"Cdef_Directions",
     r"Subpel_Filters", r"Cos128_Lookup",
+    # CDEF
+    r"Div_Table", r"Cdef_Pri_Taps", r"Cdef_Sec_Taps",
+    # Intra blocks in inter frames.
+    r"Size_Group", r"Max_Tx_Depth",
+    # Compound blocks.
+    r"Compound_Mode_Ctx_Map",
 ]
+# Tables emitted as constexpr: device code may only read a table of the host
+# through a constexpr function that is evaluated at compile time.
+CONSTEXPR_RE = re.compile(r"^(?:Cdef_\w+|Div_Table)$")
 WANTED_RE = re.compile(r"^(?:" + "|".join(WANTED) + r")$")
+
+# Tables that code running in CUDA kernels reads too (intra prediction of the
+# intra blocks in inter frames). A kernel cannot read a host variable, so
+# each of these is also emitted as a function spec::hd::Name() that returns a
+# table of its own. One-dimensional tables only.
+DEVICE = [r"Sm_Weights_Tx_\d+x\d+", r"Dr_Intra_Derivative"]
+DEVICE_RE = re.compile(r"^(?:" + "|".join(DEVICE) + r")$")
 
 HEAD_RE = re.compile(r"^([A-Z][A-Za-z0-9_]*)\s*((?:\[[^\]]*\]\s*)+)=\s*(\{.*)?$")
 TOKEN_RE = re.compile(r"\{|\}|-?\d+")
@@ -154,6 +170,7 @@ def main():
         "namespace spec {",
         "",
     ]
+    device = []
     for name in sorted(tables):
         node = tables[name]
         dims = dims_of(node)
@@ -167,12 +184,31 @@ def main():
         else:
             ctype = "uint8_t" if hi <= 255 else "uint16_t"
         decl = "".join(f"[{d}]" for d in dims)
-        out.append(f"static const {ctype} {name}{decl} =")
+        storage = "constexpr" if CONSTEXPR_RE.match(name) else "static const"
+        out.append(f"{storage} {ctype} {name}{decl} =")
         body = []
         emit(node, 0, body)
         body[-1] = body[-1].rstrip(",") + ";"
         out.extend(body)
         out.append("")
+        if DEVICE_RE.match(name):
+            if len(dims) != 1:
+                raise ValueError(f"{name}: only one-dimensional tables can go to the device")
+            device += [f"AV1C_SPEC_HD const {ctype}* {name}() {{",
+                       f"  static const {ctype} t{decl} ="]
+            device += ["  " + line for line in body]
+            device += ["  return t;", "}", ""]
+    out += [
+        "// Tables that code running in CUDA kernels reads too: a kernel cannot read",
+        "// a host variable, so each is a function that returns a table of its own.",
+        "#ifdef __CUDACC__",
+        "#define AV1C_SPEC_HD __host__ __device__ inline",
+        "#else",
+        "#define AV1C_SPEC_HD inline",
+        "#endif",
+        "namespace hd {",
+        "",
+    ] + device + ["}  // namespace hd", "#undef AV1C_SPEC_HD", ""]
     out += ["}  // namespace spec", "}  // namespace av1c", ""]
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(out), encoding="utf-8")

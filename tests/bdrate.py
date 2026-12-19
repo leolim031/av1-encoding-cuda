@@ -85,6 +85,28 @@ def bd_rate(ref, test):
     return float((np.exp(a2 - a1) - 1) * 100)
 
 
+def bd_rate_linear(ref, test, cap=None):
+    """bd_rate with straight lines between the points instead of a cubic fit,
+    ignoring points above cap: for a metric that saturates, such as VMAF."""
+    def curve(pts):
+        out = []
+        for q, r in sorted((p[1], np.log(p[0])) for p in pts if cap is None or p[1] <= cap):
+            if not out or q > out[-1][0] + 1e-9:
+                out.append((q, r))
+        return np.array([p[0] for p in out]), np.array([p[1] for p in out])
+
+    q1, r1 = curve(ref)
+    q2, r2 = curve(test)
+    if len(q1) < 2 or len(q2) < 2:
+        return float("nan")
+    lo, hi = max(q1[0], q2[0]), min(q1[-1], q2[-1])
+    if hi <= lo:
+        return float("nan")
+    q = np.linspace(lo, hi, 401)
+    d = np.interp(q, q2, r2) - np.interp(q, q1, r1)
+    return float((np.exp((d[0] / 2 + d[1:-1].sum() + d[-1] / 2) / (len(d) - 1)) - 1) * 100)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("clip")

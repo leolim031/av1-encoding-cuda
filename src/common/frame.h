@@ -54,6 +54,16 @@ struct Frame {
   }
 };
 
+// A picture that is in GPU memory already (see enc/nvdec.h): its planes have
+// the layout of Frame, margins filled as by extend_edges().
+struct DeviceFrame {
+  const uint8_t* plane[3] = {nullptr, nullptr, nullptr};  // device memory
+  // On the host: the luma at 1/8 size, (width / 8) x (height / 8) samples,
+  // each the rounded mean of 8x8.
+  const uint8_t* thumb = nullptr;
+  bool same_as_last = false;  // sample for sample the picture before it
+};
+
 class Y4mReader {
  public:
   ~Y4mReader() { if (f_) fclose(f_); }
@@ -61,6 +71,11 @@ class Y4mReader {
   bool open(const std::string& path, std::string* err);
   // Reads the next frame into dst (allocated by the caller) and pads its edges.
   bool read(Frame& dst);
+  // Frames in the file, or -1 when that cannot be told (a pipe, or frame
+  // headers with parameters).
+  long long frame_count() const { return frames_; }
+  // Makes frame n the next one to read; only when frame_count() is known.
+  bool seek_frame(long long n);
   int width() const { return width_; }
   int height() const { return height_; }
   int fps_num() const { return fps_num_; }
@@ -71,6 +86,7 @@ class Y4mReader {
   FILE* f_ = nullptr;
   int width_ = 0, height_ = 0, fps_num_ = 30, fps_den_ = 1;
   bool full_range_ = false;
+  long long data_start_ = 0, frame_bytes_ = 0, frames_ = -1;
 };
 
 class IvfWriter {

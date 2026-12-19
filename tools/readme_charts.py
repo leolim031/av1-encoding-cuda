@@ -23,17 +23,20 @@ THEMES = {
 
 # Frames per second from start to exit of the process, file reading and
 # writing included. 1080p: pedestrian_area, crowd_run, mandelbrot with noise.
-# 4K: mandelbrot with noise, crowd_run upscaled.
+# 4K: mandelbrot with noise, crowd_run upscaled. av1cuda: its default preset
+# (balanced) and the preset with the fewest tools.
 SPEED = [
     ("1080p", "mean of 3 clips", [0, 200, 400, 600], [
         ("hevc_nvenc p1", "HEVC, hardware", "nvenc", (644 + 546 + 578) / 3),
-        ("av1cuda", "AV1, CUDA", "ours", (295 + 269 + 298) / 3),
+        ("av1cuda fastest", "AV1, CUDA, fewest tools", "ours", (285 + 289 + 290) / 3),
         ("hevc_nvenc p5", "HEVC, hardware", "nvenc", (273 + 268 + 277) / 3),
+        ("av1cuda", "AV1, CUDA, default", "ours", (240 + 243 + 250) / 3),
         ("SVT-AV1 preset 12", "AV1, 16-core CPU", "svt", (263 + 191 + 260) / 3),
     ]),
     ("4K", "mean of 2 clips", [0, 50, 100, 150], [
         ("hevc_nvenc p1", "HEVC, hardware", "nvenc", (176 + 148) / 2),
-        ("av1cuda", "AV1, CUDA", "ours", (105 + 94) / 2),
+        ("av1cuda fastest", "AV1, CUDA, fewest tools", "ours", (94 + 90) / 2),
+        ("av1cuda", "AV1, CUDA, default", "ours", (94 + 80) / 2),
         ("hevc_nvenc p5", "HEVC, hardware", "nvenc", (71 + 65) / 2),
         ("SVT-AV1 preset 12", "AV1, 16-core CPU", "svt", (47 + 30) / 2),
     ]),
@@ -42,12 +45,12 @@ SPEED = [
 # (kbit/s, PSNR-Y in dB), six quality points per encoder.
 RD = [
     ("crowd_run 1080p50", [5, 10, 20, 50, 100], [26, 30, 34, 38, 42], {
-        "ours": [(106441, 38.74), (66245, 36.62), (37508, 34.22), (20041, 31.57), (10335, 28.85), (5090, 26.06)],
+        "ours": [(103184, 38.81), (62043, 36.64), (35426, 34.32), (19193, 31.81), (9696, 29.18), (4533, 26.61)],
         "nvenc": [(145853, 40.86), (84526, 38.25), (47137, 35.80), (27317, 33.44), (16021, 31.22), (9230, 28.95)],
         "svt": [(107093, 37.83), (71904, 36.19), (43082, 34.25), (24044, 32.17), (12746, 30.04), (6322, 28.00)],
     }),
     ("pedestrian_area 1080p25", [1, 2, 5, 10], [32, 36, 40, 44], {
-        "ours": [(13029, 42.24), (7467, 41.15), (4392, 39.68), (2481, 37.79), (1398, 35.52), (791, 32.85)],
+        "ours": [(13497, 42.56), (7324, 41.67), (4264, 40.50), (2452, 38.88), (1388, 36.86), (788, 34.51)],
         "nvenc": [(17122, 43.67), (7545, 42.33), (4025, 41.07), (2407, 39.64), (1539, 38.11), (1013, 36.37)],
         "svt": [(8605, 41.72), (5066, 40.98), (3095, 39.94), (1911, 38.64), (1178, 37.10), (717, 35.46)],
     }),
@@ -92,10 +95,11 @@ class Svg:
 
 def speed(scheme):
     t = THEMES[scheme]
-    s = Svg(860, 304, t, "Encoding speed of av1cuda, hevc_nvenc and SVT-AV1 at 1080p and 4K")
+    label_w, bar_w, pitch, top = 138, 196, 42, 100
+    s = Svg(860, top + pitch * max(len(rows) for _, _, _, rows in SPEED) + 36, t,
+            "Encoding speed of av1cuda, hevc_nvenc and SVT-AV1 at 1080p and 4K")
     s.text(12, 24, "Encoding speed, frames per second", 15, weight=600)
     s.text(12, 44, "RTX 3090 Ti + Ryzen 9 5950X · whole process, file reading and writing included", 12, "muted")
-    label_w, bar_w, pitch, top = 138, 196, 42, 100
     for p, (name, note, ticks, rows) in enumerate(SPEED):
         x0 = 12 + p * 432
         bx = x0 + label_w + 12

@@ -47,3 +47,12 @@ Bitstream & Decoding Process Specification
 (https://github.com/AOMediaCodec/av1-spec), which is referenced as a git
 submodule and not copied into this repository. See its `LICENSE` and
 `PATENTS.md`.
+
+## NVDECODE API headers
+
+`third_party/nv-codec-headers/include/ffnvcodec/dynlink_cuviddec.h` and
+`dynlink_nvcuvid.h` are copied unchanged from FFmpeg's nv-codec-headers
+(https://github.com/FFmpeg/nv-codec-headers, commit f2053071). They declare
+the hardware decoding interface of the NVIDIA driver, which `src/enc/nvdec.cu`
+loads at run time. Each file carries its terms: Copyright (c) 2010-2026 NVIDIA
+Corporation, MIT License.

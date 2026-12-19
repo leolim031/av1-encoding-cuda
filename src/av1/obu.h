@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "cdef.h"
 #include "defs.h"
 
 namespace av1c {
@@ -51,6 +52,7 @@ struct SequenceParams {
   int width = 0, height = 0;
   int level_idx = 8;   // seq_level_idx[0]
   int full_range = 0;  // color_range
+  int enable_cdef = 0; // frame headers carry cdef_params()
 };
 
 struct TileLayout {
@@ -62,8 +64,11 @@ struct TileLayout {
 };
 
 struct FrameParams {
-  bool key = true;             // shown key frame, otherwise a shown inter frame
+  bool key = true;             // shown key frame, otherwise an inter frame
+  bool show_frame = true;      // false: an inter frame that a later show_existing_frame shows
   int base_q_idx = 100;
+  int delta_q_res_log2 = -1;   // >= 0: superblocks code quantizers of their own, which
+                               // differ from base_q_idx by multiples of 1 << this (0..3)
   int reduced_tx_set = 1;
   int refresh_frame_flags = 1; // inter frames only
   int ref_slot = 0;            // slot every reference name points to
@@ -77,7 +82,22 @@ struct FrameParams {
   // The tile whose final CDFs are saved with the frame, or -1 to save the
   // CDFs the frame started from (disable_frame_end_update_cdf).
   int context_update_tile_id = -1;
+  // CDEF: written when cdef.enable is set, which must be enable_cdef of the
+  // sequence header.
+  CdefParams cdef;
+  // Slots GOLDEN_FRAME and LAST2_FRAME point to; -1: ref_slot like the other
+  // names. No block refers to LAST2_FRAME: it only names the slot whose CDFs
+  // the frame starts from.
+  int gold_slot = -1, last2_slot = -1;
+  bool reference_select = false;  // inter frames: blocks say whether they are compound blocks
 };
+
+// The slot reference name LAST_FRAME + i points to.
+inline int frame_ref_slot(const FrameParams& fp, int i) {
+  if (i == GOLDEN_FRAME - LAST_FRAME && fp.gold_slot >= 0) return fp.gold_slot;
+  if (i == LAST2_FRAME - LAST_FRAME && fp.last2_slot >= 0) return fp.last2_slot;
+  return fp.ref_slot;
+}
 
 inline int tile_log2(int blk_size, int target) {
   int k = 0;
@@ -130,7 +150,7 @@ inline std::vector<uint8_t> write_sequence_header(const SequenceParams& sp) {
   bw.put(0, 1);  // seq_choose_screen_content_tools
   bw.put(0, 1);  // seq_force_screen_content_tools
   bw.put(0, 1);  // enable_superres
-  bw.put(0, 1);  // enable_cdef
+  bw.put(sp.enable_cdef, 1);
   bw.put(0, 1);  // enable_restoration
   // color_config()
   bw.put(0, 1);  // high_bitdepth
@@ -172,21 +192,22 @@ inline TileLayout make_tile_layout(int mi_cols, int mi_rows, int want_cols_log2,
   return t;
 }
 
-// Frame header (uncompressed_header) of a shown key frame or a shown inter
-// frame, without the trailing byte alignment. Inter frames use quarter sample
+// Frame header (uncompressed_header) of a shown key frame or an inter frame,
+// without the trailing byte alignment. Inter frames use quarter sample
 // motion vectors, the EIGHTTAP filter, single references and no global motion.
 inline void write_frame_header(BitWriter& bw, const FrameParams& fp, const TileLayout& tl,
                                int mi_cols, int mi_rows) {
   bw.put(0, 1);  // show_existing_frame
   bw.put(fp.key ? KEY_FRAME : INTER_FRAME, 2);
-  bw.put(1, 1);  // show_frame
+  bw.put(fp.key || fp.show_frame, 1);  // show_frame
+  if (!fp.key && !fp.show_frame) bw.put(1, 1);  // showable_frame
   if (!fp.key) bw.put(0, 1);  // error_resilient_mode
   bw.put(0, 1);  // disable_cdf_update
   bw.put(0, 1);  // frame_size_override_flag
   if (!fp.key) {
     bw.put(fp.primary_ref_frame, 3);
     bw.put(fp.refresh_frame_flags, 8);
-    for (int i = 0; i < REFS_PER_FRAME; i++) bw.put(fp.ref_slot, 3);  // ref_frame_idx[i]
+    for (int i = 0; i < REFS_PER_FRAME; i++) bw.put(frame_ref_slot(fp, i), 3);  // ref_frame_idx[i]
   }
   bw.put(0, 1);  // render_and_frame_size_different
   if (!fp.key) {
@@ -228,7 +249,12 @@ inline void write_frame_header(BitWriter& bw, const FrameParams& fp, const TileL
   bw.put(0, 1);  // DeltaQUAc delta_coded
   bw.put(0, 1);  // using_qmatrix
   bw.put(0, 1);  // segmentation_enabled
-  bw.put(0, 1);  // delta_q_present (base_q_idx > 0 always)
+  // delta_q_params() (base_q_idx > 0 always) and delta_lf_params()
+  bw.put(fp.delta_q_res_log2 >= 0, 1);  // delta_q_present
+  if (fp.delta_q_res_log2 >= 0) {
+    bw.put(fp.delta_q_res_log2, 2);     // delta_q_res
+    bw.put(0, 1);                       // delta_lf_present (allow_intrabc is 0)
+  }
   // loop_filter_params()
   bw.put(fp.lf_level[0], 6);
   bw.put(fp.lf_level[1], 6);
@@ -238,11 +264,32 @@ inline void write_frame_header(BitWriter& bw, const FrameParams& fp, const TileL
   }
   bw.put(0, 3);  // loop_filter_sharpness
   bw.put(0, 1);  // loop_filter_delta_enabled
+  if (fp.cdef.enable) {  // cdef_params()
+    bw.put(fp.cdef.damping - 3, 2);  // cdef_damping_minus_3
+    bw.put(fp.cdef.bits, 2);         // cdef_bits
+    for (int i = 0; i < (1 << fp.cdef.bits); i++)
+      for (int j = 0; j < 4; j += 2) {  // luma, then chroma
+        bw.put(fp.cdef.str[i][j], 4);   // cdef_y_pri_strength, cdef_uv_pri_strength
+        // cdef_y_sec_strength, cdef_uv_sec_strength: 3 stands for 4
+        bw.put(fp.cdef.str[i][j + 1] == 4 ? 3 : fp.cdef.str[i][j + 1], 2);
+      }
+  }
   bw.put(fp.tx_mode_select, 1);  // tx_mode_select
-  if (!fp.key) bw.put(0, 1);  // reference_select
+  if (!fp.key) bw.put(fp.reference_select, 1);
   bw.put(fp.reduced_tx_set, 1);
   if (!fp.key)
     for (int i = 0; i < REFS_PER_FRAME; i++) bw.put(0, 1);  // is_global
+}
+
+// The frame header OBU of a frame that shows the frame in reference slot
+// `slot` (show_existing_frame). That frame must be an inter frame: a shown
+// key frame is not showable a second time.
+inline std::vector<uint8_t> write_show_existing_frame(int slot) {
+  BitWriter bw;
+  bw.put(1, 1);     // show_existing_frame
+  bw.put(slot, 3);  // frame_to_show_map_idx
+  bw.trailing_bits();
+  return bw.bytes();
 }
 
 }  // namespace av1c

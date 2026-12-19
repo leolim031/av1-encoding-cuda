@@ -1,57 +1,65 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 304" width="860" height="304" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 346" width="860" height="346" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
 <title>Encoding speed of av1cuda, hevc_nvenc and SVT-AV1 at 1080p and 4K</title>
 <text x="12.0" y="24.0" font-size="15" fill="#f0f6fc" text-anchor="start" font-weight="600">Encoding speed, frames per second</text>
 <text x="12.0" y="44.0" font-size="12" fill="#9198a1" text-anchor="start" font-weight="400">RTX 3090 Ti + Ryzen 9 5950X · whole process, file reading and writing included</text>
 <text x="12.0" y="80.0" font-size="13" fill="#f0f6fc" text-anchor="start" font-weight="600">1080p</text>
 <text x="58.0" y="80.0" font-size="12" fill="#9198a1" text-anchor="start" font-weight="400">mean of 3 clips</text>
-<text x="162.0" y="278.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">0</text>
-<line x1="222.5" y1="94.0" x2="222.5" y2="260.0" stroke="#30363d" stroke-width="1"/>
-<text x="222.5" y="278.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">200</text>
-<line x1="283.0" y1="94.0" x2="283.0" y2="260.0" stroke="#30363d" stroke-width="1"/>
-<text x="283.0" y="278.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">400</text>
-<line x1="343.5" y1="94.0" x2="343.5" y2="260.0" stroke="#30363d" stroke-width="1"/>
-<text x="343.5" y="278.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">600</text>
+<text x="162.0" y="320.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">0</text>
+<line x1="222.5" y1="94.0" x2="222.5" y2="302.0" stroke="#30363d" stroke-width="1"/>
+<text x="222.5" y="320.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">200</text>
+<line x1="283.0" y1="94.0" x2="283.0" y2="302.0" stroke="#30363d" stroke-width="1"/>
+<text x="283.0" y="320.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">400</text>
+<line x1="343.5" y1="94.0" x2="343.5" y2="302.0" stroke="#30363d" stroke-width="1"/>
+<text x="343.5" y="320.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">600</text>
 <text x="150.0" y="109.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="400">hevc_nvenc p1</text>
 <text x="150.0" y="124.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">HEVC, hardware</text>
 <path d="M162.0,103 h174.3 q4,0 4,4 v10 q0,4 -4,4 h-174.3 Z" fill="#e76624"/>
 <text x="348.3" y="117.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="400">589</text>
-<text x="150.0" y="151.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="700">av1cuda</text>
-<text x="150.0" y="166.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">AV1, CUDA</text>
-<path d="M162.0,145 h82.9 q4,0 4,4 v10 q0,4 -4,4 h-82.9 Z" fill="#338ced"/>
-<text x="256.9" y="159.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="700">287</text>
+<text x="150.0" y="151.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="700">av1cuda fastest</text>
+<text x="150.0" y="166.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">AV1, CUDA, fewest tools</text>
+<path d="M162.0,145 h83.1 q4,0 4,4 v10 q0,4 -4,4 h-83.1 Z" fill="#338ced"/>
+<text x="257.1" y="159.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="700">288</text>
 <text x="150.0" y="193.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="400">hevc_nvenc p5</text>
 <text x="150.0" y="208.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">HEVC, hardware</text>
 <path d="M162.0,187 h78.5 q4,0 4,4 v10 q0,4 -4,4 h-78.5 Z" fill="#e76624"/>
 <text x="252.5" y="201.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="400">273</text>
-<text x="150.0" y="235.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="400">SVT-AV1 preset 12</text>
-<text x="150.0" y="250.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">AV1, 16-core CPU</text>
-<path d="M162.0,229 h68.0 q4,0 4,4 v10 q0,4 -4,4 h-68.0 Z" fill="#00a888"/>
-<text x="242.0" y="243.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="400">238</text>
-<line x1="162.0" y1="94.0" x2="162.0" y2="260.0" stroke="#474747" stroke-width="1"/>
+<text x="150.0" y="235.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="700">av1cuda</text>
+<text x="150.0" y="250.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">AV1, CUDA, default</text>
+<path d="M162.0,229 h69.9 q4,0 4,4 v10 q0,4 -4,4 h-69.9 Z" fill="#338ced"/>
+<text x="243.9" y="243.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="700">244</text>
+<text x="150.0" y="277.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="400">SVT-AV1 preset 12</text>
+<text x="150.0" y="292.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">AV1, 16-core CPU</text>
+<path d="M162.0,271 h68.0 q4,0 4,4 v10 q0,4 -4,4 h-68.0 Z" fill="#00a888"/>
+<text x="242.0" y="285.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="400">238</text>
+<line x1="162.0" y1="94.0" x2="162.0" y2="302.0" stroke="#474747" stroke-width="1"/>
 <text x="444.0" y="80.0" font-size="13" fill="#f0f6fc" text-anchor="start" font-weight="600">4K</text>
 <text x="470.0" y="80.0" font-size="12" fill="#9198a1" text-anchor="start" font-weight="400">mean of 2 clips</text>
-<text x="594.0" y="278.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">0</text>
-<line x1="654.5" y1="94.0" x2="654.5" y2="260.0" stroke="#30363d" stroke-width="1"/>
-<text x="654.5" y="278.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">50</text>
-<line x1="715.0" y1="94.0" x2="715.0" y2="260.0" stroke="#30363d" stroke-width="1"/>
-<text x="715.0" y="278.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">100</text>
-<line x1="775.5" y1="94.0" x2="775.5" y2="260.0" stroke="#30363d" stroke-width="1"/>
-<text x="775.5" y="278.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">150</text>
+<text x="594.0" y="320.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">0</text>
+<line x1="654.5" y1="94.0" x2="654.5" y2="302.0" stroke="#30363d" stroke-width="1"/>
+<text x="654.5" y="320.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">50</text>
+<line x1="715.0" y1="94.0" x2="715.0" y2="302.0" stroke="#30363d" stroke-width="1"/>
+<text x="715.0" y="320.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">100</text>
+<line x1="775.5" y1="94.0" x2="775.5" y2="302.0" stroke="#30363d" stroke-width="1"/>
+<text x="775.5" y="320.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">150</text>
 <text x="582.0" y="109.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="400">hevc_nvenc p1</text>
 <text x="582.0" y="124.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">HEVC, hardware</text>
 <path d="M594.0,103 h192.0 q4,0 4,4 v10 q0,4 -4,4 h-192.0 Z" fill="#e76624"/>
 <text x="798.0" y="117.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="400">162</text>
-<text x="582.0" y="151.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="700">av1cuda</text>
-<text x="582.0" y="166.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">AV1, CUDA</text>
-<path d="M594.0,145 h116.4 q4,0 4,4 v10 q0,4 -4,4 h-116.4 Z" fill="#338ced"/>
-<text x="722.4" y="159.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="700">100</text>
-<text x="582.0" y="193.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="400">hevc_nvenc p5</text>
-<text x="582.0" y="208.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">HEVC, hardware</text>
-<path d="M594.0,187 h78.3 q4,0 4,4 v10 q0,4 -4,4 h-78.3 Z" fill="#e76624"/>
-<text x="684.3" y="201.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="400">68</text>
-<text x="582.0" y="235.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="400">SVT-AV1 preset 12</text>
-<text x="582.0" y="250.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">AV1, 16-core CPU</text>
-<path d="M594.0,229 h42.6 q4,0 4,4 v10 q0,4 -4,4 h-42.6 Z" fill="#00a888"/>
-<text x="648.6" y="243.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="400">38</text>
-<line x1="594.0" y1="94.0" x2="594.0" y2="260.0" stroke="#474747" stroke-width="1"/>
+<text x="582.0" y="151.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="700">av1cuda fastest</text>
+<text x="582.0" y="166.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">AV1, CUDA, fewest tools</text>
+<path d="M594.0,145 h107.3 q4,0 4,4 v10 q0,4 -4,4 h-107.3 Z" fill="#338ced"/>
+<text x="713.3" y="159.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="700">92</text>
+<text x="582.0" y="193.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="700">av1cuda</text>
+<text x="582.0" y="208.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">AV1, CUDA, default</text>
+<path d="M594.0,187 h101.3 q4,0 4,4 v10 q0,4 -4,4 h-101.3 Z" fill="#338ced"/>
+<text x="707.3" y="201.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="700">87</text>
+<text x="582.0" y="235.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="400">hevc_nvenc p5</text>
+<text x="582.0" y="250.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">HEVC, hardware</text>
+<path d="M594.0,229 h78.3 q4,0 4,4 v10 q0,4 -4,4 h-78.3 Z" fill="#e76624"/>
+<text x="684.3" y="243.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="400">68</text>
+<text x="582.0" y="277.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="400">SVT-AV1 preset 12</text>
+<text x="582.0" y="292.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">AV1, 16-core CPU</text>
+<path d="M594.0,271 h42.6 q4,0 4,4 v10 q0,4 -4,4 h-42.6 Z" fill="#00a888"/>
+<text x="648.6" y="285.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="400">38</text>
+<line x1="594.0" y1="94.0" x2="594.0" y2="302.0" stroke="#474747" stroke-width="1"/>
 </svg>

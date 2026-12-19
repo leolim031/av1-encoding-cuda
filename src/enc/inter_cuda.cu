@@ -27,15 +27,50 @@ __global__ void grid_kernel(InterCtx c, Step op, int w, int h) {
   if (x < w && y < h) op(c, x, y);
 }
 
+// The elements of one part of a group that belong to the cell of this block
+// of threads, then a barrier: the next part reads what this one wrote.
+template <class Step>
+__device__ __forceinline__ void cell_part(const InterCtx& c, const IkPart<Step>& p) {
+  const int n = p.ew * p.eh;
+  for (int e = threadIdx.x; e < n && p.w > 0; e += blockDim.x) {
+    const int x = blockIdx.x * p.ew + e % p.ew, y = blockIdx.y * p.eh + e / p.ew;
+    if (x < p.w && y < p.h) p.step(c, x, y);
+  }
+  __syncthreads();
+}
+
+template <class... Step>
+__global__ void group_kernel(InterCtx c, IkPart<Step>... part) {
+  (cell_part(c, part), ...);
+}
+
+// Intra blocks in inter frames: the parts of a wave, for as many waves as the
+// cell of this block of threads has (see ik_intra_frame).
+template <class Step>
+__device__ __forceinline__ void cell_wave_part(const InterCtx& c, const IkPart<Step>& p, int wave) {
+  const int n = p.ew * p.eh;
+  for (int e = threadIdx.x; e < n && p.w > 0; e += blockDim.x) {
+    const int x = blockIdx.x * p.ew + e % p.ew, y = blockIdx.y * p.eh + e / p.ew;
+    if (x < p.w && y < p.h) p.step(c, x, y, wave);
+  }
+  __syncthreads();
+}
+
+template <class... Step>
+__global__ void wave_kernel(InterCtx c, const uint8_t* count, int cx, IkPart<Step>... part) {
+  const int waves = count[blockIdx.y * cx + blockIdx.x];
+  for (int wave = 1; wave <= waves; wave++) (cell_wave_part(c, part, wave), ...);
+}
+
 class InterGpu : public InterStage {
  public:
   InterGpu(int width, int height) : geo_(width, height) { layout_.alloc(width, height); }
 
   ~InterGpu() override {
     if (prof_ && frames_) {
-      static const char* const names[PHASES] = {"pyramid", "search",    "merge", "refine",
-                                                "share",   "predict",   "tx choice", "luma",
-                                                "chroma",  "deblock",   "upload", "download"};
+      static const char* const names[PHASES] = {"pyramid", "search",  "merge",  "refine",  "share",
+                                                "residual", "deblock", "cdef",   "intra",
+                                                "upload",   "download"};
       double total = 0;
       for (double v : ms_) total += v;
       fprintf(stderr, "gpu profile, ms per frame over %d frames (total %.3f):\n", frames_,
@@ -66,13 +101,14 @@ class InterGpu : public InterStage {
       return false;
     }
     prof_ = getenv("AV1C_GPU_PROF") ? atoi(getenv("AV1C_GPU_PROF")) : 0;
+    if (prof_ > 1) split_ = ~0u;
+    else if (getenv("AV1C_GPU_SPLIT")) split_ = (unsigned)atoi(getenv("AV1C_GPU_SPLIT"));
     const size_t units = (size_t)geo_.nbx[0] * geo_.nby[0];
     for (int pl = 0; pl < 3; pl++) {
       const size_t n = (size_t)layout_.p[pl].stride * layout_.p[pl].rows;
       plane_bytes_[pl] = n;
       src_[pl] = alloc<uint8_t>(n);
-      pic_[0][pl] = alloc<uint8_t>(n);
-      pic_[1][pl] = alloc<uint8_t>(n);
+      for (auto& pic : pic_) pic[pl] = alloc<uint8_t>(n);
       for (Out& o : outs_) {
         o.coef[pl] = alloc<int16_t>(n);
         o.eob[pl] = alloc<uint16_t>(units);
@@ -96,14 +132,20 @@ class InterGpu : public InterStage {
     for (int k = 1; k < geo_.nlev; k++) {
       cur_[k] = alloc<uint8_t>((size_t)geo_.w[k] * geo_.h[k]);
       ref_[k] = alloc<uint8_t>((size_t)geo_.w[k] * geo_.h[k]);
+      ref2_[k] = alloc<uint8_t>((size_t)geo_.w[k] * geo_.h[k]);
     }
-    for (int k = 0; k < geo_.nlev; k++) lvmv_[k] = alloc<int16_t>((size_t)geo_.nbx[k] * geo_.nby[k] * 2);
+    for (int k = 0; k < geo_.nlev; k++) {
+      lvmv_[k] = alloc<int16_t>((size_t)geo_.nbx[k] * geo_.nby[k] * 2);
+      lvmv2_[k] = alloc<int16_t>((size_t)geo_.nbx[k] * geo_.nby[k] * 2);
+    }
     for (int k = 0; k < 4; k++) nodes_[k] = alloc<IkNode>((size_t)geo_.mbx[k] * geo_.mby[k]);
     for (Out& o : outs_) {
       o.blk = alloc<uint8_t>(units);
       o.tx = alloc<uint8_t>(units);
       o.mv = alloc<int16_t>(units * 2);
       o.sad = alloc<uint32_t>(units);
+      o.refi = alloc<uint8_t>(units);
+      o.mv2 = alloc<int16_t>(units * 2);
       cudaEventCreateWithFlags(&o.computed, cudaEventDisableTiming);
       cudaEventCreateWithFlags(&o.fetched, cudaEventDisableTiming);
     }
@@ -111,10 +153,28 @@ class InterGpu : public InterStage {
     cudaStreamCreate(&work_);
     cudaStreamCreate(&fetch_);
     for (auto& f : field_) f = alloc<int16_t>(units * 2);
+    for (auto& f : field2_) f = alloc<int16_t>(units * 2);
+    for (auto& f : fref_) f = alloc<uint8_t>(units);
     psad_ = alloc<uint32_t>(units * IK_CANDS);
     lft_ = alloc<uint8_t>(units);
     txcost_ = alloc<int64_t>(units * 4);
     scan_ = alloc<uint16_t>(ScanTables::INV_SIZE);
+    // CDEF
+    for (int pl = 0; pl < 3; pl++) deblocked_[pl] = alloc<uint8_t>(plane_bytes_[pl]);
+    cdef_skip_ = alloc<uint8_t>(units);
+    cdef_sse_ = alloc<uint32_t>(units * CDEF_MAX_SETS);
+    sbs_ = (size_t)((geo_.nbx[0] + 7) >> 3) * ((geo_.nby[0] + 7) >> 3);
+    for (Out& o : outs_) o.cdef_idx = alloc<uint8_t>(sbs_);
+    sbq_ = alloc<int32_t>(sbs_ * 3);
+    sbq_host_.resize(sbs_ * 3);
+    // Intra blocks in inter frames.
+    for (Out& o : outs_) o.intra = alloc<uint8_t>(units);
+    icand_ = alloc<uint8_t>(units);
+    iwave_ = alloc<uint8_t>(units);
+    inw_ = alloc<uint8_t>((size_t)(layout_.p[0].stride >> 6) * (layout_.p[0].rows >> 6));
+    isad_ = alloc<uint16_t>(units * 8);
+    ucost_ = alloc<int64_t>(units);
+    for (int pl = 0; pl < 3; pl++) ipred_[pl] = alloc<uint8_t>(plane_bytes_[pl]);
     if (failed_) {
       *err = "out of GPU memory";
       return false;
@@ -145,14 +205,26 @@ class InterGpu : public InterStage {
     InterCtx c;
     init_inter_ctx(c, p, geo_, layout_);
     ctx_ = &c;
+    if (p.sb_q) {
+      fill_sbq(p, sbq_host_);
+      up(sbq_, sbq_host_.data(), sbq_host_.size() * sizeof(int32_t));
+      c.sbq = sbq_;
+    }
     // Uploads queue behind the kernels of the frame before.
+    // With pic_out >= 0 the encoder names the pictures of the frame.
+    if (p.pic_out >= 0) out_ = p.pic_ref;
     if (!ref_is_last_output)
       for (int pl = 0; pl < 3; pl++) up(pic_[out_][pl], ref.p[pl].data.data(), plane_bytes_[pl]);
     const int in = out_;
-    out_ ^= 1;
+    out_ = p.pic_out >= 0 ? p.pic_out : out_ ^ 1;
     for (int pl = 0; pl < 3; pl++) {
-      up(src_[pl], src.p[pl].data.data(), plane_bytes_[pl]);
-      c.src[pl] = src_[pl];
+      if (device_src_[pl]) {
+        c.src[pl] = device_src_[pl];
+        device_src_[pl] = nullptr;
+      } else {
+        up(src_[pl], src.p[pl].data.data(), plane_bytes_[pl]);
+        c.src[pl] = src_[pl];
+      }
       c.ref[pl] = pic_[in][pl];
       c.rec[pl] = pic_[out_][pl];
       c.coef[pl] = o.coef[pl];
@@ -179,22 +251,54 @@ class InterGpu : public InterStage {
     c.blk = o.blk;
     c.tx = o.tx;
     c.mv = o.mv;
-    for (int i = 0; i < 2; i++) c.field[i] = field_[i];
+    for (int i = 0; i < 3; i++) c.field[i] = field_[i];
     c.sad = o.sad;
     c.psad = psad_;
     c.lft = lft_;
     c.txcost = txcost_;
     for (int n = 2; n < 7; n++) c.iscan[n] = scan_ + ScanTables::inv_offset(n);
+    // CDEF: the frame is built in a buffer of its own and filtered into the
+    // one that becomes the reference.
+    if (c.cdef_on)
+      for (int pl = 0; pl < 3; pl++) {
+        c.cdef[pl] = c.rec[pl];
+        c.rec[pl] = deblocked_[pl];
+      }
+    c.cdef_skip = cdef_skip_;
+    c.cdef_sse = cdef_sse_;
+    c.cdef_idx = o.cdef_idx;
+    c.imode = o.intra;
+    c.icand = icand_;
+    c.iwave = iwave_;
+    c.inw = inw_;
+    c.isad = isad_;
+    c.ucost = ucost_;
+    for (int pl = 0; pl < 3; pl++) c.ipred[pl] = ipred_[pl];
+    if (p.refs > 1) {  // refs
+      for (int pl = 0; pl < 3; pl++) c.ref2[pl] = pic_[p.pic_ref2][pl];
+      c.refi = o.refi;
+      c.mv2 = o.mv2;
+      for (int i = 0; i < 3; i++) c.fref[i] = fref_[i];
+      for (int i = 0; i < 3; i++) c.field2[i] = field2_[i];
+      for (int k = 0; k < geo_.nlev; k++) {
+        c.lv2ref[k] = k ? ref2_[k] : c.ref2[0];
+        c.lv2mv[k] = lvmv2_[k];
+      }
+    }
 
     const size_t units = (size_t)c.w8 * c.h8;
     if (p.fuzz_seed) {
       fuzz_decisions(p, d);
       up(o.blk, d.blk.data(), units);
+      if (p.refs > 1) up(o.refi, d.ref.data(), units);
       up(o.mv, d.mv.data(), units * 2 * sizeof(int16_t));
+      if (c.comp) up(o.mv2, d.mv2.data(), units * 2 * sizeof(int16_t));
+      if (p.intra) up(o.intra, d.intra.data(), units);
       cudaMemsetAsync(o.sad, 0, units * sizeof(uint32_t), work_);
     }
     cudaEventRecord(uploaded_, work_);
     tock(PH_UPLOAD);
+    group_phase_ = p.fuzz_seed == 0 ? 0 : IK_PHASE_RESIDUAL;
     ik_frame(c, p.share_passes, p.fuzz_seed == 0, *this);
     cudaEventRecord(o.computed, work_);
 
@@ -203,9 +307,13 @@ class InterGpu : public InterStage {
     if (!p.fuzz_seed) {
       down(d.blk.data(), o.blk, units);
       down(d.mv.data(), o.mv, units * 2 * sizeof(int16_t));
+      if (p.refs > 1) down(d.ref.data(), o.refi, units);
+      if (c.comp) down(d.mv2.data(), o.mv2, units * 2 * sizeof(int16_t));
     }
     down(d.tx.data(), o.tx, units);
     down(d.sad.data(), o.sad, units * sizeof(uint32_t));
+    if (c.cdef_on && c.cdef_bits) down(d.cdef_idx.data(), o.cdef_idx, sbs_);
+    if (p.intra) down(d.intra.data(), o.intra, units);
     for (int pl = 0; pl < 3; pl++) {
       down(d.coef[pl].data(), o.coef[pl], plane_bytes_[pl] * sizeof(int16_t));
       down(d.eob[pl].data(), o.eob[pl], units * sizeof(uint16_t));
@@ -247,6 +355,18 @@ class InterGpu : public InterStage {
     }
     frames_++;
   }
+
+  bool set_device_source(const uint8_t* const plane[3]) override {
+    for (int pl = 0; pl < 3; pl++) device_src_[pl] = plane[pl];
+    return true;
+  }
+  bool fetch_device_source(const uint8_t* const plane[3], Frame& host) override {
+    for (int pl = 0; pl < 3; pl++)
+      if (cudaMemcpy(host.p[pl].data.data(), plane[pl], plane_bytes_[pl], cudaMemcpyDeviceToHost) != cudaSuccess)
+        return false;
+    return true;
+  }
+
   // The interface ik_frame drives: one kernel launch per step.
   template <class Step>
   void operator()(Step step, int w, int h) {
@@ -262,10 +382,34 @@ class InterGpu : public InterStage {
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
   }
-  void copy(void* dst, const void* src, size_t bytes) {
-    cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, work_);
+  // A group is one kernel launch with a block of `threads` threads per cell.
+  template <class... Step>
+  void group(int threads, int cx, int cy, const IkPart<Step>&... part) {
+    if (cx <= 0 || cy <= 0) return;
+    if (split_ >> group_phase_ & 1) {
+      ((*this)(part.step, part.w, part.h), ...);
+      return;
+    }
+    group_kernel<Step...><<<dim3(cx, cy), dim3(threads), 0, work_>>>(*ctx_, part...);
   }
-  void phase(int i) { tock(i); }
+  void phase(int i) {
+    group_phase_ = i + 1;
+    tock(i);
+  }
+  // Intra blocks in inter frames: see ik_intra_frame. One kernel runs all the
+  // waves of a round; split, every part of every wave is a kernel.
+  void enter(int i) { group_phase_ = i; }
+  template <class... Step>
+  void waves(int threads, int cx, int cy, const uint8_t* count, int max_waves,
+             const IkPart<Step>&... part) {
+    if (cx <= 0 || cy <= 0) return;
+    if (split_ >> group_phase_ & 1) {
+      for (int wave = 1; wave <= max_waves; wave++)
+        ((*this)(IkAtWave<Step>{part.step, wave}, part.w, part.h), ...);
+      return;
+    }
+    wave_kernel<Step...><<<dim3(cx, cy), dim3(threads), 0, work_>>>(*ctx_, count, cx, part...);
+  }
 
  private:
   enum { PH_UPLOAD = IK_PHASES, PH_DOWNLOAD, PHASES };
@@ -325,14 +469,27 @@ class InterGpu : public InterStage {
   std::unordered_map<const void*, size_t> pinned_;  // host buffers registered with CUDA
   bool failed_ = false;
   int prof_ = 0;  // AV1C_GPU_PROF: 1 times the phases, 2 also every kind of step
+  // Bit i: the parts of the groups of phase i run as kernels of their own
+  // instead of as one kernel per group. One kernel saves the launches, but
+  // its blocks of threads are sized for the heaviest part. Measured at 1080p
+  // on an RTX 3090 Ti, one kernel is faster for the block size decision and
+  // the sharing passes (2-4% of the frame rate together) and slower for the
+  // residual (-4%); for the rest it makes no difference. AV1C_GPU_SPLIT
+  // overrides the choice.
+  unsigned split_ = 1u << IK_PHASE_PYRAMID | 1u << IK_PHASE_SEARCH | 1u << IK_PHASE_REFINE |
+                    1u << IK_PHASE_RESIDUAL;
+  int group_phase_ = 0;
   std::map<std::string, double> step_ms_;
   int out_ = 0;  // index in pic_ of the last reconstruction
   size_t plane_bytes_[3] = {0, 0, 0};
   uint8_t* src_[3] = {};
-  uint8_t* pic_[2][3] = {};
+  const uint8_t* device_src_[3] = {};  // set_device_source: the source of the next frame
+  uint8_t* pic_[INTER_PICS][3] = {};
   uint8_t* cur_[5] = {};
   uint8_t* ref_[5] = {};
+  uint8_t* ref2_[5] = {};  // pyramid of reference 1 (search2)
   int16_t* lvmv_[5] = {};
+  int16_t* lvmv2_[5] = {};
   IkNode* nodes_[4] = {};
   // The results of a frame on the device, and what tells when they are
   // computed and when they have reached the host.
@@ -341,16 +498,22 @@ class InterGpu : public InterStage {
     uint8_t* tx = nullptr;
     int16_t* mv = nullptr;
     uint32_t* sad = nullptr;
+    uint8_t* intra = nullptr;  // intra blocks in inter frames: InterData::intra
+    uint8_t* refi = nullptr;  // InterData::ref
+    int16_t* mv2 = nullptr;   // InterData::mv2
     int16_t* coef[3] = {};
     uint16_t* eob[3] = {};
     cudaEvent_t computed = nullptr, fetched = nullptr;
     InterData* d = nullptr;  // where they go, until finish()
+    uint8_t* cdef_idx = nullptr;  // CDEF: strength set per superblock
   };
   Out outs_[2];
   int set_ = 0;  // index in outs_ of the frame begun last
   cudaStream_t work_ = nullptr, fetch_ = nullptr;
   cudaEvent_t uploaded_ = nullptr;
-  int16_t* field_[2] = {};
+  int16_t* field_[3] = {};
+  int16_t* field2_[3] = {};
+  uint8_t* fref_[3] = {};  // refs
   uint32_t* psad_ = nullptr;
   uint8_t* lft_ = nullptr;
   int64_t* txcost_ = nullptr;
@@ -364,6 +527,20 @@ class InterGpu : public InterStage {
   uint32_t* colsse_ = nullptr;
   const InterCtx* ctx_ = nullptr;
   uint16_t* scan_ = nullptr;
+  // CDEF
+  uint8_t* deblocked_[3] = {};  // the frame before the filter
+  uint8_t* cdef_skip_ = nullptr;
+  uint32_t* cdef_sse_ = nullptr;
+  size_t sbs_ = 0;  // superblocks of a frame
+  int32_t* sbq_ = nullptr;         // InterCtx::sbq
+  std::vector<int32_t> sbq_host_;  // what is uploaded to it
+  // Intra blocks in inter frames.
+  uint8_t* icand_ = nullptr;
+  uint8_t* iwave_ = nullptr;
+  uint8_t* inw_ = nullptr;
+  uint16_t* isad_ = nullptr;
+  int64_t* ucost_ = nullptr;
+  uint8_t* ipred_[3] = {};
   std::chrono::steady_clock::time_point t0_;
   double ms_[PHASES] = {};
   double wait_ms_[3] = {};  // host time in begin() before and in its wait, and in finish()

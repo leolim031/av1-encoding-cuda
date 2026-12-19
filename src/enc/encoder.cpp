@@ -1,5 +1,8 @@
 #include "encoder.h"
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -65,6 +68,7 @@ struct EntropyProbe {
 struct MvStack {
   int num = 0;
   int16_t mv[MAX_REF_MV_STACK_SIZE + 1][2];
+  int16_t mv2[MAX_REF_MV_STACK_SIZE + 1][2];  // compound blocks: into the second reference
   int weight[MAX_REF_MV_STACK_SIZE + 1];
   int new_ctx = 0, ref_ctx = 0, zero_ctx = 0;
   uint8_t drl_ctx[MAX_REF_MV_STACK_SIZE];
@@ -97,6 +101,80 @@ struct IntraChoice {
   int angle;  // AngleDeltaY / AngleDeltaUV
 };
 
+#if defined(__SSE2__) || defined(_M_X64)
+// The 8x8 case of satd_block.
+uint32_t satd_8x8(const uint8_t* a, int as, const uint8_t* b, int bs) {
+  __m128i r[8];
+  const __m128i z = _mm_setzero_si128();
+  for (int i = 0; i < 8; i++)
+    r[i] = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i*)(a + i * as)), z),
+                         _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i*)(b + i * bs)), z));
+  for (int pass = 0; pass < 2; pass++) {
+    const __m128i a0 = _mm_add_epi16(r[0], r[1]), a1 = _mm_sub_epi16(r[0], r[1]);
+    const __m128i a2 = _mm_add_epi16(r[2], r[3]), a3 = _mm_sub_epi16(r[2], r[3]);
+    const __m128i a4 = _mm_add_epi16(r[4], r[5]), a5 = _mm_sub_epi16(r[4], r[5]);
+    const __m128i a6 = _mm_add_epi16(r[6], r[7]), a7 = _mm_sub_epi16(r[6], r[7]);
+    const __m128i b0 = _mm_add_epi16(a0, a2), b1 = _mm_add_epi16(a1, a3);
+    const __m128i b2 = _mm_sub_epi16(a0, a2), b3 = _mm_sub_epi16(a1, a3);
+    const __m128i b4 = _mm_add_epi16(a4, a6), b5 = _mm_add_epi16(a5, a7);
+    const __m128i b6 = _mm_sub_epi16(a4, a6), b7 = _mm_sub_epi16(a5, a7);
+    r[0] = _mm_add_epi16(b0, b4), r[1] = _mm_add_epi16(b1, b5);
+    r[2] = _mm_add_epi16(b2, b6), r[3] = _mm_add_epi16(b3, b7);
+    r[4] = _mm_sub_epi16(b0, b4), r[5] = _mm_sub_epi16(b1, b5);
+    r[6] = _mm_sub_epi16(b2, b6), r[7] = _mm_sub_epi16(b3, b7);
+    if (pass) break;
+    // Transpose, so that the second pass works along the rows.
+    const __m128i t0 = _mm_unpacklo_epi16(r[0], r[1]), t1 = _mm_unpackhi_epi16(r[0], r[1]);
+    const __m128i t2 = _mm_unpacklo_epi16(r[2], r[3]), t3 = _mm_unpackhi_epi16(r[2], r[3]);
+    const __m128i t4 = _mm_unpacklo_epi16(r[4], r[5]), t5 = _mm_unpackhi_epi16(r[4], r[5]);
+    const __m128i t6 = _mm_unpacklo_epi16(r[6], r[7]), t7 = _mm_unpackhi_epi16(r[6], r[7]);
+    const __m128i u0 = _mm_unpacklo_epi32(t0, t2), u1 = _mm_unpackhi_epi32(t0, t2);
+    const __m128i u2 = _mm_unpacklo_epi32(t1, t3), u3 = _mm_unpackhi_epi32(t1, t3);
+    const __m128i u4 = _mm_unpacklo_epi32(t4, t6), u5 = _mm_unpackhi_epi32(t4, t6);
+    const __m128i u6 = _mm_unpacklo_epi32(t5, t7), u7 = _mm_unpackhi_epi32(t5, t7);
+    r[0] = _mm_unpacklo_epi64(u0, u4), r[1] = _mm_unpackhi_epi64(u0, u4);
+    r[2] = _mm_unpacklo_epi64(u1, u5), r[3] = _mm_unpackhi_epi64(u1, u5);
+    r[4] = _mm_unpacklo_epi64(u2, u6), r[5] = _mm_unpackhi_epi64(u2, u6);
+    r[6] = _mm_unpacklo_epi64(u3, u7), r[7] = _mm_unpackhi_epi64(u3, u7);
+  }
+  // The coefficients are at most 64 * 255 and fit 16 bits.
+  __m128i sum = z;
+  const __m128i one = _mm_set1_epi16(1);
+  for (int i = 0; i < 8; i++)
+    sum = _mm_add_epi32(sum, _mm_madd_epi16(_mm_max_epi16(r[i], _mm_sub_epi16(z, r[i])), one));
+  sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 8));
+  sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 4));
+  return (uint32_t)_mm_cvtsi128_si32(sum) / 8;
+}
+#endif
+
+// Sum of the absolute Hadamard coefficients of the n x n (4 or 8) difference
+// of two blocks, scaled like a SAD.
+uint32_t satd_block(const uint8_t* a, int as, const uint8_t* b, int bs, int n) {
+#if defined(__SSE2__) || defined(_M_X64)
+  if (n == 8) return satd_8x8(a, as, b, bs);
+#endif
+  int32_t m[64];
+  for (int i = 0; i < n; i++)
+    for (int j = 0; j < n; j++) m[i * n + j] = (int32_t)a[i * as + j] - (int32_t)b[i * bs + j];
+  for (int pass = 0; pass < 2; pass++) {
+    const int step = pass ? n : 1, line = pass ? 1 : n;
+    for (int i = 0; i < n; i++) {
+      int32_t* v = m + i * line;
+      for (int len = 1; len < n; len <<= 1)
+        for (int j = 0; j < n; j += len << 1)
+          for (int k = j; k < j + len; k++) {
+            const int32_t x = v[k * step], y = v[(k + len) * step];
+            v[k * step] = x + y;
+            v[(k + len) * step] = x - y;
+          }
+    }
+  }
+  uint32_t sum = 0;
+  for (int i = 0; i < n * n; i++) sum += (uint32_t)av1c_abs(m[i]);
+  return sum / (uint32_t)n;
+}
+
 // Edge samples of one plane; index 16 is edge sample 0, index 15 the corner.
 struct IntraEdges {
   uint8_t above[INTRA_EDGE_MAX + 32];
@@ -127,7 +205,36 @@ struct TileEncoder {
   int32_t levels[3][32 * 32];
   IntraEdges edges[3];
   uint8_t block_decoded[3][18][18];
-  uint8_t mag[32 * 32];
+  // Levels already coded of the transform block write_coeffs is in, at most
+  // 15 each, 64 to a row: the contexts read up to two positions beyond the
+  // block, which are zero. All zero between two calls.
+  uint8_t mag[34 * 64] = {};
+  // Key frames by rate and distortion (see rd_partition).
+  struct KeyChoice {
+    IntraChoice y, uv;
+  };
+  struct KeySnap {
+    uint8_t y[64 * 64], u[32 * 32], v[32 * 32];
+    uint8_t ctx[3][4][16];
+    uint8_t mi[3][16 * 16];
+    uint8_t decoded[3][18][18];
+    bool cdef_pending, dq_pending;
+    int cur_q;
+  };
+  KeySnap snap_[2][4];          // before a block, and after it as one block; by block size
+  uint8_t sb_bl_[16 * 16];      // what was decided for the superblock: the block size and
+  KeyChoice sb_choice_[16 * 16];  // the modes of the block every 4x4 unit is in
+  bool replay_ = false;         // the superblock is coded as decided
+  double key_lambda_ = 0;       // squared error that 1/256 bit is worth
+  // CDEF
+  int cdef_bits = 0;          // cdef_bits of the frame
+  bool cdef_live = false;     // the frame is filtered, so the sets of superblocks matter
+  bool cdef_pending = false;  // the superblock has not named its strength set yet
+  // Quantizers of superblocks (read_delta_qindex).
+  const uint8_t* sbq = nullptr;  // per superblock of the frame: its quantizer; null: that of the frame
+  bool dq_pending = false;       // the superblock has not coded its quantizer yet
+  int cur_q = 0;                 // CurrentQIndex
+  int sb_q = 0;                  // the quantizer of the superblock
 
   TileEncoder(Encoder& enc, const Frame& s, int r0, int r1, int c0, int c1)
       : e(enc), src(s), mi_row_start(r0), mi_row_end(r1), mi_col_start(c0), mi_col_end(c1) {}
@@ -146,9 +253,13 @@ struct TileEncoder {
 
   void run() {
     const int q = e.q_;
-    dcq = dc_q(q);
-    acq = ac_q(q);
-    lambda_sad = acq * 0.0375f;
+    const CdefParams cp = e.cdef_params(q, !inter);
+    cdef_bits = cp.bits;
+    cdef_live = cp.filters();
+    set_q(q);
+    sbq = e.sbq_;
+    cur_q = q;
+    const bool key_rd = !inter && e.cfg_.key_rd > 0 && !e.cfg_.fuzz_seed;
     if (inter && e.have_saved_cdfs_) {
       cdf = *e.saved_cdfs_;
       cdf.start_from_saved();
@@ -169,10 +280,65 @@ struct TileEncoder {
       }
       for (int c = mi_col_start; c < mi_col_end; c += 16) {
         clear_block_decoded(r, c);
+        cdef_pending = true;  // clear_cdef
+        if (sbq) {
+          sb_q = sbq[(size_t)(r >> 4) * ((e.mi_cols_ + 15) >> 4) + (c >> 4)];
+          set_q(sb_q);
+          dq_pending = true;
+        }
+        if (key_rd) {
+          // Decide the superblock by trying, then go back and code it.
+          replay_ = false;
+          ec.set_dry(true);
+          rd_partition(r, c, 6);
+          key_state(snap_[0][3], r, c, 6, false);
+          ec.set_dry(false);
+          replay_ = true;
+        }
         encode_partition(r, c, 6);
       }
     }
     ec.finish();
+  }
+
+  // What follows the quantizer the blocks are coded with.
+  void set_q(int q) {
+    dcq = dc_q(q);
+    acq = ac_q(q);
+    lambda_sad = acq * 0.0375f;
+    key_lambda_ = (double)e.cfg_.key_lambda * acq * acq / 64.0 / 256.0;
+  }
+
+  // read_delta_qindex, which follows read_cdef: the first block of a
+  // superblock says how far its quantizer is from the one before it in the
+  // tile, unless it is the whole superblock and skipped.
+  void write_delta_q(int bl, int skip) {
+    if (!dq_pending) return;
+    dq_pending = false;
+    if (bl == 6 && skip) return;
+    const int d = (sb_q - cur_q) / (1 << e.cfg_.sb_q_res_log2), a = av1c_abs(d);
+    ec.symbol(av1c_min(a, 3), cdf.delta_q, 4);
+    if (a >= 3) {  // DELTA_Q_SMALL
+      int rem = 1;
+      while ((2 << rem) <= a - 1) rem++;
+      ec.literal(rem - 1, 3);                // delta_q_rem_bits
+      ec.literal(a - 1 - (1 << rem), rem);   // delta_q_abs_bits
+    }
+    if (a) ec.literal(d < 0, 1);
+    cur_q = sb_q;
+  }
+
+  // ---- CDEF ------------------------------------------------------------------
+
+  // read_cdef, which follows the skip flag of every block: the first block
+  // of a superblock that is not skipped names the strength set of the
+  // superblock (of its 64x64 area, which is the same thing here).
+  void write_cdef(int r, int c, int skip) {
+    if (skip || !cdef_pending) return;
+    cdef_pending = false;
+    if (cdef_bits)
+      ec.literal(cdef_live ? e.inter_->cdef_idx[(size_t)(r >> 4) * e.inter_->sbw + (c >> 4)] : 0,
+                 cdef_bits);
   }
 
   // ---- partition -----------------------------------------------------------
@@ -180,6 +346,7 @@ struct TileEncoder {
   bool decide_split(int r, int c, int bl) {
     const EncoderConfig& cfg = e.cfg_;
     if (inter) return e.inter_->blk[(size_t)(r >> 1) * e.inter_->w8 + (c >> 1)] < bl;
+    if (replay_) return sb_bl_[(r & 15) * 16 + (c & 15)] < bl;
     if (cfg.fuzz_seed) return fuzz(r, c, bl) % 3 != 0;
     if (bl > cfg.max_block_log2) return true;
     if (bl <= cfg.min_block_log2) return false;
@@ -204,24 +371,29 @@ struct TileEncoder {
     return var > qstep * qstep * k[bl];
   }
 
-  void encode_partition(int r, int c, int bl) {
-    if (r >= e.mi_rows_ || c >= e.mi_cols_) return;
-    const int half = (1 << (bl - 2)) >> 1;
-    const bool has_rows = (r + half) < e.mi_rows_;
-    const bool has_cols = (c + half) < e.mi_cols_;
+  // The CDF of the partition symbol of the block at (r, c), and its size.
+  uint16_t* partition_cdf(int r, int c, int bl, int* nsym) {
     const bool avail_u = is_inside(r - 1, c), avail_l = is_inside(r, c - 1);
     const int bsl = bl - 2;
     const int above = avail_u && (mi(e.mi_bl_, r - 1, c) - 2 < bsl);
     const int left = avail_l && (mi(e.mi_bl_, r, c - 1) - 2 < bsl);
     const int ctx = left * 2 + above;
-    uint16_t* pc;
-    int nsym = 10;
+    *nsym = bsl == 1 ? 4 : 10;
     switch (bsl) {
-      case 1: pc = cdf.partition_w8[ctx]; nsym = 4; break;
-      case 2: pc = cdf.partition_w16[ctx]; break;
-      case 3: pc = cdf.partition_w32[ctx]; break;
-      default: pc = cdf.partition_w64[ctx]; break;
+      case 1: return cdf.partition_w8[ctx];
+      case 2: return cdf.partition_w16[ctx];
+      case 3: return cdf.partition_w32[ctx];
+      default: return cdf.partition_w64[ctx];
     }
+  }
+
+  void encode_partition(int r, int c, int bl) {
+    if (r >= e.mi_rows_ || c >= e.mi_cols_) return;
+    const int half = (1 << (bl - 2)) >> 1;
+    const bool has_rows = (r + half) < e.mi_rows_;
+    const bool has_cols = (c + half) < e.mi_cols_;
+    int nsym;
+    uint16_t* pc = partition_cdf(r, c, bl, &nsym);
     auto prob = [&](int x) { return (int)pc[x - 1] - (int)pc[x]; };
     bool split;
     if (bl == 3) {
@@ -249,7 +421,7 @@ struct TileEncoder {
     }
     if (!split) {
       if (inter) encode_inter_block(r, c, bl);
-      else encode_block(r, c, bl);
+      else encode_block(r, c, bl, replay_ ? &sb_choice_[(r & 15) * 16 + (c & 15)] : nullptr);
     } else {
       const int h = 1 << (bl - 3);
       encode_partition(r, c, bl - 1);
@@ -314,9 +486,13 @@ struct TileEncoder {
     av1c_fwd_txfm2d(resid, coef, tmp, n, tx_type);
     const int tw = N > 32 ? 32 : N;
     const int shift = dq_shift_for(n);
-    const int round_q8 = 96;
+    const int round_q8 = 96, round_one = e.cfg_.key_round;
     lv[0] = av1c_quantize(coef[0], dcq, shift, round_q8);
     for (int k = 1; k < tw * tw; k++) lv[k] = av1c_quantize(coef[k], acq, shift, round_q8);
+    // A wider dead zone: a level of one must be worth its bits.
+    if (round_one != round_q8)
+      for (int k = 0; k < tw * tw; k++)
+        if (av1c_abs(lv[k]) == 1) lv[k] = av1c_quantize(coef[k], k ? acq : dcq, shift, round_one);
     const uint16_t* scan = scan_tables().get(n);
     int eob = tw * tw;
     while (eob > 0 && lv[scan[eob - 1]] == 0) eob--;
@@ -331,9 +507,16 @@ struct TileEncoder {
   // Picks the intra mode of a luma block (chroma = false) or of the two
   // chroma blocks together, by prediction SAD plus the estimated mode cost.
   // n is the log2 side of the block in the plane(s).
+  // With `top`, the ntop best choices also go there, best first; *found is
+  // how many there are.
   IntraChoice search_mode(bool chroma, int r, int c, int n, bool have_left, bool have_above,
-                          const uint16_t* mode_icdf) {
+                          const uint16_t* mode_icdf, IntraChoice* top = nullptr, int ntop = 0,
+                          int* found = nullptr) {
     const EncoderConfig& cfg = e.cfg_;
+    float top_cost[8];
+    int nfound = 0;
+    if (found) *found = 0;
+    const bool satd = !inter && cfg.key_rd > 0 && cfg.key_satd;
     if (cfg.fuzz_seed) {
       const uint32_t h = fuzz(r, c, chroma ? 101 : 100);
       IntraChoice m{(int)(h % 13), 0};
@@ -354,6 +537,13 @@ struct TileEncoder {
         intra_predict(mode, angle, n, n, have_left, have_above, edges[p].above + 16,
                       edges[p].left + 16, pred, 64);
         const Plane& sp = src.p[p];
+        if (satd) {
+          const int h = N >= 8 ? 8 : 4;
+          for (int i = 0; i < N; i += h)
+            for (int j = 0; j < N; j += h)
+              sad += satd_block(sp.row(y + i) + x + j, sp.stride, pred + i * 64 + j, 64, h);
+          continue;
+        }
         for (int i = 0; i < N; i++) {
           const uint8_t* s = sp.row(y + i) + x;
           const uint8_t* q = pred + i * 64;
@@ -366,6 +556,20 @@ struct TileEncoder {
       if (cost < best_cost) {
         best_cost = cost;
         best = IntraChoice{mode, angle};
+      }
+      if (top) {
+        int at = nfound;
+        while (at > 0 && cost < top_cost[at - 1]) at--;
+        if (at < ntop) {
+          nfound = av1c_min(nfound + 1, ntop);
+          for (int k = nfound - 1; k > at; k--) {
+            top[k] = top[k - 1];
+            top_cost[k] = top_cost[k - 1];
+          }
+          top[at] = IntraChoice{mode, angle};
+          top_cost[at] = cost;
+          *found = nfound;
+        }
       }
       return cost;
     };
@@ -392,27 +596,37 @@ struct TileEncoder {
 
   // ---- block ---------------------------------------------------------------
 
-  void encode_block(int r, int c, int bl) {
-    const int x = c * 4, y = r * 4, n4 = 1 << (bl - 2);
+  // The CDF of the luma mode of the block at (r, c) of a key frame.
+  uint16_t* key_ymode_cdf(int r, int c) {
     const bool avail_u = is_inside(r - 1, c), avail_l = is_inside(r, c - 1);
     const int above_mode = intra_mode_ctx(avail_u ? mi(e.mi_ymode_, r - 1, c) : DC_PRED);
     const int left_mode = intra_mode_ctx(avail_l ? mi(e.mi_ymode_, r, c - 1) : DC_PRED);
-    uint16_t* ymode_cdf = cdf.intra_frame_y_mode[above_mode][left_mode];
+    return cdf.intra_frame_y_mode[above_mode][left_mode];
+  }
 
-    const IntraChoice ym = search_mode(false, r, c, bl, avail_l, avail_u, ymode_cdf);
+  // Transform type of the luma block of side 1 << bl with the given mode.
+  int key_ytx(int r, int c, int bl, int ymode) {
+    static const uint8_t types[4] = {DCT_DCT, ADST_DCT, DCT_ADST, ADST_ADST};
+    if (bl > 4) return DCT_DCT;
+    if (e.cfg_.fuzz_seed) return types[fuzz(r, c, 102) & 3];
+    return e.cfg_.adst ? mode_to_txfm(ymode) : DCT_DCT;
+  }
+
+  // Codes a block of a key frame, with the given modes or those it finds.
+  void encode_block(int r, int c, int bl, const KeyChoice* forced = nullptr) {
+    const int x = c * 4, y = r * 4, n4 = 1 << (bl - 2);
+    const bool avail_u = is_inside(r - 1, c), avail_l = is_inside(r, c - 1);
+    uint16_t* ymode_cdf = key_ymode_cdf(r, c);
+
+    const IntraChoice ym = forced ? forced->y : search_mode(false, r, c, bl, avail_l, avail_u, ymode_cdf);
     const int ymode = ym.mode;
-    int ytx = DCT_DCT;
-    if (bl <= 4) {
-      static const uint8_t types[4] = {DCT_DCT, ADST_DCT, DCT_ADST, ADST_ADST};
-      if (e.cfg_.fuzz_seed) ytx = types[fuzz(r, c, 102) & 3];
-      else if (e.cfg_.adst) ytx = mode_to_txfm(ymode);
-    }
+    const int ytx = key_ytx(r, c, bl, ymode);
     int eob[3];
     eob[0] = code_tb(0, r, c, bl, ym, ytx, avail_l, avail_u, levels[0]);
 
     const int cn = bl - 1;
     uint16_t* uv_cdf = bl <= 5 ? cdf.uv_mode_cfl_allowed[ymode] : cdf.uv_mode_cfl_not_allowed[ymode];
-    const IntraChoice uvm = search_mode(true, r, c, cn, avail_l, avail_u, uv_cdf);
+    const IntraChoice uvm = forced ? forced->uv : search_mode(true, r, c, cn, avail_l, avail_u, uv_cdf);
     const int uvmode = uvm.mode;
     // The chroma transform type is implied by the chroma mode (compute_tx_type).
     const int uvtx = cn >= 5 ? DCT_DCT : mode_to_txfm(uvmode);
@@ -424,6 +638,8 @@ struct TileEncoder {
     if (avail_u) skip_ctx += mi(e.mi_skip_, r - 1, c);
     if (avail_l) skip_ctx += mi(e.mi_skip_, r, c - 1);
     ec.symbol(skip, cdf.skip[skip_ctx], 2);
+    write_cdef(r, c, skip);
+    write_delta_q(bl, skip);
     ec.symbol(ymode, ymode_cdf, 13);
     if (is_directional_mode(ymode))
       ec.symbol(ym.angle + MAX_ANGLE_DELTA, cdf.angle_delta[ymode - V_PRED], 7);
@@ -446,6 +662,162 @@ struct TileEncoder {
     }
   }
 
+  // ---- key frames by rate and distortion ------------------------------------
+  //
+  // With --key-rd a superblock is decided before it is coded: every square
+  // is coded as one block, with the luma mode that costs least of the few
+  // that predict best, and as four smaller squares, and stays what costs
+  // less: squared error plus key_lambda_ times bits. The symbol coder counts
+  // the bits meanwhile (set_dry), so the trials go through the code that
+  // writes the blocks; key_state() takes what a block changes back.
+
+  // Copies what coding the block of side 1 << bl at (r, c) changes to s
+  // (save) or back from it: the reconstruction, the contexts of the
+  // coefficients, the block sizes, modes and skip flags, the flags of what is
+  // decoded and whether the superblock has named its CDEF strength.
+  void key_state(KeySnap& s, int r, int c, int bl, bool save) {
+    const int n4 = 1 << (bl - 2);
+    for (int p = 0; p < 3; p++) {
+      const int ss = p > 0;
+      Plane& rec = e.recon_.p[p];
+      const int N = (4 * n4) >> ss, x = (c * 4) >> ss, y = (r * 4) >> ss;
+      uint8_t* buf = p == 0 ? s.y : (p == 1 ? s.u : s.v);
+      const int w = av1c_min(N, rec.stride - x), h = av1c_min(N, rec.rows - y);
+      for (int i = 0; i < h; i++) {
+        if (save) memcpy(buf + i * N, rec.row(y + i) + x, w);
+        else memcpy(rec.row(y + i) + x, buf + i * N, w);
+      }
+      const int n = n4 >> ss;
+      uint8_t* ctx[4] = {above_level[p].data() + (c >> ss), above_dc[p].data() + (c >> ss),
+                         left_level[p].data() + (r >> ss), left_dc[p].data() + (r >> ss)};
+      for (int k = 0; k < 4; k++) {
+        if (save) memcpy(s.ctx[p][k], ctx[k], n);
+        else memcpy(ctx[k], s.ctx[p][k], n);
+      }
+    }
+    std::vector<uint8_t>* mis[3] = {&e.mi_bl_, &e.mi_ymode_, &e.mi_skip_};
+    const int h4 = av1c_min(n4, e.mi_rows_ - r), w4 = av1c_min(n4, e.mi_cols_ - c);
+    for (int k = 0; k < 3; k++)
+      for (int i = 0; i < h4; i++) {
+        if (save) memcpy(s.mi[k] + i * 16, &mi(*mis[k], r + i, c), w4);
+        else memcpy(&mi(*mis[k], r + i, c), s.mi[k] + i * 16, w4);
+      }
+    if (save) {
+      memcpy(s.decoded, block_decoded, sizeof(block_decoded));
+      s.cdef_pending = cdef_pending;
+      s.dq_pending = dq_pending;
+      s.cur_q = cur_q;
+    } else {
+      memcpy(block_decoded, s.decoded, sizeof(block_decoded));
+      cdef_pending = s.cdef_pending;
+      dq_pending = s.dq_pending;
+      cur_q = s.cur_q;
+    }
+  }
+
+  // Squared error of the reconstruction of plane p in the square of side
+  // 1 << n (in the plane) at MI position (r, c).
+  uint64_t key_sse(int p, int r, int c, int n) {
+    const int ss = p > 0, N = 1 << n, x = (c * 4) >> ss, y = (r * 4) >> ss;
+    const Plane& rec = e.recon_.p[p];
+    const Plane& sp = src.p[p];
+    uint64_t sse = 0;
+    for (int i = 0; i < N; i++) {
+      const uint8_t* a = sp.row(y + i) + x;
+      const uint8_t* b = rec.row(y + i) + x;
+      uint32_t row = 0;
+      for (int j = 0; j < N; j++) row += (uint32_t)((a[j] - b[j]) * (a[j] - b[j]));
+      sse += row;
+    }
+    return sse;
+  }
+
+  // Codes the block at (r, c) with the modes that cost least, counting, and
+  // returns the cost; `out` are the modes.
+  double rd_block(int r, int c, int bl, KeyChoice& out) {
+    const int x = c * 4, y = r * 4, n4 = 1 << (bl - 2);
+    const bool avail_u = is_inside(r - 1, c), avail_l = is_inside(r, c - 1);
+    uint16_t* ymode_cdf = key_ymode_cdf(r, c);
+    IntraChoice cand[8];
+    int nc = 0;
+    out.y = search_mode(false, r, c, bl, avail_l, avail_u, ymode_cdf, cand, av1c_clamp(e.cfg_.key_rd, 1, 8), &nc);
+    if (nc > 1) {
+      uint8_t* ctx[4] = {above_level[0].data() + c, above_dc[0].data() + c, left_level[0].data() + r,
+                         left_dc[0].data() + r};
+      uint8_t keep[4][16];
+      for (int k = 0; k < 4; k++) memcpy(keep[k], ctx[k], n4);
+      double best = 1e300;
+      for (int i = 0; i < nc; i++) {
+        const uint64_t b0 = ec.dry_bits();
+        ec.symbol(cand[i].mode, ymode_cdf, 13);
+        if (is_directional_mode(cand[i].mode))
+          ec.symbol(cand[i].angle + MAX_ANGLE_DELTA, cdf.angle_delta[cand[i].mode - V_PRED], 7);
+        const int ytx = key_ytx(r, c, bl, cand[i].mode);
+        const int eob = code_tb(0, r, c, bl, cand[i], ytx, avail_l, avail_u, levels[0]);
+        if (eob) {
+          write_coeffs(0, x, y, bl, bl, ytx, cand[i].mode, false, levels[0], eob);
+          for (int k = 0; k < 4; k++) memcpy(ctx[k], keep[k], n4);
+        }
+        const double cost = (double)key_sse(0, r, c, bl) + key_lambda_ * (double)(ec.dry_bits() - b0);
+        if (cost < best) {
+          best = cost;
+          out.y = cand[i];
+        }
+      }
+    }
+    const int cn = bl - 1;
+    uint16_t* uv_cdf = bl <= 5 ? cdf.uv_mode_cfl_allowed[out.y.mode] : cdf.uv_mode_cfl_not_allowed[out.y.mode];
+    out.uv = search_mode(true, r, c, cn, avail_l, avail_u, uv_cdf);
+    const uint64_t b0 = ec.dry_bits();
+    encode_block(r, c, bl, &out);
+    return (double)(key_sse(0, r, c, bl) + key_sse(1, r, c, cn) + key_sse(2, r, c, cn)) +
+           key_lambda_ * (double)(ec.dry_bits() - b0);
+  }
+
+  // Decides the square of side 1 << bl at (r, c), leaves it coded (counting)
+  // and returns what it costs. The decisions go to sb_bl_ and sb_choice_.
+  double rd_partition(int r, int c, int bl) {
+    if (r >= e.mi_rows_ || c >= e.mi_cols_) return 0;
+    const EncoderConfig& cfg = e.cfg_;
+    const int n4 = 1 << (bl - 2), half = n4 >> 1;
+    const bool fits = (r + half) < e.mi_rows_ && (c + half) < e.mi_cols_;
+    const bool must_split = bl > 3 && (!fits || bl > cfg.max_block_log2);
+    const bool may_split = bl > 3 && bl > cfg.min_block_log2;
+    int nsym;
+    uint16_t* pc = partition_cdf(r, c, bl, &nsym);
+    KeySnap& before = snap_[0][bl - 3];
+    KeySnap& whole = snap_[1][bl - 3];
+    key_state(before, r, c, bl, true);
+    double none = 1e300;
+    KeyChoice choice{};
+    if (!must_split) {
+      none = key_lambda_ * SymbolEncoder::cost_q8(pc, PARTITION_NONE) + rd_block(r, c, bl, choice);
+      // A block without a residual is not worth splitting.
+      const bool done = !may_split || (cfg.key_rd_prune && mi(e.mi_skip_, r, c));
+      if (!done) {
+        key_state(whole, r, c, bl, true);
+        key_state(before, r, c, bl, false);
+      } else {
+        for (int i = 0; i < n4; i++)
+          for (int j = 0; j < n4; j++) {
+            sb_bl_[((r + i) & 15) * 16 + ((c + j) & 15)] = (uint8_t)bl;
+            sb_choice_[((r + i) & 15) * 16 + ((c + j) & 15)] = choice;
+          }
+        return none;
+      }
+    }
+    double split = fits ? key_lambda_ * SymbolEncoder::cost_q8(pc, PARTITION_SPLIT) : 0;
+    for (int k = 0; k < 4 && split < none; k++) split += rd_partition(r + (k >> 1) * half, c + (k & 1) * half, bl - 1);
+    if (split < none) return split;
+    key_state(whole, r, c, bl, false);
+    for (int i = 0; i < n4; i++)
+      for (int j = 0; j < n4; j++) {
+        sb_bl_[((r + i) & 15) * 16 + ((c + j) & 15)] = (uint8_t)bl;
+        sb_choice_[((r + i) & 15) * 16 + ((c + j) & 15)] = choice;
+      }
+    return none;
+  }
+
   void reset_block_context(int r, int c, int n4) {
     for (int p = 0; p < 3; p++) {
       const int ss = p > 0;
@@ -458,24 +830,66 @@ struct TileEncoder {
 
   int16_t* mi_mv(int r, int c) { return &e.mi_mv_[((size_t)r * e.mi_stride_ + c) * 2]; }
 
-  // Add reference motion vector process for a block that uses LAST_FRAME only.
+  int16_t* mi_mv2(int r, int c) { return &e.mi_mv2_[((size_t)r * e.mi_stride_ + c) * 2]; }
+
+  // The references of the block find_mv_stack works for; stack_ref2 is 0
+  // unless it is a compound block.
+  int stack_ref = LAST_FRAME, stack_ref2 = 0;
+
+  static bool has_newmv(int mode) {
+    return mode == NEWMV || mode == NEW_NEWMV || mode == NEAR_NEWMV || mode == NEW_NEARMV ||
+           mode == NEAREST_NEWMV || mode == NEW_NEARESTMV;
+  }
+  // Lower precision process, quarter sample.
+  static void lower_precision(const int16_t* m, int out[2]) {
+    for (int i = 0; i < 2; i++) out[i] = (m[i] & 1) ? m[i] + (m[i] > 0 ? -1 : 1) : m[i];
+  }
+
+  // Add reference motion vector process with the search stack and compound
+  // search stack processes.
   void add_ref_mv(int mr, int mc, int weight, MvStack& s, int& found, int& new_count) {
-    if (mi(e.mi_ref_, mr, mc) != LAST_FRAME) return;
-    int cand[2] = {mi_mv(mr, mc)[0], mi_mv(mr, mc)[1]};
-    for (int i = 0; i < 2; i++)  // lower precision process, quarter sample
-      if (cand[i] & 1) cand[i] += cand[i] > 0 ? -1 : 1;
-    if (mi(e.mi_ymode_, mr, mc) == NEWMV) new_count++;
-    found = 1;
-    for (int i = 0; i < s.num; i++)
-      if (s.mv[i][0] == cand[0] && s.mv[i][1] == cand[1]) {
-        s.weight[i] += weight;
-        return;
+    const int ref[2] = {mi(e.mi_ref_, mr, mc), mi(e.mi_ref2_, mr, mc)};
+    if (ref[0] <= INTRA_FRAME) return;
+    const bool is_new = has_newmv(mi(e.mi_ymode_, mr, mc));
+    if (stack_ref2) {
+      if (ref[0] != stack_ref || ref[1] != stack_ref2) return;
+      int a[2], b[2];
+      lower_precision(mi_mv(mr, mc), a);
+      lower_precision(mi_mv2(mr, mc), b);
+      found = 1;
+      new_count += is_new;
+      for (int i = 0; i < s.num; i++)
+        if (s.mv[i][0] == a[0] && s.mv[i][1] == a[1] && s.mv2[i][0] == b[0] && s.mv2[i][1] == b[1]) {
+          s.weight[i] += weight;
+          return;
+        }
+      if (s.num < MAX_REF_MV_STACK_SIZE) {
+        s.mv[s.num][0] = (int16_t)a[0];
+        s.mv[s.num][1] = (int16_t)a[1];
+        s.mv2[s.num][0] = (int16_t)b[0];
+        s.mv2[s.num][1] = (int16_t)b[1];
+        s.weight[s.num] = weight;
+        s.num++;
       }
-    if (s.num < MAX_REF_MV_STACK_SIZE) {
-      s.mv[s.num][0] = (int16_t)cand[0];
-      s.mv[s.num][1] = (int16_t)cand[1];
-      s.weight[s.num] = weight;
-      s.num++;
+      return;
+    }
+    for (int list = 0; list < 2; list++) {
+      if (ref[list] != stack_ref) continue;
+      int cand[2];
+      lower_precision(list ? mi_mv2(mr, mc) : mi_mv(mr, mc), cand);
+      new_count += is_new;
+      found = 1;
+      int i = 0;
+      for (; i < s.num; i++)
+        if (s.mv[i][0] == cand[0] && s.mv[i][1] == cand[1]) break;
+      if (i < s.num) {
+        s.weight[i] += weight;
+      } else if (s.num < MAX_REF_MV_STACK_SIZE) {
+        s.mv[s.num][0] = (int16_t)cand[0];
+        s.mv[s.num][1] = (int16_t)cand[1];
+        s.weight[s.num] = weight;
+        s.num++;
+      }
     }
   }
 
@@ -532,17 +946,19 @@ struct TileEncoder {
           std::swap(s.weight[i - 1], s.weight[i]);
           std::swap(s.mv[i - 1][0], s.mv[i][0]);
           std::swap(s.mv[i - 1][1], s.mv[i][1]);
+          std::swap(s.mv2[i - 1][0], s.mv2[i][0]);
+          std::swap(s.mv2[i - 1][1], s.mv2[i][1]);
           new_end = i;
         }
       end = new_end;
     }
   }
 
-  // Find MV stack process for a single-reference LAST_FRAME block without
-  // global motion and without temporal candidates.
+  // Find MV stack process for a block with the references stack_ref and
+  // stack_ref2, without global motion and without temporal candidates.
   void find_mv_stack(int r, int c, int bl, MvStack& s) {
     const int b4 = 1 << (bl - 2);
-    s.num = 0;
+    memset(&s, 0, sizeof(s));
     int new_count = 0, found = 0;
     scan_row(r, c, b4, -1, s, found, new_count);
     int found_above = found;
@@ -578,13 +994,32 @@ struct TileEncoder {
       const int w4 = av1c_min(av1c_min(16, b4), e.mi_cols_ - c);
       const int h4 = av1c_min(av1c_min(16, b4), e.mi_rows_ - r);
       const int num4 = av1c_min(w4, h4);
+      // Compound blocks: vectors of neighbours into the same reference
+      // (RefIdMvs) and into another one (RefDiffMvs), per list. No reference
+      // has a sign bias, so no vector is negated.
+      int16_t id_mv[2][2][2], diff_mv[2][2][2];
+      int id_n[2] = {0, 0}, diff_n[2] = {0, 0};
       for (int pass = 0; pass < 2; pass++) {
         int idx = 0;
         while (idx < num4 && s.num < 2) {
           const int mr = pass == 0 ? r - 1 : r + idx, mc = pass == 0 ? c + idx : c - 1;
           if (!is_inside(mr, mc)) break;
-          if (mi(e.mi_ref_, mr, mc) > INTRA_FRAME) {
-            const int16_t* m = mi_mv(mr, mc);
+          const int ref[2] = {mi(e.mi_ref_, mr, mc), mi(e.mi_ref2_, mr, mc)};
+          for (int cl = 0; cl < 2; cl++) {
+            if (ref[cl] <= INTRA_FRAME) continue;
+            const int16_t* m = cl ? mi_mv2(mr, mc) : mi_mv(mr, mc);
+            if (stack_ref2) {
+              for (int list = 0; list < 2; list++) {
+                if (ref[cl] == (list ? stack_ref2 : stack_ref) && id_n[list] < 2) {
+                  id_mv[list][id_n[list]][0] = m[0];
+                  id_mv[list][id_n[list]++][1] = m[1];
+                } else if (diff_n[list] < 2) {
+                  diff_mv[list][diff_n[list]][0] = m[0];
+                  diff_mv[list][diff_n[list]++][1] = m[1];
+                }
+              }
+              continue;
+            }
             int i = 0;
             for (; i < s.num; i++)
               if (s.mv[i][0] == m[0] && s.mv[i][1] == m[1]) break;
@@ -598,7 +1033,27 @@ struct TileEncoder {
           idx += 1 << (mi(e.mi_bl_, mr, mc) - 2);
         }
       }
-      for (int i = s.num; i < 2; i++) s.mv[i][0] = s.mv[i][1] = 0;  // GlobalMvs[0]
+      if (stack_ref2) {
+        int16_t comb[2][2][2] = {};  // [position][list]; what stays zero is GlobalMvs
+        for (int list = 0; list < 2; list++) {
+          int n = 0;
+          for (int i = 0; i < id_n[list]; i++, n++) memcpy(comb[n][list], id_mv[list][i], 4);
+          for (int i = 0; i < diff_n[list] && n < 2; i++, n++) memcpy(comb[n][list], diff_mv[list][i], 4);
+        }
+        auto push = [&](int k) {
+          memcpy(s.mv[s.num], comb[k][0], 4);
+          memcpy(s.mv2[s.num], comb[k][1], 4);
+          s.weight[s.num++] = 2;
+        };
+        if (s.num == 1) {
+          push(memcmp(comb[0][0], s.mv[0], 4) == 0 && memcmp(comb[0][1], s.mv2[0], 4) == 0 ? 1 : 0);
+        } else {
+          push(0);
+          push(1);
+        }
+      } else {
+        for (int i = s.num; i < 2; i++) s.mv[i][0] = s.mv[i][1] = 0;  // GlobalMvs[0]
+      }
     }
 
     // Context and clamping process.
@@ -616,6 +1071,8 @@ struct TileEncoder {
     for (int i = 0; i < s.num; i++) {
       s.mv[i][0] = (int16_t)av1c_clamp(s.mv[i][0], top - border, bottom + border);
       s.mv[i][1] = (int16_t)av1c_clamp(s.mv[i][1], left - border, right + border);
+      s.mv2[i][0] = (int16_t)av1c_clamp(s.mv2[i][0], top - border, bottom + border);
+      s.mv2[i][1] = (int16_t)av1c_clamp(s.mv2[i][1], left - border, right + border);
     }
     if (close_matches == 0) {
       s.new_ctx = av1c_min(total_matches, 1);
@@ -696,8 +1153,11 @@ struct TileEncoder {
   void encode_inter_block(int r, int c, int bl) {
     const InterData& d = *e.inter_;
     const size_t unit = (size_t)(r >> 1) * d.w8 + (c >> 1);
+    if (d.intra[unit]) return encode_intra_in_inter(r, c, bl);
     const int n4 = 1 << (bl - 2);
     const int16_t mv[2] = {d.mv[unit * 2], d.mv[unit * 2 + 1]};
+    const bool comp = d.comp && d.ref[unit] == 2;
+    const int16_t mv2[2] = {comp ? d.mv2[unit * 2] : (int16_t)0, comp ? d.mv2[unit * 2 + 1] : (int16_t)0};
     const int tx = d.tx[unit];
     int any = d.eob[1][unit] | d.eob[2][unit];
     for_each_tb(r, c, bl, tx, [&](int tr, int tc) { any |= d.eob[0][(size_t)(tr >> 1) * d.w8 + (tc >> 1)]; });
@@ -706,59 +1166,160 @@ struct TileEncoder {
     const int above_ref = avail_u ? mi(e.mi_ref_, r - 1, c) : INTRA_FRAME;
     const int left_ref = avail_l ? mi(e.mi_ref_, r, c - 1) : INTRA_FRAME;
     const bool above_intra = above_ref <= INTRA_FRAME, left_intra = left_ref <= INTRA_FRAME;
+    // The second reference of the neighbours: 0 unless one is a compound block.
+    const int above_ref2 = avail_u ? mi(e.mi_ref2_, r - 1, c) : 0;
+    const int left_ref2 = avail_l ? mi(e.mi_ref2_, r, c - 1) : 0;
+    const bool above_single = above_ref2 <= INTRA_FRAME, left_single = left_ref2 <= INTRA_FRAME;
 
     const size_t bits0 = ec.bits_used();
     int skip_ctx = 0;
     if (avail_u) skip_ctx += mi(e.mi_skip_, r - 1, c);
     if (avail_l) skip_ctx += mi(e.mi_skip_, r, c - 1);
     ec.symbol(skip, cdf.skip[skip_ctx], 2);
+    write_cdef(r, c, skip);
+    write_delta_q(bl, skip);
 
     int inter_ctx = 0;
     if (avail_u && avail_l) inter_ctx = (left_intra && above_intra) ? 3 : (left_intra || above_intra);
     else if (avail_u || avail_l) inter_ctx = 2 * (avail_u ? above_intra : left_intra);
     ec.symbol(1, cdf.is_inter[inter_ctx], 2);
 
-    // read_ref_frames: LAST_FRAME is single_ref_p1 = 0, p3 = 0, p4 = 0.
+    // read_ref_frames. count_refs counts both references of the neighbours;
+    // a reference that is not there is 0.
     auto count = [&](int lo, int hi) {
-      return (avail_u && above_ref >= lo && above_ref <= hi) +
-             (avail_l && left_ref >= lo && left_ref <= hi);
+      auto in = [&](int f) { return f >= lo && f <= hi; };
+      return in(above_ref) + in(above_ref2) + in(left_ref) + in(left_ref2);
     };
     auto count_ctx = [](int a, int b) { return a < b ? 0 : (a == b ? 1 : 2); };
-    ec.symbol(0, cdf.single_ref[count_ctx(count(LAST_FRAME, GOLDEN_FRAME),
-                                          count(BWDREF_FRAME, ALTREF_FRAME))][0], 2);
-    ec.symbol(0, cdf.single_ref[count_ctx(count(LAST_FRAME, LAST2_FRAME),
-                                          count(LAST3_FRAME, GOLDEN_FRAME))][2], 2);
-    ec.symbol(0, cdf.single_ref[count_ctx(count(LAST_FRAME, LAST_FRAME),
-                                          count(LAST2_FRAME, LAST2_FRAME))][3], 2);
+    const int fwd_ctx = count_ctx(count(LAST_FRAME, GOLDEN_FRAME), count(BWDREF_FRAME, ALTREF_FRAME));
+    if (d.comp) {  // reference_select: comp_mode
+      auto backward = [](int f) { return f >= BWDREF_FRAME && f <= ALTREF_FRAME; };
+      int ctx = 1;
+      if (avail_u && avail_l) {
+        if (above_single && left_single) ctx = backward(above_ref) ^ backward(left_ref);
+        else if (above_single) ctx = 2 + (backward(above_ref) || above_intra);
+        else if (left_single) ctx = 2 + (backward(left_ref) || left_intra);
+        else ctx = 4;
+      } else if (avail_u) {
+        ctx = above_single ? backward(above_ref) : 3;
+      } else if (avail_l) {
+        ctx = left_single ? backward(left_ref) : 3;
+      }
+      ec.symbol(comp, cdf.comp_mode[ctx], 2);
+    }
+    const int ref = comp || !(d.refs > 1 && d.ref[unit] == 1) ? LAST_FRAME : GOLDEN_FRAME;
+    if (comp) {
+      // LAST_FRAME with GOLDEN_FRAME: comp_ref_type = UNIDIR_COMP_REFERENCE,
+      // uni_comp_ref = 0, uni_comp_ref_p1 = 1, uni_comp_ref_p2 = 1.
+      auto samedir = [](int a, int b) { return (a >= BWDREF_FRAME) == (b >= BWDREF_FRAME); };
+      const bool above_comp = avail_u && !above_intra && !above_single;
+      const bool left_comp = avail_l && !left_intra && !left_single;
+      const bool above_uni = above_comp && samedir(above_ref, above_ref2);
+      const bool left_uni = left_comp && samedir(left_ref, left_ref2);
+      int ctx = 2;
+      if (avail_u && !above_intra && avail_l && !left_intra) {
+        const int sd = samedir(above_ref, left_ref);
+        if (!above_comp && !left_comp) ctx = 1 + 2 * sd;
+        else if (!above_comp) ctx = !left_uni ? 1 : 3 + sd;
+        else if (!left_comp) ctx = !above_uni ? 1 : 3 + sd;
+        else if (!above_uni && !left_uni) ctx = 0;
+        else if (!above_uni || !left_uni) ctx = 2;
+        else ctx = 3 + ((above_ref == BWDREF_FRAME) == (left_ref == BWDREF_FRAME));
+      } else if (avail_u && avail_l) {
+        if (above_comp) ctx = 1 + 2 * above_uni;
+        else if (left_comp) ctx = 1 + 2 * left_uni;
+      } else if (above_comp) {
+        ctx = 4 * above_uni;
+      } else if (left_comp) {
+        ctx = 4 * left_uni;
+      }
+      ec.symbol(0, cdf.comp_ref_type[ctx], 2);
+      ec.symbol(0, cdf.uni_comp_ref[fwd_ctx][0], 2);
+      ec.symbol(1, cdf.uni_comp_ref[count_ctx(count(LAST2_FRAME, LAST2_FRAME),
+                                              count(LAST3_FRAME, GOLDEN_FRAME))][1], 2);
+      ec.symbol(1, cdf.uni_comp_ref[count_ctx(count(LAST3_FRAME, LAST3_FRAME),
+                                              count(GOLDEN_FRAME, GOLDEN_FRAME))][2], 2);
+    } else {
+      // LAST_FRAME is single_ref_p1 = 0, p3 = 0, p4 = 0; GOLDEN_FRAME is
+      // single_ref_p1 = 0, p3 = 1, p5 = 1.
+      ec.symbol(0, cdf.single_ref[fwd_ctx][0], 2);
+      ec.symbol(ref == GOLDEN_FRAME, cdf.single_ref[count_ctx(count(LAST_FRAME, LAST2_FRAME),
+                                                            count(LAST3_FRAME, GOLDEN_FRAME))][2], 2);
+      if (ref == GOLDEN_FRAME)
+        ec.symbol(1, cdf.single_ref[count_ctx(count(LAST3_FRAME, LAST3_FRAME),
+                                              count(GOLDEN_FRAME, GOLDEN_FRAME))][4], 2);
+      else
+        ec.symbol(0, cdf.single_ref[count_ctx(count(LAST_FRAME, LAST_FRAME),
+                                              count(LAST2_FRAME, LAST2_FRAME))][3], 2);
+    }
 
     MvStack st;
+    stack_ref = ref;
+    stack_ref2 = comp ? GOLDEN_FRAME : 0;
     find_mv_stack(r, c, bl, st);
     auto same = [&](int i) { return st.mv[i][0] == mv[0] && st.mv[i][1] == mv[1]; };
+    auto same2 = [&](int i) { return st.mv2[i][0] == mv2[0] && st.mv2[i][1] == mv2[1]; };
+    auto delta_bits = [&](int i) {
+      return ik_mv_bits(mv[0] - st.mv[i][0]) + ik_mv_bits(mv[1] - st.mv[i][1]);
+    };
+    auto delta_bits2 = [&](int i) {
+      return ik_mv_bits(mv2[0] - st.mv2[i][0]) + ik_mv_bits(mv2[1] - st.mv2[i][1]);
+    };
+    // Which vectors are coded as a difference (new0: into the first
+    // reference), and from which position of the stack.
     int mode = NEWMV, ref_mv_idx = 0;
-    if (same(0)) {
-      mode = NEARESTMV;
-    } else if (same(1) || (st.num > 2 && same(2)) || (st.num > 3 && same(3))) {
-      mode = NEARMV;
-      ref_mv_idx = same(1) ? 1 : ((st.num > 2 && same(2)) ? 2 : 3);
-    } else if (mv[0] == 0 && mv[1] == 0) {
-      mode = GLOBALMV;
-    } else {
-      int best = 1 << 30;
-      for (int i = 0; i < av1c_min(av1c_max(st.num, 1), 3); i++) {
-        const int bits = ik_mv_bits(mv[0] - st.mv[i][0]) + ik_mv_bits(mv[1] - st.mv[i][1]) + i;
-        if (bits < best) {
-          best = bits;
-          ref_mv_idx = i;
+    bool new0 = false, new1 = false, near = false;
+    const int near_end = av1c_min(st.num, 4), new_end = av1c_min(av1c_max(st.num, 1), 3);
+    if (comp) {
+      mode = -1;
+      if (same(0) && same2(0)) mode = NEAREST_NEARESTMV;
+      for (int i = 1; i < near_end && mode < 0; i++)
+        if (same(i) && same2(i)) mode = NEAR_NEARMV, ref_mv_idx = i;
+      if (mode < 0 && !(mv[0] | mv[1] | mv2[0] | mv2[1])) mode = GLOBAL_GLOBALMV;
+      if (mode < 0 && same(0)) mode = NEAREST_NEWMV;
+      if (mode < 0 && same2(0)) mode = NEW_NEARESTMV;
+      for (int i = 1; i < near_end && mode < 0; i++)
+        if (same(i)) mode = NEAR_NEWMV, ref_mv_idx = i;
+      for (int i = 1; i < near_end && mode < 0; i++)
+        if (same2(i)) mode = NEW_NEARMV, ref_mv_idx = i;
+      if (mode < 0) {
+        mode = NEW_NEWMV;
+        int best = 1 << 30;
+        for (int i = 0; i < new_end; i++) {
+          const int bits = delta_bits(i) + delta_bits2(i) + i;
+          if (bits < best) best = bits, ref_mv_idx = i;
         }
       }
+      new0 = mode == NEW_NEWMV || mode == NEW_NEARESTMV || mode == NEW_NEARMV;
+      new1 = mode == NEW_NEWMV || mode == NEAREST_NEWMV || mode == NEAR_NEWMV;
+      near = mode == NEAR_NEARMV || mode == NEAR_NEWMV || mode == NEW_NEARMV;
+      ec.symbol(mode - NEAREST_NEARESTMV,
+                cdf.compound_mode[spec::Compound_Mode_Ctx_Map[st.ref_ctx >> 1][av1c_min(st.new_ctx, 4)]], 8);
+    } else {
+      if (same(0)) {
+        mode = NEARESTMV;
+      } else if (same(1) || (st.num > 2 && same(2)) || (st.num > 3 && same(3))) {
+        mode = NEARMV;
+        ref_mv_idx = same(1) ? 1 : ((st.num > 2 && same(2)) ? 2 : 3);
+      } else if (mv[0] == 0 && mv[1] == 0) {
+        mode = GLOBALMV;
+      } else {
+        int best = 1 << 30;
+        for (int i = 0; i < new_end; i++) {
+          const int bits = delta_bits(i) + i;
+          if (bits < best) best = bits, ref_mv_idx = i;
+        }
+      }
+      new0 = mode == NEWMV;
+      near = mode == NEARMV;
+      ec.symbol(mode != NEWMV, cdf.new_mv[st.new_ctx], 2);
+      if (mode != NEWMV) {
+        ec.symbol(mode != GLOBALMV, cdf.zero_mv[st.zero_ctx], 2);
+        if (mode != GLOBALMV) ec.symbol(mode != NEARESTMV, cdf.ref_mv[st.ref_ctx], 2);
+      }
     }
-    ec.symbol(mode != NEWMV, cdf.new_mv[st.new_ctx], 2);
-    if (mode != NEWMV) {
-      ec.symbol(mode != GLOBALMV, cdf.zero_mv[st.zero_ctx], 2);
-      if (mode != GLOBALMV) ec.symbol(mode != NEARESTMV, cdf.ref_mv[st.ref_ctx], 2);
-    }
-    if (mode == NEWMV || mode == NEARMV) {
-      const int first = mode == NEWMV ? 0 : 1;
+    if (mode == NEWMV || mode == NEW_NEWMV || near) {
+      const int first = near ? 1 : 0;
       for (int idx = first; idx < first + 2; idx++) {
         if (st.num > idx + 1) {
           const int more = ref_mv_idx != idx;
@@ -769,15 +1330,18 @@ struct TileEncoder {
     }
     const size_t bits1 = ec.bits_used();
     int dump_d0 = 0, dump_d1 = 0;
-    if (mode == NEWMV) {
-      const int16_t* pred = st.mv[st.num <= 1 ? 0 : ref_mv_idx];
-      const int d0 = mv[0] - pred[0], d1 = mv[1] - pred[1];
+    // assign_mv: a new vector is a difference from the stack at RefMvIdx.
+    const int pos = st.num <= 1 ? 0 : ref_mv_idx;
+    auto write_mv = [&](const int16_t* v, const int16_t* pred) {
+      const int d0 = v[0] - pred[0], d1 = v[1] - pred[1];
       dump_d0 = d0;
       dump_d1 = d1;
       ec.symbol((d1 != 0) | ((d0 != 0) << 1), cdf.mv_joint, 4);
       if (d0) write_mv_component(0, d0);
       if (d1) write_mv_component(1, d1);
-    }
+    };
+    if (new0) write_mv(mv, st.mv[pos]);
+    if (new1) write_mv(mv2, st.mv2[pos]);
     const size_t bits2 = ec.bits_used();
 
     // read_block_tx_size: skipped blocks use the largest transform.
@@ -793,16 +1357,11 @@ struct TileEncoder {
     } else {
       // One transform block: its levels are in plane layout in d.coef.
       auto code = [&](int p, int px, int py, int n, int plane_bl, int eob) {
-        const int tw = av1c_min(1 << n, 32);
         const int16_t* in = d.coef[p].data() + (size_t)py * d.coef_stride[p] + px;
-        if (eob)
-          for (int i = 0; i < tw; i++)
-            for (int j = 0; j < tw; j++) levels[p][i * tw + j] = in[i * d.coef_stride[p] + j];
         const size_t before = ec.bits_used();
-        write_coeffs(p, px, py, n, plane_bl, DCT_DCT, DC_PRED, true, levels[p], eob);
+        stats.nonzero[p] += write_coeffs(p, px, py, n, plane_bl, DCT_DCT, DC_PRED, true, in,
+                                         d.coef_stride[p], eob);
         stats.bits_plane[p] += ec.bits_used() - before;
-        if (eob)
-          for (int k = 0; k < tw * tw; k++) stats.nonzero[p] += levels[p][k] != 0;
       };
       for_each_tb(r, c, bl, tx, [&](int tr, int tc) {
         code(0, tc * 4, tr * 4, tx, bl, d.eob[0][(size_t)(tr >> 1) * d.w8 + (tc >> 1)]);
@@ -832,16 +1391,120 @@ struct TileEncoder {
     stats.tx[tx - 3]++;
     stats.blocks[bl - 3]++;
     stats.skips += skip;
-    stats.modes[mode - NEARESTMV]++;
+    stats.modes[!comp ? mode - NEARESTMV
+                      : mode == NEAREST_NEARESTMV ? 0 : mode == NEAR_NEARMV ? 1 : mode == GLOBAL_GLOBALMV ? 2 : 3]++;
+    stats.ref2 += ref != LAST_FRAME;
+    stats.comp += comp;
 
     for (int i = 0; i < n4; i++) {
       memset(&mi(e.mi_bl_, r + i, c), bl, n4);
       memset(&mi(e.mi_ymode_, r + i, c), mode, n4);
       memset(&mi(e.mi_skip_, r + i, c), skip, n4);
-      memset(&mi(e.mi_ref_, r + i, c), LAST_FRAME, n4);
+      memset(&mi(e.mi_ref_, r + i, c), ref, n4);
+      memset(&mi(e.mi_ref2_, r + i, c), comp ? GOLDEN_FRAME : 0, n4);
       for (int j = 0; j < n4; j++) {
         mi_mv(r + i, c + j)[0] = mv[0];
         mi_mv(r + i, c + j)[1] = mv[1];
+        mi_mv2(r + i, c + j)[0] = mv2[0];
+        mi_mv2(r + i, c + j)[1] = mv2[1];
+        e.mi_stamp_[(size_t)(r + i) * e.mi_stride_ + c + j] = e.stamp_;
+      }
+    }
+  }
+
+  // ---- intra blocks in inter frames ------------------------------------------
+
+  // Writes the mode info and residual of an intra block of an inter frame
+  // (intra_block_mode_info). The pixel stages chose its modes and produced
+  // its quantized coefficients; it has one luma transform block of its size.
+  void encode_intra_in_inter(int r, int c, int bl) {
+    const InterData& d = *e.inter_;
+    const size_t unit = (size_t)(r >> 1) * d.w8 + (c >> 1);
+    const int n4 = 1 << (bl - 2), cn = bl - 1, packed = d.intra[unit];
+    const int ymode = ik_intra_ymode(packed), uvmode = ik_intra_uvmode(packed);
+    const int eob[3] = {d.eob[0][unit], d.eob[1][unit], d.eob[2][unit]};
+    const int skip = !(eob[0] | eob[1] | eob[2]);
+    const bool avail_u = is_inside(r - 1, c), avail_l = is_inside(r, c - 1);
+    const bool above_intra = avail_u && mi(e.mi_ref_, r - 1, c) <= INTRA_FRAME;
+    const bool left_intra = avail_l && mi(e.mi_ref_, r, c - 1) <= INTRA_FRAME;
+
+    const size_t bits0 = ec.bits_used();
+    int skip_ctx = 0;
+    if (avail_u) skip_ctx += mi(e.mi_skip_, r - 1, c);
+    if (avail_l) skip_ctx += mi(e.mi_skip_, r, c - 1);
+    ec.symbol(skip, cdf.skip[skip_ctx], 2);
+    write_cdef(r, c, skip);
+    write_delta_q(bl, skip);
+
+    int inter_ctx = 0;
+    if (avail_u && avail_l) inter_ctx = (left_intra && above_intra) ? 3 : (left_intra || above_intra);
+    else if (avail_u || avail_l) inter_ctx = 2 * (avail_u ? above_intra : left_intra);
+    ec.symbol(0, cdf.is_inter[inter_ctx], 2);
+
+    const int mi_size = block_size_from_log2(bl);
+    ec.symbol(ymode, cdf.y_mode[spec::Size_Group[mi_size]], 13);
+    if (is_directional_mode(ymode))
+      ec.symbol(MAX_ANGLE_DELTA, cdf.angle_delta[ymode - V_PRED], 7);  // AngleDeltaY = 0
+    ec.symbol(uvmode, bl <= 5 ? cdf.uv_mode_cfl_allowed[ymode] : cdf.uv_mode_cfl_not_allowed[ymode],
+              bl <= 5 ? 14 : 13);
+    if (is_directional_mode(uvmode))
+      ec.symbol(MAX_ANGLE_DELTA, cdf.angle_delta[uvmode - V_PRED], 7);
+
+    // read_block_tx_size: an intra block codes tx_depth whether it is skipped
+    // or not; 0 is the transform of the size of the block. The context
+    // compares that size with the width of what is above and the height of
+    // what is to the left: of the block if it is an inter block, else of its
+    // transform.
+    {
+      const int max_depth = spec::Max_Tx_Depth[mi_size];
+      int above_w = 0, left_h = 0;
+      if (avail_u) above_w = 1 << (above_intra ? mi(e.mi_tx_, r - 1, c) : mi(e.mi_bl_, r - 1, c));
+      if (avail_l) left_h = 1 << (left_intra ? mi(e.mi_tx_, r, c - 1) : mi(e.mi_bl_, r, c - 1));
+      const int ctx = (above_w >= (1 << bl)) + (left_h >= (1 << bl));
+      uint16_t* depth_cdf = max_depth == 4 ? cdf.tx_64x64[ctx]
+                            : (max_depth == 3 ? cdf.tx_32x32[ctx]
+                               : (max_depth == 2 ? cdf.tx_16x16[ctx] : cdf.tx_8x8[ctx]));
+      ec.symbol(0, depth_cdf, max_depth > 1 ? 3 : 2);
+    }
+    const size_t bits1 = ec.bits_used();
+
+    if (skip) {
+      reset_block_context(r, c, n4);
+    } else {
+      auto code = [&](int p, int n) {
+        const int ss = p > 0 ? 1 : 0, px = (c * 4) >> ss, py = (r * 4) >> ss, tw = av1c_min(1 << n, 32);
+        const int16_t* in = d.coef[p].data() + (size_t)py * d.coef_stride[p] + px;
+        if (eob[p])
+          for (int i = 0; i < tw; i++)
+            for (int j = 0; j < tw; j++) levels[p][i * tw + j] = in[i * d.coef_stride[p] + j];
+        const size_t before = ec.bits_used();
+        write_coeffs(p, px, py, n, n, ik_intra_tx_type(p, bl, packed), ymode, false, levels[p], eob[p]);
+        stats.bits_plane[p] += ec.bits_used() - before;
+        if (eob[p])
+          for (int k = 0; k < tw * tw; k++) stats.nonzero[p] += levels[p][k] != 0;
+      };
+      code(0, bl);
+      code(1, cn);
+      code(2, cn);
+    }
+    stats.bits_mode += bits1 - bits0;
+    stats.bits_coef += ec.bits_used() - bits1;
+    stats.intra_bits += ec.bits_used() - bits0;
+    stats.intra_area += (size_t)1 << (2 * bl);
+    stats.tx[bl - 3]++;
+    stats.blocks[bl - 3]++;
+    stats.skips += skip;
+    stats.intra++;
+
+    for (int i = 0; i < n4; i++) {
+      memset(&mi(e.mi_bl_, r + i, c), bl, n4);
+      memset(&mi(e.mi_ymode_, r + i, c), ymode, n4);
+      memset(&mi(e.mi_skip_, r + i, c), skip, n4);
+      memset(&mi(e.mi_ref_, r + i, c), INTRA_FRAME, n4);
+      memset(&mi(e.mi_ref2_, r + i, c), 0, n4);
+      memset(&mi(e.mi_tx_, r + i, c), bl, n4);
+      for (int j = 0; j < n4; j++) {
+        mi_mv(r + i, c + j)[0] = mi_mv(r + i, c + j)[1] = 0;
         e.mi_stamp_[(size_t)(r + i) * e.mi_stride_ + c + j] = e.stamp_;
       }
     }
@@ -851,9 +1514,16 @@ struct TileEncoder {
 
   // Writes the coeffs() syntax of one transform block. (px, py) is the block
   // position in the plane, n its log2 side, plane_bl the log2 side of the
-  // prediction block in this plane.
+  // prediction block in this plane. The levels of the block are rows of
+  // `stride` values at lv. Returns how many of them are not zero. What it
+  // does is in proportion to eob, not to the size of the block.
   void write_coeffs(int plane, int px, int py, int n, int plane_bl, int tx_type, int ymode,
                     bool is_inter, const int32_t* lv, int eob) {
+    write_coeffs(plane, px, py, n, plane_bl, tx_type, ymode, is_inter, lv, av1c_min(1 << n, 32), eob);
+  }
+  template <class Level>
+  int write_coeffs(int plane, int px, int py, int n, int plane_bl, int tx_type, int ymode,
+                   bool is_inter, const Level* lv, int stride, int eob) {
     const int w4 = (1 << n) >> 2, h4 = w4;
     const int x4 = px >> 2, y4 = py >> 2;
     const int tx_size = n - 2;
@@ -888,7 +1558,7 @@ struct TileEncoder {
     }
     ec.symbol(eob == 0, cdf.txb_skip[tx_size][ctx], 2);
 
-    int cul_level = 0, dc_category = 0;
+    int cul_level = 0, dc_category = 0, nonzero = 0;
     if (eob > 0) {
       if (plane == 0 && is_inter) {
         // TX_SET_INTER_3 = { IDTX, DCT_DCT }; 64x64 is DCT only.
@@ -917,68 +1587,81 @@ struct TileEncoder {
 
       const int bwl = av1c_min(n, 5);
       const int tw = 1 << bwl, th = tw;
-      memset(mag, 0, (size_t)tw * th);
       const uint16_t* scan = scan_tables().get(n);
-      auto m3 =[&](int rr, int cc) { return (rr < th && cc < tw) ? av1c_min(mag[(rr << bwl) + cc], 3) : 0; };
-      auto m15 = [&](int rr, int cc) { return (rr < th && cc < tw) ? (int)mag[(rr << bwl) + cc] : 0; };
+      auto m3 = [&](int rr, int cc) { return av1c_min((int)mag[(rr << 6) + cc], 3); };
+      auto m15 = [&](int rr, int cc) { return (int)mag[(rr << 6) + cc]; };
+      // The coder's state as a local for the symbols of the block (see
+      // SymbolEncoder::State); nothing else may use ec until it is handed back.
+      SymbolEncoder::State st = ec.state();
+      auto& base_cdf = cdf.coeff_base[tx_size][ptype];
+      auto& br_cdf = cdf.coeff_br[av1c_min(tx_size, 3)][ptype];
+      const auto& ctx_offset = spec::Coeff_Base_Ctx_Offset[tx_size];
+      uint16_t nz[32 * 32];  // scan indices of the non-zero levels, last first
+      // The symbols of a level above NUM_BASE_LEVELS.
+      auto range = [&](int level, int pos, int row, int col) {
+        int m = m15(row, col + 1) + m15(row + 1, col) + m15(row + 1, col + 1);
+        m = av1c_min((m + 1) >> 1, 6);
+        const int rctx = pos == 0 ? m : ((row < 2 && col < 2) ? m + 7 : m + 14);
+        uint16_t* bc = br_cdf[rctx];
+        int rem = level - 1 - NUM_BASE_LEVELS;
+        for (int idx = 0; idx < COEFF_BASE_RANGE / (BR_CDF_SIZE - 1); idx++) {
+          const int k = av1c_min(rem, BR_CDF_SIZE - 1);
+          ec.symbol(st, k, bc, BR_CDF_SIZE);
+          rem -= k;
+          if (k < BR_CDF_SIZE - 1) break;
+        }
+      };
+      // Base levels from the last position to the first. The last one is not
+      // zero and has contexts of its own; the first has none.
       for (int ci = eob - 1; ci >= 0; ci--) {
         const int pos = scan[ci];
-        const int level = av1c_abs(lv[pos]);
-        const int row = pos >> bwl, col = pos - (row << bwl);
+        const int row = pos >> bwl, col = pos & (tw - 1);
+        const int level = av1c_abs((int)lv[(size_t)row * stride + col]);
         if (ci == eob - 1) {
           const int ectx = ci == 0 ? 0 : (ci <= (th << bwl) / 8 ? 1 : (ci <= (th << bwl) / 4 ? 2 : 3));
-          ec.symbol(av1c_min(level, 3) - 1, cdf.coeff_base_eob[tx_size][ptype][ectx], 3);
+          ec.symbol(st, av1c_min(level, 3) - 1, cdf.coeff_base_eob[tx_size][ptype][ectx], 3);
+        } else if (ci == 0) {
+          ec.symbol(st, av1c_min(level, 3), base_cdf[0], 4);
         } else {
-          int bctx = 0;
-          if (row || col) {
-            const int m = m3(row, col + 1) + m3(row + 1, col) + m3(row + 1, col + 1) +
-                          m3(row, col + 2) + m3(row + 2, col);
-            bctx = av1c_min((m + 1) >> 1, 4) +
-                   spec::Coeff_Base_Ctx_Offset[tx_size][av1c_min(row, 4)][av1c_min(col, 4)];
-          }
-          ec.symbol(av1c_min(level, 3), cdf.coeff_base[tx_size][ptype][bctx], 4);
+          const int m = m3(row, col + 1) + m3(row + 1, col) + m3(row + 1, col + 1) +
+                        m3(row, col + 2) + m3(row + 2, col);
+          const int bctx = av1c_min((m + 1) >> 1, 4) + ctx_offset[av1c_min(row, 4)][av1c_min(col, 4)];
+          ec.symbol(st, av1c_min(level, 3), base_cdf[bctx], 4);
         }
-        if (level > NUM_BASE_LEVELS) {
-          int m = m15(row, col + 1) + m15(row + 1, col) + m15(row + 1, col + 1);
-          m = av1c_min((m + 1) >> 1, 6);
-          const int rctx = pos == 0 ? m : ((row < 2 && col < 2) ? m + 7 : m + 14);
-          uint16_t* bc = cdf.coeff_br[av1c_min(tx_size, 3)][ptype][rctx];
-          int rem = level - 1 - NUM_BASE_LEVELS;
-          for (int idx = 0; idx < COEFF_BASE_RANGE / (BR_CDF_SIZE - 1); idx++) {
-            const int k = av1c_min(rem, BR_CDF_SIZE - 1);
-            ec.symbol(k, bc, BR_CDF_SIZE);
-            rem -= k;
-            if (k < BR_CDF_SIZE - 1) break;
-          }
-        }
-        mag[pos] = (uint8_t)av1c_min(level, 15);
+        if (level > NUM_BASE_LEVELS) range(level, pos, row, col);
+        mag[(row << 6) + col] = (uint8_t)av1c_min(level, 15);
+        nz[nonzero] = (uint16_t)ci;
+        nonzero += level != 0;
       }
 
-      for (int ci = 0; ci < eob; ci++) {
+      // Signs and what is left of large levels, from the first position on.
+      for (int k = nonzero - 1; k >= 0; k--) {
+        const int ci = nz[k];
         const int pos = scan[ci];
-        const int v = lv[pos];
+        const int row = pos >> bwl, col = pos & (tw - 1);
+        const int v = lv[(size_t)row * stride + col];
         const int level = av1c_abs(v);
-        if (level) {
-          if (ci == 0) {
-            int dc_sign = 0;
-            for (int k = 0; k < w4; k++)
-              if (x4 + k < max_x4) dc_sign += ad[x4 + k] == 1 ? -1 : (ad[x4 + k] == 2 ? 1 : 0);
-            for (int k = 0; k < h4; k++)
-              if (y4 + k < max_y4) dc_sign += ld[y4 + k] == 1 ? -1 : (ld[y4 + k] == 2 ? 1 : 0);
-            const int sctx = dc_sign < 0 ? 1 : (dc_sign > 0 ? 2 : 0);
-            ec.symbol(v < 0, cdf.dc_sign[ptype][sctx], 2);
-          } else {
-            ec.bit(v < 0);
-          }
+        mag[(row << 6) + col] = 0;
+        if (ci == 0) {
+          int dc_sign = 0;
+          for (int i = 0; i < w4; i++)
+            if (x4 + i < max_x4) dc_sign += ad[x4 + i] == 1 ? -1 : (ad[x4 + i] == 2 ? 1 : 0);
+          for (int i = 0; i < h4; i++)
+            if (y4 + i < max_y4) dc_sign += ld[y4 + i] == 1 ? -1 : (ld[y4 + i] == 2 ? 1 : 0);
+          const int sctx = dc_sign < 0 ? 1 : (dc_sign > 0 ? 2 : 0);
+          ec.symbol(st, v < 0, cdf.dc_sign[ptype][sctx], 2);
+        } else {
+          ec.bit(st, v < 0);
         }
         if (level > NUM_BASE_LEVELS + COEFF_BASE_RANGE) {
           const unsigned g = (unsigned)(level - NUM_BASE_LEVELS - COEFF_BASE_RANGE);
           const int len = msb(g) + 1;
-          for (int i = 0; i < len - 1; i++) ec.bit(0);
-          for (int i = len - 1; i >= 0; i--) ec.bit((g >> i) & 1);
+          for (int i = 0; i < len - 1; i++) ec.bit(st, 0);
+          for (int i = len - 1; i >= 0; i--) ec.bit(st, (g >> i) & 1);
         }
         cul_level += level;
       }
+      ec.set_state(st);
       cul_level = av1c_min(63, cul_level);
       dc_category = lv[0] > 0 ? 2 : (lv[0] < 0 ? 1 : 0);
     }
@@ -990,6 +1673,7 @@ struct TileEncoder {
       ll[y4 + i] = (uint8_t)cul_level;
       ld[y4 + i] = (uint8_t)dc_category;
     }
+    return nonzero;
   }
 };
 
@@ -1004,14 +1688,25 @@ static int q_for_step(double step) {
   return q;
 }
 
-Encoder::Encoder(const EncoderConfig& cfg) : cfg_(cfg) {
+Encoder::Encoder(const EncoderConfig& cfg) : cfg_(cfg), pool_(new ThreadPool) {
   cfg_.base_q_idx = av1c_clamp(cfg_.base_q_idx, 1, 255);
+  cfg_.sb_q_res_log2 = av1c_clamp(cfg_.sb_q_res_log2, 0, 3);
   cfg_.min_block_log2 = av1c_clamp(cfg_.min_block_log2, 3, 6);
   cfg_.max_block_log2 = av1c_clamp(cfg_.max_block_log2, cfg_.min_block_log2, 6);
   mi_cols_ = 2 * ((cfg_.width + 7) >> 3);
   mi_rows_ = 2 * ((cfg_.height + 7) >> 3);
   mi_stride_ = mi_cols_ + 16;
   tiles_ = make_tile_layout(mi_cols_, mi_rows_, cfg_.tile_cols_log2, cfg_.tile_rows_log2);
+  // Key frames: as the other frames, or (-2) a tile for about every 480
+  // columns and 540 rows of a large picture, 4 x 2 at most.
+  auto few = [](int samples, int unit, int most) {
+    int k = 0;
+    while (k < most && (2 * unit << k) <= samples) k++;
+    return k;
+  };
+  const int kc = cfg_.key_tile_cols_log2 == -2 ? few(cfg_.width, 480, 2) : cfg_.key_tile_cols_log2;
+  const int kr = cfg_.key_tile_rows_log2 == -2 ? few(cfg_.height, 540, 1) : cfg_.key_tile_rows_log2;
+  key_tiles_ = kc < 0 || kr < 0 ? tiles_ : make_tile_layout(mi_cols_, mi_rows_, kc, kr);
   saved_cdfs_.reset(new TileCdfs);
   if (cfg_.bitrate_kbps > 0) {
     // Until a frame has been measured: the quantizer for content in the
@@ -1021,7 +1716,10 @@ Encoder::Encoder(const EncoderConfig& cfg) : cfg_(cfg) {
     rate_.q = av1c_clamp(q_for_step(std::pow(6.5 / per_sample, 1 / kRateExp)), 8, 255);
   }
   recon_.alloc(cfg_.width, cfg_.height);
-  ref_.alloc(cfg_.width, cfg_.height);
+  for (Frame& f : hpic_) f.alloc(cfg_.width, cfg_.height);
+  if (cfg_.cdef) cdef_in_.alloc(cfg_.width, cfg_.height);
+  cfg_.refs = av1c_clamp(cfg_.refs, 1, 2);
+  cfg_.bframes = av1c_clamp(cfg_.bframes, 0, 3);
   const size_t mi_size = (size_t)mi_stride_ * (mi_rows_ + 16);
   mi_bl_.assign(mi_size, 0);
   mi_ymode_.assign(mi_size, 0);
@@ -1029,6 +1727,8 @@ Encoder::Encoder(const EncoderConfig& cfg) : cfg_(cfg) {
   mi_ref_.assign(mi_size, 0);
   mi_tx_.assign(mi_size, 0);
   mi_mv_.assign(mi_size * 2, 0);
+  mi_ref2_.assign(mi_size, 0);
+  mi_mv2_.assign(mi_size * 2, 0);
   mi_stamp_.assign(mi_size, 0);
   const int stride[3] = {recon_.p[0].stride, recon_.p[1].stride, recon_.p[2].stride};
   const int rows[3] = {recon_.p[0].rows, recon_.p[1].rows, recon_.p[2].rows};
@@ -1091,6 +1791,26 @@ static double ms_since(std::chrono::steady_clock::time_point t0) {
 
 Encoder::~Encoder() {}
 
+void Encoder::restart() {
+  next_index_ = 0;
+  since_key_ = 0;
+  have_thumb_ = false;
+  have_last_src_ = false;
+  have_saved_cdfs_ = false;
+  pending_.valid = false;
+  look_.clear();
+  jobs_.clear();
+  ready_.clear();
+  held_.clear();
+  last_copy_.reset();
+  last_is_key_ = false;
+  anchor_index_ = 0;
+  rate_.predicted.clear();
+  rate_.sum = 0;
+  rate_.count = 0;
+  rate_.fresh = true;
+}
+
 static double plane_psnr(const Plane& a, const Plane& b) {
   uint64_t sse = 0;
   for (int y = 0; y < a.height; y++) {
@@ -1105,8 +1825,8 @@ static double plane_psnr(const Plane& a, const Plane& b) {
   return 10.0 * std::log10(255.0 * 255.0 * a.width * a.height / (double)sse);
 }
 
-static InterParams inter_params(const EncoderConfig& cfg, int mi_cols, int mi_rows, uint64_t index,
-                                int q) {
+static InterParams inter_params(const EncoderConfig& cfg, ThreadPool* pool, int mi_cols, int mi_rows,
+                                uint64_t index, int q) {
   InterParams ip;
   ip.width = cfg.width;
   ip.height = cfg.height;
@@ -1118,15 +1838,31 @@ static InterParams inter_params(const EncoderConfig& cfg, int mi_cols, int mi_ro
   ip.max_block_log2 = cfg.max_block_log2;
   ip.lambda = ac_q(q) / 8.0f * cfg.me_lambda;
   ip.round_q8 = cfg.inter_round;
+  ip.round_hi_q8 = cfg.inter_round_high;
+  ip.rd_zero = cfg.rd_zero;
 
   ip.spread_passes = cfg.spread_passes;
   ip.wide_range = cfg.wide_range;
   ip.share_passes = cfg.share_passes;
   ip.tx_select = cfg.tx_select;
   ip.tx_lambda = cfg.tx_lambda;
+  ip.rd_decide = cfg.rd_decide;
+  ip.mode_lambda = cfg.mode_lambda;
+  ip.mode_block_bits = cfg.mode_block_bits;
   ip.threads = av1c_max(cfg.threads, 1);
+  ip.pool = pool;
   ip.fuzz_seed = cfg.fuzz_seed;
   ip.frame_index = index;
+  // Intra blocks in inter frames.
+  ip.intra = cfg.intra_in_inter;
+  ip.intra_force = cfg.intra_force;
+  ip.intra_rounds = cfg.intra_rounds;
+  ip.intra_waves = cfg.intra_waves;
+  ip.intra_max_bl = cfg.intra_max_block >= 64 ? 6 : cfg.intra_max_block >= 32 ? 5 : cfg.intra_max_block >= 16 ? 4 : 3;
+  ip.intra_bias = cfg.intra_bias;
+  ip.intra_lambda = cfg.intra_lambda;
+  ip.intra_gate = cfg.intra_gate;
+  ip.intra_min = cfg.intra_min;
   return ip;
 }
 
@@ -1143,8 +1879,9 @@ int Encoder::frame_q(bool key, int base) const {
 // tests/bdsuite.py: 3 to 15 bits per sample). The controller keeps that
 // factor from the frames it has coded and picks the step that gives the
 // bits it wants to spend: the target, less a share of what was overspent so
-// far. Key frames follow the inter frames at their usual distance.
-int Encoder::pick_q(bool key) {
+// far. Key frames follow the inter frames at their usual distance, and B
+// frames the anchor they are coded after.
+int Encoder::pick_q(bool key, int frames) {
   if (cfg_.bitrate_kbps <= 0) return frame_q(key, cfg_.base_q_idx);
   Rate& r = rate_;
   if (key) return frame_q(true, r.q);
@@ -1161,11 +1898,15 @@ int Encoder::pick_q(bool key) {
   }
   r.jump = false;
   r.q = q = av1c_clamp(q, 8, 255);
-  r.predicted.push_back(r.cplx > 0 ? r.cplx / std::pow(q_step(q), kRateExp) : r.target);
+  for (int i = 0; i < frames; i++)
+    r.predicted.push_back(r.cplx > 0 ? r.cplx / std::pow(q_step(q), kRateExp) : r.target);
   return q;
 }
 
-void Encoder::rate_update(bool key, int q, size_t bytes) {
+// A frame is written. `frames` of pick_q are a group, an anchor and the B
+// frames coded after it, which are measured together: q is the quantizer the
+// rate control gave the group, and `last` says that this is its last frame.
+void Encoder::rate_update(bool key, int q, size_t bytes, bool last) {
   if (cfg_.bitrate_kbps <= 0) return;
   Rate& r = rate_;
   const double bits = bytes * 8.0;
@@ -1175,7 +1916,12 @@ void Encoder::rate_update(bool key, int q, size_t bytes) {
     return;
   }
   if (!r.predicted.empty()) r.predicted.pop_front();
-  const double c = bits * std::pow(q_step(q), kRateExp);
+  r.sum += bits * std::pow(q_step(q), kRateExp);
+  r.count++;
+  if (!last) return;
+  const double c = r.sum / r.count;
+  r.sum = 0;
+  r.count = 0;
   r.jump = r.fresh || r.cplx <= 0;
   r.cplx = r.jump ? c : 0.5 * r.cplx + 0.5 * c;
   r.fresh = false;
@@ -1186,31 +1932,38 @@ void Encoder::rate_update(bool key, int q, size_t bytes) {
 // Compares the frame with the one before at 1/8 size, in 8x8 blocks: the
 // SAD of the best match within 3 samples against the SAD around the mean of
 // the block. Returns the ratio of the sums; it is well below 1 inside a
-// scene and above it where the picture is new.
-double Encoder::scene_change(const Frame& src) {
+// scene and above it where the picture is new. thumb is the frame at 1/8
+// size when the caller has it (DeviceFrame), else it is made from src.
+// With cost, that gets what sb_costs finds.
+double Encoder::scene_change(const Frame* src, const uint8_t* thumb, SbCost* cost) {
   const int tw = cfg_.width / 8, th = cfg_.height / 8, bw = tw / 8, bh = th / 8;
   if (bw < 2 || bh < 2) return 0;
   std::vector<uint8_t>& cur = thumb_[thumb_fill_];
   const std::vector<uint8_t>& prev = thumb_[thumb_fill_ ^ 1];
   thumb_fill_ ^= 1;
   cur.resize((size_t)tw * th);
-  const Plane& luma = src.p[0];
-  parallel_for(th, cfg_.threads, [&](int y) {
-    for (int x = 0; x < tw; x++) {
-      int s = 0;
-      for (int i = 0; i < 8; i++) {
-        const uint8_t* p = luma.row(y * 8 + i) + x * 8;
-        for (int j = 0; j < 8; j++) s += p[j];
+  if (thumb) {
+    memcpy(cur.data(), thumb, cur.size());
+  } else {
+    const Plane& luma = src->p[0];
+    parallel_for(pool_.get(), th, cfg_.threads, [&](int y) {
+      for (int x = 0; x < tw; x++) {
+        int s = 0;
+        for (int i = 0; i < 8; i++) {
+          const uint8_t* p = luma.row(y * 8 + i) + x * 8;
+          for (int j = 0; j < 8; j++) s += p[j];
+        }
+        cur[(size_t)y * tw + x] = (uint8_t)((s + 32) >> 6);
       }
-      cur[(size_t)y * tw + x] = (uint8_t)((s + 32) >> 6);
-    }
-  });
+    });
+  }
+  if (cost) sb_costs(cur.data(), have_thumb_ ? prev.data() : nullptr, *cost);
   if (!have_thumb_) {
     have_thumb_ = true;
     return 0;
   }
   std::vector<uint32_t> inter(bh), intra(bh);
-  parallel_for(bh, cfg_.threads, [&](int by) {
+  parallel_for(pool_.get(), bh, cfg_.threads, [&](int by) {
     uint32_t sum_inter = 0, sum_intra = 0;
     for (int bx = 0; bx < bw; bx++) {
       const uint8_t* c0 = cur.data() + (size_t)by * 8 * tw + bx * 8;
@@ -1246,6 +1999,73 @@ double Encoder::scene_change(const Frame& src) {
   return (double)a / (double)(b + (uint64_t)bw * bh * 64);
 }
 
+// What a frame at 1/8 size costs by itself and predicted from the frame
+// before it (prev; null: there is none), for the blocks of kCostBlock
+// samples that its superblocks are made of. Superblocks the 1/8 picture does
+// not cover whole repeat its edge.
+void Encoder::sb_costs(const uint8_t* cur, const uint8_t* prev, SbCost& cost) {
+  const int tw = cfg_.width / 8, th = cfg_.height / 8, n = kCostBlock;
+  const int gw = ((mi_cols_ + 15) >> 4) * (8 / n), gh = ((mi_rows_ + 15) >> 4) * (8 / n);
+  cost.intra.assign((size_t)gw * gh, 0);
+  cost.inter.assign((size_t)gw * gh, 0);
+  cost.mv.assign((size_t)gw * gh * 2, 0);
+  parallel_for(pool_.get(), gh, cfg_.threads, [&](int by) {
+    for (int bx = 0; bx < gw; bx++) {
+      uint8_t c0[64];
+      int mean = 0;
+      for (int i = 0; i < n; i++) {
+        const uint8_t* row = cur + (size_t)av1c_min(by * n + i, th - 1) * tw;
+        for (int j = 0; j < n; j++) mean += c0[i * n + j] = row[av1c_min(bx * n + j, tw - 1)];
+      }
+      mean = (mean + n * n / 2) / (n * n);
+      uint32_t flat = 0;
+      for (int i = 0; i < n * n; i++) flat += (uint32_t)av1c_abs(c0[i] - mean);
+      uint32_t best = prev ? 0xFFFFFFFFu : flat;
+      int bdx = 0, bdy = 0;
+      for (int k = 0; k < 49 && prev; k++) {
+        // The same place first: it wins a tie.
+        const int v = k == 0 ? 24 : (k <= 24 ? k - 1 : k), dy = v / 7 - 3, dx = v % 7 - 3;
+        uint32_t s = 0;
+        for (int i = 0; i < n && s < best; i++) {
+          const uint8_t* pr = prev + (size_t)av1c_clamp(by * n + i + dy, 0, th - 1) * tw;
+          for (int j = 0; j < n; j++)
+            s += (uint32_t)av1c_abs(c0[i * n + j] - pr[av1c_clamp(bx * n + j + dx, 0, tw - 1)]);
+        }
+        if (s < best) {
+          best = s;
+          bdx = dx;
+          bdy = dy;
+        }
+      }
+      const size_t b = (size_t)by * gw + bx;
+      cost.intra[b] = (uint16_t)flat;
+      cost.inter[b] = (uint16_t)best;
+      cost.mv[b * 2] = (int8_t)bdx;
+      cost.mv[b * 2 + 1] = (int8_t)bdy;
+    }
+  });
+}
+
+// True when src is, sample for sample, the frame of the call before; keeps
+// src for the next call.
+bool Encoder::same_as_last(const Frame& src) {
+  bool same = have_last_src_;
+  for (int pl = 0; pl < 3 && same; pl++)
+    for (int y = 0; y < src.p[pl].height && same; y++)
+      same = memcmp(src.p[pl].row(y), last_src_.p[pl].row(y), (size_t)src.p[pl].width) == 0;
+  if (same) return true;
+  if (last_src_.p[0].data.empty()) last_src_.alloc(cfg_.width, cfg_.height);
+  parallel_for(pool_.get(), (src.p[0].height + 63) / 64, cfg_.threads, [&](int i) {
+    for (int pl = 0; pl < 3; pl++) {
+      const int rows = pl ? 32 : 64;
+      for (int y = i * rows; y < av1c_min((i + 1) * rows, src.p[pl].height); y++)
+        memcpy(last_src_.p[pl].row(y), src.p[pl].row(y), (size_t)src.p[pl].width);
+    }
+  });
+  have_last_src_ = true;
+  return false;
+}
+
 // The level of the deblocking filter follows the quantizer step; the lines
 // were fitted to the rate at equal PSNR over the clips of tests/bdsuite.py.
 void Encoder::filter_levels(int q, bool key, int level[4]) const {
@@ -1277,129 +2097,721 @@ void Encoder::deblock_key_frame(int q) {
       blk[(size_t)uy * f.w8 + ux] = mi_bl_[(size_t)(uy * 2) * mi_stride_ + ux * 2];
   f.blk = f.tx = blk.data();
   for (int pass = 0; pass < 2; pass++)
-    parallel_for(f.h8, cfg_.threads, [&](int uy) {
+    parallel_for(pool_.get(), f.h8, cfg_.threads, [&](int uy) {
       for (int ux = 0; ux < f.w8; ux++) lf_unit(f, pass, ux, uy);
     });
 }
+
+// ---- CDEF ------------------------------------------------------------------------
+
+// The parameters of the filter for a frame. The strengths follow the
+// quantizer step; the factors were fitted to the rate at equal PSNR over the
+// clips of tests/bdsuite.py. Key frames have one strength set. Inter frames
+// have several, of which every superblock takes the one that leaves the
+// smallest error: the second one does not filter, the others are the first
+// one with a weaker or stronger luma filter.
+CdefParams Encoder::cdef_params(int q, bool key) const {
+  CdefParams p;
+  if (!cfg_.cdef) return p;
+  p.enable = 1;
+  p.damping = cfg_.cdef_damping ? av1c_clamp(cfg_.cdef_damping, 3, 6) : 3 + (q >> 6);
+  if (!key) p.bits = av1c_clamp(cfg_.cdef_bits, 0, CDEF_MAX_BITS);
+  auto primary = [](double v) { return (uint8_t)av1c_clamp((int)(v + 0.5), 0, 15); };
+  auto secondary = [](double v) {
+    const int s = av1c_clamp((int)(v + 0.5), 0, 4);
+    return (uint8_t)(s == 3 ? 4 : s);
+  };
+  const int* fixed = cfg_.cdef_fixed;
+  const double step = ac_q(q) / 8.0 * cfg_.cdef_strength;
+  // Luma primary and secondary of the first set: alone it has to suit the
+  // whole frame, with others it is the middle one.
+  const double y_pri = (p.bits ? 0.14 : 0.08) * step, y_sec = (p.bits ? 0.028 : 0.011) * step;
+  static const double scale[CDEF_MAX_SETS] = {1, 0, 2, 0.5, 3, 1.5, 0.25, 4};
+  for (int i = 0; i < (1 << p.bits); i++) {
+    uint8_t* s = p.str[i];
+    s[0] = fixed[0] >= 0 ? primary(fixed[0] * scale[i]) : primary(y_pri * scale[i]);
+    s[1] = fixed[1] >= 0 ? secondary(fixed[1] * scale[i]) : secondary(y_sec * scale[i]);
+    // Chroma: the same in every set that filters.
+    s[2] = scale[i] == 0 ? 0 : (fixed[2] >= 0 ? primary(fixed[2]) : primary(0.028 * step));
+    s[3] = scale[i] == 0 ? 0 : (fixed[3] >= 0 ? secondary(fixed[3]) : 0);
+  }
+  return p;
+}
+
+// Filters the deblocked key frame in recon_.
+void Encoder::cdef_key_frame(const CdefParams& p) {
+  if (!p.filters()) return;
+  std::swap(recon_, cdef_in_);
+  InterCtx c;
+  memset(&c, 0, sizeof(c));
+  c.w8 = mi_cols_ >> 1;
+  c.h8 = mi_rows_ >> 1;
+  c.pw8 = recon_.p[0].stride >> 3;
+  c.ph8 = recon_.p[0].rows >> 3;
+  for (int pl = 0; pl < 3; pl++) {
+    c.stride[pl] = recon_.p[pl].stride;
+    c.vis_w[pl] = recon_.p[pl].width;
+    c.vis_h[pl] = recon_.p[pl].height;
+    c.rec[pl] = cdef_in_.p[pl].data.data();
+    c.cdef[pl] = recon_.p[pl].data.data();
+  }
+  c.cdef_on = 1;
+  c.cdef_damping = p.damping;
+  c.cdef_bits = 0;
+  memcpy(c.cdef_str, p.str, sizeof(c.cdef_str));
+  std::vector<uint8_t> skip((size_t)c.w8 * c.h8);
+  for (int uy = 0; uy < c.h8; uy++)
+    for (int ux = 0; ux < c.w8; ux++)
+      skip[(size_t)uy * c.w8 + ux] = mi_skip_[(size_t)(uy * 2) * mi_stride_ + ux * 2];
+  c.cdef_skip = skip.data();
+  parallel_for(pool_.get(), c.h8, cfg_.threads, [&](int uy) {
+    for (int ux = 0; ux < c.w8; ux++) ik_cdef_apply(c, ux, uy);
+  });
+}
+
+// ---- the references ----------------------------------------------------------------
+
+// Whether frame `index`, a key frame or an anchor, becomes the long-term
+// reference, and its quantizer when the rate control (or --q) gives q.
+int Encoder::refs_q(bool key, uint64_t index, int q, bool* gold) const {
+  *gold = !key && cfg_.refs > 1 && cfg_.gold_interval > 0 &&
+          index - gold_index_ >= (uint64_t)cfg_.gold_interval;
+  if (!*gold) return q;
+  return av1c_clamp(q + av1c_max(cfg_.gold_q_offset, -(q / 3)), 1, 255);
+}
+
+// ---- frames in flight ----------------------------------------------------------------
+//
+// Frames come in in display order and are coded in another when B frames are
+// on: a frame that others refer to (an anchor) first, without being shown,
+// then the B frames in front of it, which choose between it and the anchor
+// before; a show_existing_frame shows the anchor after them. accept() puts a
+// frame in the queue, plan() turns the frames that can be coded into jobs,
+// and a call runs one job, so that the GPU has one frame to work on while
+// the CPU entropy-codes the one before (delayed mode). The temporal units
+// come out in display order, one for every frame.
+//
+// The decoder keeps the anchors in slots 0 and 2 in turn (always 0 without B
+// frames), the long-term reference in slot 1 and the latest B frame in slot
+// 3, from where it is shown again when the frames after it are the same
+// picture. A frame starts from the CDFs of the frame coded before it.
+//
+// With b_pyramid three B frames in a row form a pyramid: the middle one is
+// coded right after the anchor, from the two anchors, hidden and kept in
+// slot 4; the frame before it refers to the anchor before and to it, the
+// frame after it to it and to the anchor after. Their references are one
+// frame away instead of up to three.
 
 // A frame starts a new scene when scene_change() gives more than kSceneCut,
 // unless the frame before it is a key frame.
 static const double kSceneCut = 1.0;
 static const uint64_t kSceneGap = 2;
 
-FrameStats Encoder::encode(const Frame& src, std::vector<uint8_t>& out) {
-  const uint64_t index = next_index_++;
-  scene_ = cfg_.scenecut && cfg_.keyint != 1 ? scene_change(src) : 0;
-  const bool cut = scene_ > kSceneCut && since_key_ >= kSceneGap;
-  const bool key = index == 0 || cut || (cfg_.keyint > 0 && since_key_ >= (uint64_t)cfg_.keyint);
-  const int q = pick_q(key);
-  if (key) since_key_ = 0;
-  since_key_++;
-  // The previous reconstruction becomes the reference; its buffer is reused.
-  if (index > 0) std::swap(recon_, ref_);
-  InterData* data = data_[fill_].get();
-  double ms_pixel = 0;
-  if (!key) {
-    const auto t0 = std::chrono::steady_clock::now();
-    InterParams ip = inter_params(cfg_, mi_cols_, mi_rows_, index, q);
-    filter_levels(q, false, ip.lf_level);
-    Frame* recon = cfg_.host_recon ? &recon_ : nullptr;
-    stage_->begin(src, ref_, stage_has_ref_, ip, *data, recon);
-    if (!pipelined_) stage_->finish(*data);
-    stage_has_ref_ = true;
-    if (check_stage_) {
-      InterData& a = *data;
-      InterData& b = *check_data_;
-      check_stage_->run(src, ref_, false, ip, b, &check_recon_);
-      const char* what = nullptr;
-      if (a.blk != b.blk) what = "block sizes";
-      else if (a.mv != b.mv) what = "motion vectors";
-      else if (a.tx != b.tx) what = "transform sizes";
-      else if (!same_residual(a, b)) what = "coefficients";
-      else if (!same_picture(recon_, check_recon_)) what = "reconstruction";
-      else if (a.luma_sad != b.luma_sad) what = "luma sad";
-      if (what && error_.empty())
-        error_ = "gpu check: " + std::string(what) + " differ from the CPU at frame " +
-                 std::to_string(index);
-    }
-    ms_pixel = ms_since(t0);
-  } else {
-    stage_has_ref_ = false;
-  }
+enum { SLOT_GOLD = 1, SLOT_B = 3, SLOT_MID = 4 };
+static_assert(INTER_PICS == 5, "Encoder::hpic_ has one picture per picture of a stage");
 
-  FrameStats st;
-  if (!pipelined_) {
-    inter_ = data;
-    st = write_frame(src, key, index, q, out);
-    st.ms_pixel = ms_pixel;
-    st.scene = scene_;
-    return st;
-  }
-  // Delayed: hand out the previous frame, entropy-coding it while the GPU
-  // works on this one. A key frame is coded here and now, and handed out by
-  // the next call like any other frame.
-  if (pending_.valid) {
-    if (pending_.key) {
-      out.insert(out.end(), pending_.bytes.begin(), pending_.bytes.end());
-      st = pending_.stats;
-    } else {
-      const auto t0 = std::chrono::steady_clock::now();
-      stage_->finish(*pending_.data);
-      const double waited = ms_since(t0);
-      inter_ = pending_.data;
-      st = write_frame(src, false, pending_.index, pending_.q, out);
-      st.ms_pixel = pending_.ms_pixel + waited;
-    }
-  }
-  pending_.valid = true;
-  pending_.key = key;
-  pending_.index = index;
-  pending_.q = q;
-  pending_.data = data;
-  pending_.ms_pixel = ms_pixel;
-  if (key) {
-    pending_.bytes.clear();
-    pending_.stats = write_frame(src, true, index, q, pending_.bytes);
-  } else {
-    fill_ ^= 1;
-  }
-  return st;
+bool apply_preset(EncoderConfig& cfg, const char* name) {
+  const EncoderConfig d;
+  const std::string p = name;
+  if (p != "fastest" && p != "fast" && p != "balanced" && p != "quality" && p != "max") return false;
+  const bool fastest = p == "fastest";
+  // max: the smallest files. Decisions by what they cost to code, a search
+  // in both references, a pyramid of B frames, key frames decided by rate and
+  // distortion, quantizers per superblock from a lookahead, and one tile,
+  // which the entropy coder works through alone.
+  const bool max = p == "max";
+  cfg.cdef = !fastest;
+  cfg.cdef_bits = max ? 2 : d.cdef_bits;
+  cfg.refs = fastest ? 1 : 2;
+  cfg.bframes = fastest ? 0 : (max ? 3 : 1);
+  cfg.intra_in_inter = p == "balanced" || p == "quality" || max;
+  cfg.intra_rounds = max ? 3 : (p == "quality" ? 2 : 1);
+  cfg.intra_waves = p == "quality" || max ? 15 : 2;
+  cfg.rd_decide = max ? 15 : 0;
+  cfg.ref2_search = max;
+  cfg.share_passes = max ? 4 : d.share_passes;
+  cfg.b_share_passes = max ? 2 : 0;
+  cfg.b_pyramid = max;
+  cfg.b_scene_max = max ? 1e9f : d.b_scene_max;
+  cfg.key_rd = max ? 3 : 0;
+  cfg.sb_q = max;
+  cfg.lookahead = max ? 16 : 0;
+  cfg.tile_cols_log2 = cfg.tile_rows_log2 = max ? 0 : -1;
+  cfg.key_tile_cols_log2 = cfg.key_tile_rows_log2 = max ? -2 : -1;
+  return true;
 }
 
-FrameStats Encoder::flush(std::vector<uint8_t>& out) {
-  FrameStats st;
-  if (!pending_.valid) return st;
-  pending_.valid = false;
-  if (pending_.key) {
-    out.insert(out.end(), pending_.bytes.begin(), pending_.bytes.end());
-    return pending_.stats;
+int frames_held(const EncoderConfig& cfg) {
+  // A frame waits for at most bframes + 3 calls, its job for bframes + 2
+  // more, and the GPU reads it until the call after that.
+  // With a lookahead it first waits for that many calls, as a copy.
+  const int b = av1c_clamp(cfg.bframes, 0, 3), la = av1c_max(cfg.lookahead, 0);
+  return (b ? 2 * b + 6 : 1) + (la ? la + 1 : 0);
+}
+
+void Encoder::encode(const Frame& src) {
+  accept(&src, nullptr);
+  step(false);
+}
+
+void Encoder::encode(const DeviceFrame& src) {
+  accept(nullptr, &src);
+  step(false);
+}
+
+bool Encoder::flush() { return step(true); }
+
+bool Encoder::next(std::vector<uint8_t>& out, FrameStats* stats) {
+  if (ready_.empty()) return false;
+  const Unit& u = ready_.front();
+  out.insert(out.end(), u.bytes.begin(), u.bytes.end());
+  if (stats) *stats = u.stats;
+  shown_pic_ = u.pic;
+  ready_.pop_front();
+  return true;
+}
+
+// Like same_as_last, for frames that have to wait: src is the frame of the
+// call before (last_copy_ stays), or last_copy_ becomes a copy of it.
+bool Encoder::keep_source(const Frame& src) {
+  bool same = cfg_.repeat && last_copy_ != nullptr;
+  for (int pl = 0; pl < 3 && same; pl++)
+    for (int y = 0; y < src.p[pl].height && same; y++)
+      same = memcmp(src.p[pl].row(y), last_copy_->p[pl].row(y), (size_t)src.p[pl].width) == 0;
+  if (same) return true;
+  last_copy_.reset();
+  for (auto& f : copies_)
+    if (f.use_count() == 1) last_copy_ = f;
+  if (!last_copy_) {
+    last_copy_ = std::make_shared<Frame>();
+    last_copy_->alloc(cfg_.width, cfg_.height);
+    copies_.push_back(last_copy_);
   }
+  // With its margins: it is the source of the pixel stage.
+  Frame& dst = *last_copy_;
+  const int parts = av1c_max(av1c_min(cfg_.threads, 8), 1);
+  parallel_for(pool_.get(), parts, cfg_.threads, [&](int i) {
+    for (int pl = 0; pl < 3; pl++) {
+      const size_t n = src.p[pl].data.size(), a = n * i / parts, b = n * (i + 1) / parts;
+      memcpy(dst.p[pl].data.data() + a, src.p[pl].data.data() + a, b - a);
+    }
+  });
+  return false;
+}
+
+// Takes the next frame of the input: on the host or in GPU memory.
+void Encoder::accept(const Frame* host, const DeviceFrame* device) {
+  const uint64_t index = next_index_++;
+  const bool compare = cfg_.scenecut && cfg_.keyint != 1;
+  std::shared_ptr<SbCost> cost;
+  if (cfg_.sb_q) cost = std::make_shared<SbCost>();
+  const double found =
+      compare || cost ? scene_change(host, device ? device->thumb : nullptr, cost.get()) : 0;
+  const double scene = compare ? found : 0;
+  const bool cut = scene > kSceneCut && since_key_ >= kSceneGap;
+  const bool key = index == 0 || cut || (cfg_.keyint > 0 && since_key_ >= (uint64_t)cfg_.keyint);
+  Waiting w;
+  bool same;
+  if (device) {
+    same = cfg_.repeat && device->same_as_last;
+    w.device = *device;
+    w.on_device = true;
+  } else if (cfg_.bframes > 0 || cfg_.lookahead > 0) {
+    same = keep_source(*host);
+    w.host = last_copy_;
+  } else {
+    same = cfg_.repeat && same_as_last(*host);
+    w.direct = host;
+  }
+  // A frame identical to the one before it shows that one again, unless it
+  // is due as a key frame or that one is a key frame, which cannot be shown twice.
+  const bool repeat = same && !key && !last_is_key_;
+  if (key) since_key_ = 0;
+  since_key_++;
+  if (repeat) {
+    if (!ahead_.empty() || !look_.empty()) {
+      (ahead_.empty() ? look_ : ahead_).back().repeats++;
+      return;
+    }
+    // That one has its job already: it is the latest anchor.
+    Job j;
+    j.kind = JOB_REPEAT;
+    j.f.index = index;
+    j.f.scene = scene;
+    jobs_.push_back(std::move(j));
+    return;
+  }
+  last_is_key_ = key;
+  w.index = index;
+  w.key = key;
+  w.scene = scene;
+  w.cost = cost;
+  ahead_.push_back(std::move(w));
+}
+
+// How much the frames after f predict from each of its superblocks: log2 of
+// what the superblock costs by itself plus what depends on it, over what it
+// costs by itself; less the mean of that over the frame. The frames after it
+// are those of look_ from `after` on and those of the lookahead, up to a key
+// frame. Each is taken to predict from the frame before it: what a block of
+// it costs by itself, and what depends on that block, counts for the blocks
+// it matched there by the share of its cost the prediction saves. Empty when
+// nothing is known.
+std::vector<float> Encoder::sb_boost(const Waiting& f, size_t after) const {
+  std::vector<float> out;
+  const int per = 8 / kCostBlock, sbw = (mi_cols_ + 15) >> 4, sbh = (mi_rows_ + 15) >> 4;
+  const int gw = sbw * per, gh = sbh * per;
+  const size_t n = (size_t)gw * gh;
+  if (!f.cost || f.cost->intra.size() != n) return out;
+  std::vector<const SbCost*> next;
+  auto take = [&](const Waiting& w) {
+    if (w.key || !w.cost || w.cost->intra.size() != n) return false;
+    next.push_back(w.cost.get());
+    return true;
+  };
+  bool more = true;
+  for (size_t i = after; i < look_.size() && more; i++) more = take(look_[i]);
+  for (size_t i = 0; i < ahead_.size() && more; i++) more = take(ahead_[i]);
+  if (next.empty()) return out;
+  const float floor_sad = kCostBlock * kCostBlock;  // a block this flat gains nothing from a prediction
+  std::vector<float> in(n, 0.0f), to(n);
+  for (size_t t = next.size(); t-- > 0;) {
+    const SbCost& c = *next[t];
+    std::fill(to.begin(), to.end(), 0.0f);
+    for (int by = 0; by < gh; by++)
+      for (int bx = 0; bx < gw; bx++) {
+        const size_t b = (size_t)by * gw + bx;
+        const float intra = c.intra[b] + floor_sad, inter = std::min(c.inter[b] + floor_sad, intra);
+        const float amount = (intra + in[b]) * (1 - inter / intra);
+        if (amount <= 0) continue;
+        // The match lies over up to four blocks.
+        const int px = bx * kCostBlock + c.mv[b * 2], py = by * kCostBlock + c.mv[b * 2 + 1];
+        const int x0 = px >= 0 ? px / kCostBlock : -1, y0 = py >= 0 ? py / kCostBlock : -1;
+        const float fx = (float)(px - x0 * kCostBlock) / kCostBlock, fy = (float)(py - y0 * kCostBlock) / kCostBlock;
+        for (int k = 0; k < 4; k++) {
+          const float w = (k & 1 ? fx : 1 - fx) * (k & 2 ? fy : 1 - fy);
+          if (w > 0)
+            to[(size_t)av1c_clamp(y0 + (k >> 1), 0, gh - 1) * gw + av1c_clamp(x0 + (k & 1), 0, gw - 1)] +=
+                amount * w;
+        }
+      }
+    in.swap(to);
+  }
+  out.resize((size_t)sbw * sbh);
+  double mean = 0;
+  for (int sy = 0; sy < sbh; sy++)
+    for (int sx = 0; sx < sbw; sx++) {
+      float own = 0, dep = 0;
+      for (int i = 0; i < per * per; i++) {
+        const size_t b = (size_t)(sy * per + i / per) * gw + sx * per + i % per;
+        own += f.cost->intra[b] + floor_sad;
+        dep += in[b];
+      }
+      const float v = std::log2((own + dep) / own);
+      out[(size_t)sy * sbw + sx] = v;
+      mean += v;
+    }
+  for (float& v : out) v -= (float)(mean / (double)out.size());
+  return out;
+}
+
+// Turns the frames of the queue that can be coded into jobs. A group is an
+// anchor and the B frames in front of it: at most bframes of them, none
+// across a key frame, and none that would wait for more than a few calls
+// (frames that repeat a picture come without a frame to code).
+void Encoder::plan(bool flushing) {
+  // A frame leaves the lookahead when that many frames have come after it,
+  // or that many calls.
+  const uint64_t la = (uint64_t)av1c_max(cfg_.lookahead, 0);
+  while (!ahead_.empty() &&
+         (flushing || ahead_.size() > la || next_index_ - ahead_.front().index > la)) {
+    look_.push_back(std::move(ahead_.front()));
+    ahead_.pop_front();
+  }
+  while (!look_.empty()) {
+    const int m = (int)look_.size();
+    // At the end the lookahead comes all at once: a group still takes no
+    // more than bframes of them.
+    const int most = av1c_max(cfg_.bframes, 0);
+    int k = look_[0].key ? 0 : -1;  // the frame that is coded first
+    for (int i = 1; i < m && i <= most + 1 && k < 0; i++)
+      if (look_[i].key) k = i - 1;
+    if (k < 0) {
+      // A frame that differs much from the one before it is hard to predict
+      // from further away, which is what B frames ask of the frame after them.
+      const bool busy = look_[0].scene > cfg_.b_scene_max;
+      if (!busy && m <= cfg_.bframes && !flushing &&
+          next_index_ - look_[0].index <= (uint64_t)cfg_.bframes + 2 + la)
+        return;
+      k = av1c_min(m - 1, most);
+      for (int i = 0; i <= k; i++)
+        if (look_[i].scene > cfg_.b_scene_max) k = 0;
+    }
+    Job a;
+    a.kind = look_[k].key ? JOB_KEY : JOB_ANCHOR;
+    a.f = std::move(look_[k]);
+    a.hidden = k > 0;
+    a.group = k + 1;
+    a.span = (int)std::min<uint64_t>(a.f.index - anchor_index_, 64);
+    if (cfg_.sb_q) a.boost = sb_boost(a.f, (size_t)k + 1);
+    const uint64_t at = a.f.index;
+    jobs_.push_back(std::move(a));
+    const bool pyramid = cfg_.b_pyramid && k == 3;
+    const uint64_t mid = pyramid ? look_[1].index : 0;
+    for (int n = 0; n < k; n++) {
+      const int i = pyramid ? (n == 0 ? 1 : (n == 1 ? 0 : 2)) : n;  // the middle frame first
+      Job b;
+      b.kind = JOB_B;
+      b.f = std::move(look_[i]);
+      b.last_b = n == k - 1;
+      b.role = pyramid ? (i == 1 ? 1 : (i == 0 ? 2 : 3)) : 0;
+      b.hidden = b.role == 1;
+      const uint64_t from = b.role == 3 ? mid : anchor_index_, to = b.role == 2 ? mid : at;
+      b.back = (int)std::min<uint64_t>(b.f.index - from, 64);
+      b.ahead = (int)std::min<uint64_t>(to - b.f.index, 64);
+      jobs_.push_back(std::move(b));
+    }
+    anchor_index_ = at;
+    look_.erase(look_.begin(), look_.begin() + k + 1);
+  }
+}
+
+// One step: the next job, or at the end the frame that is still to be
+// entropy-coded. False when there was nothing to do.
+bool Encoder::step(bool flushing) {
+  plan(flushing);
+  if (!jobs_.empty()) {
+    Job j = std::move(jobs_.front());
+    jobs_.pop_front();
+    run_job(j);
+    return true;
+  }
+  if (flushing && pending_.valid) {
+    settle();
+    return true;
+  }
+  return false;
+}
+
+// Appends the temporal unit that shows the frame in a slot of the decoder:
+// an anchor after its B frames, or a frame once more for a frame that
+// repeats it.
+void Encoder::show(const Shown& s, bool repeat, double scene, bool account) {
+  Unit u;
+  append_obu(u.bytes, OBU_TEMPORAL_DELIMITER, nullptr, 0);
+  const std::vector<uint8_t> header = write_show_existing_frame(s.slot);
+  append_obu(u.bytes, OBU_FRAME_HEADER, header.data(), header.size());
+  if (repeat) {
+    u.stats.q = s.stats.q;
+    u.stats.psnr_y = s.stats.psnr_y;
+    u.stats.psnr_u = s.stats.psnr_u;
+    u.stats.psnr_v = s.stats.psnr_v;
+    u.stats.repeat = true;
+    u.stats.scene = scene;
+  } else {
+    u.stats = s.stats;  // what coding it took, but for the bytes
+    u.stats.type = s.stats.type == 'B' ? 'M' : 'A';
+  }
+  u.stats.bytes = u.bytes.size();
+  u.pic = s.pic;
+  // Its bytes count, but they say nothing about how the content codes. A
+  // frame that repeats another has a share of the bit rate of its own.
+  if (account && cfg_.bitrate_kbps > 0)
+    rate_.debt += u.stats.bytes * 8.0 - (repeat ? rate_.target : 0);
+  ready_.push_back(std::move(u));
+}
+
+// Chooses the quantizers of the superblocks of a frame whose quantizer is q:
+// values that differ from q by multiples of the resolution. Returns false
+// when all of them use q.
+bool Encoder::sb_quantizers(uint64_t index, int q, const std::vector<float>& boost,
+                            std::vector<uint8_t>& out) {
+  const int res = 1 << cfg_.sb_q_res_log2;
+  const size_t n = (size_t)((mi_cols_ + 15) >> 4) * ((mi_rows_ + 15) >> 4);
+  auto near = [&](int steps) {
+    int v = q + steps * res;
+    while (v < 1) v += res;
+    while (v > 255) v -= res;
+    return (uint8_t)v;
+  };
+  if (cfg_.sb_q_fuzz > 0) {
+    const int m = av1c_max(cfg_.sb_q_fuzz / res, 1);
+    out.resize(n);
+    for (size_t i = 0; i < n; i++) {
+      const uint32_t h = mix32(mix32(0x5b51u + (uint32_t)cfg_.sb_q_fuzz, (uint32_t)index), (uint32_t)i);
+      out[i] = near((int)(h % (uint32_t)(2 * m + 1)) - m);
+    }
+    return true;
+  }
+  if (boost.size() != n || cfg_.sb_q_strength <= 0) return false;
+  // As the macroblock tree of x264 at its default: the step follows what
+  // depends on the superblock to the power of -1/3.
+  bool any = false;
+  out.resize(n);
+  const int steps = 255 / res;
+  for (size_t i = 0; i < n; i++) {
+    const double want =
+        ac_q(q) * std::pow(2.0, std::max(-1.0, std::min(1.0, -cfg_.sb_q_strength / 3.0 * boost[i])));
+    int best = q;
+    for (int s = -steps; s <= steps; s++) {
+      const int v = q + s * res;
+      if (v >= 1 && v <= 255 && std::fabs(ac_q(v) - want) < std::fabs(ac_q(best) - want)) best = v;
+    }
+    out[i] = (uint8_t)best;
+    any |= best != q;
+  }
+  return any;
+}
+
+// Entropy-codes the frame that waits in pending_, if one does.
+void Encoder::settle() {
+  if (!pending_.valid) return;
+  pending_.valid = false;
   const auto t0 = std::chrono::steady_clock::now();
   stage_->finish(*pending_.data);
-  inter_ = pending_.data;
-  const double ms_pixel = pending_.ms_pixel + ms_since(t0);
-  st = write_frame(recon_, false, pending_.index, pending_.q, out);
-  st.ms_pixel = ms_pixel;
-  return st;
+  pending_.ms_pixel += ms_since(t0);
+  // recon_ only stands in for its source, which write_frame does not read.
+  finish_frame(pending_, recon_);
+}
+
+// Entropy-codes a frame whose pixel stage is done (a key frame: codes it)
+// and hands out the units that are complete with it.
+void Encoder::finish_frame(Coded& c, const Frame& src) {
+  if (c.data) inter_ = c.data;
+  std::vector<uint8_t> bytes;
+  FrameStats st = write_frame(src, c, held_.empty(), bytes);
+  st.ms_pixel = c.ms_pixel;
+  st.scene = c.scene;
+  if (c.kind == JOB_B) st.type = 'B';
+  Shown s;
+  s.stats = st;
+  s.pic = c.pic;
+  s.slot = c.slot;
+  s.repeats = c.repeats;
+  if (c.hidden) {
+    // It goes out in the unit of the B frame that follows.
+    held_.insert(held_.end(), bytes.begin(), bytes.end());
+    (c.kind == JOB_B ? hidden_mid_ : hidden_) = s;
+    return;
+  }
+  Unit u;
+  u.bytes.swap(held_);
+  held_.clear();
+  st.carried = u.bytes.size();
+  u.bytes.insert(u.bytes.end(), bytes.begin(), bytes.end());
+  st.bytes = u.bytes.size();
+  u.stats = st;
+  u.pic = c.pic;
+  ready_.push_back(std::move(u));
+  for (int i = 0; i < s.repeats; i++) show(s, true, 0, true);
+  if (c.kind != JOB_B) {
+    last_shown_ = s;
+    return;
+  }
+  if (c.show_mid) {
+    show(hidden_mid_, false, 0, true);
+    for (int i = 0; i < hidden_mid_.repeats; i++) show(hidden_mid_, true, 0, true);
+  }
+  if (!c.last_b) return;
+  show(hidden_, false, 0, true);
+  for (int i = 0; i < hidden_.repeats; i++) show(hidden_, true, 0, true);
+  last_shown_ = hidden_;
+}
+
+void Encoder::run_job(Job& j) {
+  if (j.kind == JOB_REPEAT) {
+    // The latest anchor once more. The rate control hears of it before it
+    // hears of the frame that is still to be entropy-coded.
+    Shown s;
+    s.slot = slot_a_;
+    const std::vector<uint8_t> header = write_show_existing_frame(s.slot);
+    std::vector<uint8_t> tu;
+    append_obu(tu, OBU_TEMPORAL_DELIMITER, nullptr, 0);
+    append_obu(tu, OBU_FRAME_HEADER, header.data(), header.size());
+    if (cfg_.bitrate_kbps > 0) rate_.debt += tu.size() * 8.0 - rate_.target;
+    settle();
+    show(last_shown_, true, j.f.scene, false);
+    return;
+  }
+  const bool key = j.kind == JOB_KEY, bframe = j.kind == JOB_B;
+  const uint64_t index = j.f.index;
+  const DeviceFrame* device = j.f.on_device ? &j.f.device : nullptr;
+  const Frame* host = j.f.direct ? j.f.direct : j.f.host.get();
+  // A frame in GPU memory comes to the host only where the host reads it: as
+  // a key frame, and for the PSNR. Elsewhere any frame stands in for it.
+  if (device) {
+    host = &recon_;
+    if (key || cfg_.host_recon) {
+      if (device_src_.p[0].data.empty()) device_src_.alloc(cfg_.width, cfg_.height);
+      if (!stage_->fetch_device_source(device->plane, device_src_) && error_.empty())
+        error_ = "a frame in GPU memory needs the GPU encoder";
+      host = &device_src_;
+    }
+  }
+  const Frame& src = *host;
+  bool gold = false;  // the frame becomes the long-term reference
+  int q;
+  if (bframe) {
+    q = av1c_clamp(group_q_ + (j.role == 1 ? cfg_.b_mid_q_offset : cfg_.b_q_offset), 1, 255);
+  } else {
+    const int base = pick_q(key, j.group);
+    if (!key) group_q_ = base;
+    q = refs_q(key, index, base, &gold);
+  }
+
+  Coded c;
+  c.kind = j.kind;
+  c.index = index;
+  c.q = q;
+  if (key && sb_quantizers(index, q, j.boost, key_sb_q_)) c.sb_q = key_sb_q_.data();
+  c.rate_q = bframe ? group_q_ : q;
+  c.scene = j.f.scene;
+  c.repeats = j.f.repeats;
+  c.cdf_slot = slot_coded_;
+  if (key) {
+    // Coded here and now, after the frames before it, which the rate control
+    // and the CDFs follow.
+    for (bool& v : stage_valid_) v = false;
+    settle();
+    std::swap(recon_, hpic_[0]);
+    finish_frame(c, src);
+    std::swap(recon_, hpic_[0]);
+    pic_a_ = pic_p_ = pic_gold_ = 0;
+    slot_a_ = slot_p_ = slot_coded_ = 0;  // the frame is in every slot
+    gold_index_ = index;
+    return;
+  }
+
+  // The pictures of the references and of the frame, and its slot.
+  const int r0 = !bframe ? pic_a_ : (j.role == 3 ? pic_mid_ : pic_p_);
+  const int r1 = !bframe ? (cfg_.refs > 1 ? pic_gold_ : pic_a_) : (j.role == 2 ? pic_mid_ : pic_a_);
+  int out = 0;
+  while (out == r0 || out == r1 ||
+         (bframe && (out == pic_gold_ || out == pic_a_ || out == pic_p_ || (j.role > 1 && out == pic_mid_))))
+    out++;
+  c.pic = out;
+  c.hidden = j.hidden;
+  c.last_b = j.last_b;
+  c.show_mid = j.role == 2;
+  c.gold = gold;
+  c.group_last = bframe ? j.last_b : !j.hidden;
+  c.fp.show_frame = !j.hidden;
+  if (bframe) {
+    c.slot = j.role == 1 ? SLOT_MID : SLOT_B;
+    c.fp.ref_slot = j.role == 3 ? SLOT_MID : slot_p_;
+    c.fp.gold_slot = j.role == 2 ? SLOT_MID : slot_a_;
+    c.fp.refresh_frame_flags = 1 << c.slot;
+  } else {
+    c.slot = cfg_.bframes > 0 && slot_a_ == 0 ? 2 : 0;
+    c.fp.ref_slot = slot_a_;
+    c.fp.gold_slot = cfg_.refs > 1 ? SLOT_GOLD : -1;
+    c.fp.refresh_frame_flags = (1 << c.slot) | (gold ? 1 << SLOT_GOLD : 0);
+  }
+
+  InterData* data = data_[fill_].get();
+  c.data = data;
+  const auto t0 = std::chrono::steady_clock::now();
+  InterParams ip = inter_params(cfg_, pool_.get(), mi_cols_, mi_rows_, index, q);
+  if (sb_quantizers(index, q, j.boost, data->sb_q)) ip.sb_q = c.sb_q = data->sb_q.data();
+  filter_levels(q, false, ip.lf_level);
+  ip.cdef = cdef_params(q, false);
+  ip.tile_w8 = (tiles_.col_start[1] - tiles_.col_start[0]) >> 1;  // intra blocks stop at tiles
+  ip.tile_h8 = (tiles_.row_start[1] - tiles_.row_start[0]) >> 1;
+  if (device && !stage_->set_device_source(device->plane) && error_.empty())
+    error_ = "a frame in GPU memory needs the GPU encoder";
+  ip.pic_ref = r0;
+  ip.pic_ref2 = r1;
+  ip.pic_out = out;
+  // When the frame coded before an anchor is the long-term reference, both
+  // references are that frame: the blocks have no choice.
+  ip.refs = r0 == r1 ? 1 : 2;
+  ip.ref2 = &hpic_[r1];
+  ip.search2 = cfg_.ref2_search;
+  if (bframe) {
+    ip.ref2_scale = -j.ahead;
+    ip.ref2_den = j.back;
+    ip.ref2_bias = cfg_.b_ref2_bias;
+    ip.comp = cfg_.b_compound;
+    ip.comp_bias = cfg_.b_comp_bias;
+    ip.comp_share = cfg_.b_share_passes;
+  } else {
+    ip.ref2_scale = (int)std::min<uint64_t>(index - gold_index_, 64);
+    ip.ref2_den = j.span;
+    ip.ref2_bias = cfg_.ref2_bias;
+  }
+  data->refs = ip.refs;
+  data->comp = ip.refs > 1 && ip.comp;
+  std::swap(recon_, hpic_[out]);
+  stage_->begin(src, hpic_[r0], stage_valid_[r0], ip, *data, cfg_.host_recon ? &recon_ : nullptr);
+  if (!pipelined_) stage_->finish(*data);
+  stage_valid_[r0] = stage_valid_[out] = true;
+  if (check_stage_) {
+    InterData& a = *data;
+    InterData& b = *check_data_;
+    check_stage_->run(src, hpic_[r0], false, ip, b, &check_recon_);
+    const char* what = nullptr;
+    if (a.blk != b.blk) what = "block sizes";
+    else if (a.mv != b.mv) what = "motion vectors";
+    else if (a.intra != b.intra) what = "intra blocks";
+    else if (ip.refs > 1 && a.ref != b.ref) what = "references";
+    else if (a.comp && a.mv2 != b.mv2) what = "vectors of compound blocks";
+    else if (a.tx != b.tx) what = "transform sizes";
+    else if (!same_residual(a, b)) what = "coefficients";
+    else if (!same_picture(recon_, check_recon_)) what = "reconstruction";
+    else if (a.luma_sad != b.luma_sad) what = "luma sad";
+    else if (ip.cdef.bits && ip.cdef.filters() && a.cdef_idx != b.cdef_idx) what = "cdef strength sets";
+    if (what && error_.empty())
+      error_ = "gpu check: " + std::string(what) + " differ from the CPU at frame " +
+               std::to_string(index);
+  }
+  c.ms_pixel = ms_since(t0);
+
+  if (bframe) {
+    slot_coded_ = c.slot;
+    if (j.role == 1) pic_mid_ = out;
+  } else {
+    pic_p_ = pic_a_;
+    pic_a_ = out;
+    slot_p_ = slot_a_;
+    slot_a_ = slot_coded_ = c.slot;
+    if (gold) gold_index_ = index;
+    if (gold || cfg_.refs < 2) pic_gold_ = out;
+  }
+  if (!pipelined_) {
+    finish_frame(c, src);
+    std::swap(recon_, hpic_[out]);
+    return;
+  }
+  std::swap(recon_, hpic_[out]);
+  // Delayed: the frame before is entropy-coded while the GPU works on this one.
+  settle();
+  pending_ = c;
+  pending_.valid = true;
+  fill_ ^= 1;
 }
 
 // Entropy-codes a frame (and, for a key frame, decides and reconstructs it)
-// and appends its temporal unit to out. An inter frame takes everything from
-// inter_ and does not read src.
-FrameStats Encoder::write_frame(const Frame& src, bool key, uint64_t index, int q,
+// and appends it to out, after a temporal delimiter when it begins a unit.
+// An inter frame takes everything from inter_ and does not read src.
+FrameStats Encoder::write_frame(const Frame& src, const Coded& c, bool delimiter,
                                 std::vector<uint8_t>& out) {
+  const bool key = c.kind == JOB_KEY;
+  const uint64_t index = c.index;
+  const int q = c.q;
   const size_t start = out.size();
   const auto t_entropy = std::chrono::steady_clock::now();
   frame_index_ = index;
-  stamp_ = (uint32_t)(index + 1);
+  stamp_++;
   q_ = q;
+  sbq_ = c.sb_q;
   if (key) have_saved_cdfs_ = false;
-  const int num_tiles = tiles_.cols * tiles_.rows;
+  const TileLayout& tl = key ? key_tiles_ : tiles_;
+  const int num_tiles = tl.cols * tl.rows;
   std::vector<std::unique_ptr<TileEncoder>> tiles;
-  for (int tr = 0; tr < tiles_.rows; tr++)
-    for (int tc = 0; tc < tiles_.cols; tc++) {
-      tiles.emplace_back(new TileEncoder(*this, src, tiles_.row_start[tr], tiles_.row_start[tr + 1],
-                                         tiles_.col_start[tc], tiles_.col_start[tc + 1]));
+  for (int tr = 0; tr < tl.rows; tr++)
+    for (int tc = 0; tc < tl.cols; tc++) {
+      tiles.emplace_back(new TileEncoder(*this, src, tl.row_start[tr], tl.row_start[tr + 1],
+                                         tl.col_start[tc], tl.col_start[tc + 1]));
       tiles.back()->inter = !key;
     }
   if (cfg_.trace)
@@ -1410,39 +2822,54 @@ FrameStats Encoder::write_frame(const Frame& src, bool key, uint64_t index, int 
     probe.coef_end = (const uint16_t*)(&tiles[0]->cdf + 1);
     tiles[0]->ec.set_probe(EntropyProbe::hook, &probe);
   }
-  parallel_for(num_tiles, cfg_.trace ? 1 : cfg_.threads, [&](int i) { tiles[i]->run(); });
+  parallel_for(pool_.get(), num_tiles, cfg_.trace ? 1 : cfg_.threads, [&](int i) { tiles[i]->run(); });
   if (probe.coef_begin) probe.report((int)index);
   if (key) deblock_key_frame(q);
+  if (key) cdef_key_frame(cdef_params(q, true));
 
   // Temporal unit: temporal delimiter, sequence header (key frames), frame.
-  append_obu(out, OBU_TEMPORAL_DELIMITER, nullptr, 0);
+  if (delimiter) append_obu(out, OBU_TEMPORAL_DELIMITER, nullptr, 0);
   if (key) {
     SequenceParams sp;
     sp.width = cfg_.width;
     sp.height = cfg_.height;
     sp.level_idx = seq_level_for(cfg_.width, cfg_.height, (double)cfg_.fps_num / cfg_.fps_den);
     sp.full_range = cfg_.full_range;
+    sp.enable_cdef = cfg_.cdef;
     const std::vector<uint8_t> seq = write_sequence_header(sp);
     append_obu(out, OBU_SEQUENCE_HEADER, seq.data(), seq.size());
   }
 
   BitWriter bw;
-  FrameParams fp;
+  FrameParams fp = c.fp;
   fp.key = key;
   fp.tx_mode_select = !key;
+  fp.reference_select = !key && inter_->comp;
   fp.base_q_idx = q;
+  fp.delta_q_res_log2 = c.sb_q ? cfg_.sb_q_res_log2 : -1;
   filter_levels(q, key, fp.lf_level);
+  fp.cdef = cdef_params(q, key);
   if (cfg_.cdf_update) {
     // The frame after this one starts from the CDFs of the largest tile.
     int largest = 0;
     for (int i = 1; i < num_tiles; i++)
       if (tiles[i]->ec.bytes().size() > tiles[largest]->ec.bytes().size()) largest = i;
     fp.context_update_tile_id = largest;
-    if (have_saved_cdfs_) fp.primary_ref_frame = 0;  // LAST_FRAME
+    if (have_saved_cdfs_) {
+      // The name of a reference that is in the slot of the frame coded before.
+      if (c.cdf_slot == fp.ref_slot) {
+        fp.primary_ref_frame = 0;  // LAST_FRAME
+      } else if (c.cdf_slot == fp.gold_slot) {
+        fp.primary_ref_frame = GOLDEN_FRAME - LAST_FRAME;
+      } else {
+        fp.last2_slot = c.cdf_slot;
+        fp.primary_ref_frame = LAST2_FRAME - LAST_FRAME;
+      }
+    }
     *saved_cdfs_ = tiles[largest]->cdf;
     have_saved_cdfs_ = true;
   }
-  write_frame_header(bw, fp, tiles_, mi_cols_, mi_rows_);
+  write_frame_header(bw, fp, tl, mi_cols_, mi_rows_);
   bw.byte_align();
   if (num_tiles > 1) {
     bw.put(0, 1);  // tile_start_and_end_present_flag
@@ -1453,7 +2880,7 @@ FrameStats Encoder::write_frame(const Frame& src, bool key, uint64_t index, int 
     const std::vector<uint8_t>& data = tiles[i]->ec.bytes();
     if (i != num_tiles - 1) {
       const uint32_t sz = (uint32_t)data.size() - 1;
-      for (int b = 0; b < tiles_.size_bytes; b++) payload.push_back((uint8_t)(sz >> (8 * b)));
+      for (int b = 0; b < tl.size_bytes; b++) payload.push_back((uint8_t)(sz >> (8 * b)));
     }
     payload.insert(payload.end(), data.begin(), data.end());
   }
@@ -1465,6 +2892,11 @@ FrameStats Encoder::write_frame(const Frame& src, bool key, uint64_t index, int 
     st.bits_mv += t->stats.bits_mv;
     st.bits_coef += t->stats.bits_coef;
     st.skips += t->stats.skips;
+    st.intra += t->stats.intra;
+    st.intra_bits += t->stats.intra_bits;
+    st.intra_area += t->stats.intra_area;
+    st.ref2 += t->stats.ref2;
+    st.comp += t->stats.comp;
     for (int i = 0; i < 3; i++) {
       st.bits_plane[i] += t->stats.bits_plane[i];
       st.nonzero[i] += t->stats.nonzero[i];
@@ -1480,7 +2912,8 @@ FrameStats Encoder::write_frame(const Frame& src, bool key, uint64_t index, int 
   st.ms_entropy = ms_since(t_entropy);
   st.key = key;
   st.q = q;
-  rate_update(key, q, st.bytes);
+  st.gold = c.gold;
+  rate_update(key, c.rate_q, st.bytes, c.group_last);
   if (key || cfg_.host_recon) {
     st.psnr_y = plane_psnr(src.p[0], recon_.p[0]);
     st.psnr_u = plane_psnr(src.p[1], recon_.p[1]);

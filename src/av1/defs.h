@@ -56,6 +56,12 @@ enum : int {
 
 // Inter prediction modes continue the YMode numbering after the intra modes.
 enum : int { NEARESTMV = 13, NEARMV = 14, GLOBALMV = 15, NEWMV = 16 };
+// The modes of a compound block, in the order of compound_mode: how the
+// vector into its first reference is coded, then that into its second.
+enum : int {
+  NEAREST_NEARESTMV = 17, NEAR_NEARMV = 18, NEAREST_NEWMV = 19, NEW_NEARESTMV = 20,
+  NEAR_NEWMV = 21, NEW_NEARMV = 22, GLOBAL_GLOBALMV = 23, NEW_NEWMV = 24,
+};
 
 enum : int {
   MV_JOINT_ZERO = 0, MV_JOINT_HNZVZ = 1, MV_JOINT_HZVNZ = 2, MV_JOINT_HNZVNZ = 3,

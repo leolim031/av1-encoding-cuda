@@ -13,6 +13,7 @@
 #include <intrin.h>
 #endif
 
+#include "../av1/cdef.h"
 #include "../av1/defs.h"
 #include "../av1/inter_pred.h"
 #include "../av1/loopfilter.h"
@@ -28,6 +29,7 @@ struct IkNode {
   int16_t mx, my;   // whole samples
   int32_t cost;     // luma SAD of the square coded in the best way
   int32_t merged;   // the square is one block
+  int32_t ref;      // index of the reference (mx, my) points into
 };
 
 // One level of the luma pyramid; level 0 is the frame itself.
@@ -39,15 +41,31 @@ struct IkLevel {
   int16_t* mv;       // per block: x, y in samples of this level
 };
 
-enum { IK_CANDS = 9 };  // candidate vectors of one refinement or sharing step
+// Candidate vectors of one refinement or sharing step, and the values a unit
+// keeps for them in psad: with rd_decide entry IK_SADS + i is the SAD of
+// candidate i and entry i its cost.
+enum { IK_SADS = 9, IK_CANDS = 18 };
+enum { IK_RD_MERGE = 1, IK_RD_SHARE = 2, IK_RD_REFINE = 4, IK_RD_COMP = 8 };
 
 struct InterCtx {
   int width, height;  // visible luma size
   int mi_cols, mi_rows, w8, h8;
   int pw8, ph8;       // size of the padded luma plane in 8x8 units
   int dc_q, ac_q, round_q8;
+  int round_hi_q8;    // the rounding offset between two levels that are not zero
+  const int32_t* sbq; // when superblocks have quantizers of their own, 3 per superblock:
+                      // dc_q, ac_q and 256 times what the Lagrange multipliers of the
+                      // frame are scaled by there (IkQ); else null
+  int64_t rdz_lambda; // rate-distortion zeroing of transform blocks: per half bit, in
+                      // squared coefficient units; 0: off
   int lambda_q4;      // SAD-domain Lagrange multiplier, times 16
   int64_t rd_lambda;  // per half bit, in squared coefficient units
+  int rd_decide;      // which decisions compare what a candidate costs to code
+                      // (ik_unit_cost) instead of its SAD: IK_RD_ bits
+  int64_t mode_lambda;  // of that cost: per half bit, in squared coefficient units
+  int mode_bit;         // one bit in the unit of that cost
+  int mode_block_bits;  // bits a block is taken to cost beyond its vector and its levels
+  int comp_bias_bits_q4;  // with IK_RD_COMP: 16 times the bits compound prediction must save
   int min_block_log2, max_block_log2, tx_select, top_range;
   int spread_passes;  // passes of ik_spread_search after the pyramid search
   int wide_range;     // range of the wide search of the level below the top; 0: none
@@ -72,7 +90,11 @@ struct InterCtx {
   LfLimits lf[4];   // strength of the deblocking filter: luma vertical edges,
                     // luma horizontal edges, U, V
   int16_t* mv;      // row, col in 1/8 sample
-  int16_t* field[2];  // mv before a sharing pass; the passes alternate
+  int16_t* field2[3]; // mv2 as it was before a sharing pass after the compound decision
+  int comp_share;     // sharing passes after the compound decision
+  int16_t* field[3];  // vectors as they were before a pass that changes them:
+                      // whole-sample vectors (x, y) of the 8x8 blocks for the
+                      // spreading passes, mv for the sharing passes
   uint32_t* sad;    // luma SAD of the block, at its first unit
   uint32_t* psad;   // IK_CANDS per unit: SAD of its samples for candidate vectors
   int64_t* txcost;  // 4 per unit: cost of the transform block of side 8, 16,
@@ -101,6 +123,60 @@ struct InterCtx {
 
   const uint16_t* iscan[7];  // by log2 of the transform side: position of each
                              // coefficient in the default scan
+
+  // CDEF (cdef_kernels.h). When cdef_on is set the steps up to the deblocking
+  // filter leave the frame in rec as before and the filter writes cdef, which
+  // is then the reconstruction.
+  int cdef_on;
+  int cdef_damping, cdef_bits;           // CdefDamping, cdef_bits
+  uint8_t cdef_str[CDEF_MAX_SETS][4];    // strength sets (CdefParams::str)
+  uint8_t* cdef[3];    // the filtered planes
+  uint8_t* cdef_skip;  // per unit: its block is coded as skipped
+  uint8_t* cdef_idx;   // per superblock: its strength set (cdef_bits > 0)
+  uint32_t* cdef_sse;  // CDEF_MAX_SETS per unit: squared error after filtering
+                       // with each set
+
+  // Intra blocks in inter frames (intra_kernels.h).
+  int intra;             // blocks of the frame may be intra blocks
+  int intra_force;       // test: about one block in this many is made an intra block
+  int intra_rounds;      // see ik_intra_frame
+  int intra_waves;       // the most waves a superblock runs in a round
+  int intra_max_bl;      // log2 of the side of the largest block that is tried
+  int intra_bias;        // half bits an intra block is taken to cost beyond its coefficients
+  int intra_gate_q4;     // a block is tried when its intra SAD is below this many 1/16 of its inter SAD
+  int intra_min_sad;     // and its inter SAD is at least this per unit
+  int64_t intra_lambda;  // per half bit, in squared coefficient units
+  int tile_w8, tile_h8;  // size of a tile in units: tiles start at multiples of it
+  uint8_t* imode;        // per unit: 0, or the modes of the intra block covering it (ik_intra_pack)
+  uint8_t* icand;        // per unit: the same for a block that may still become one
+  uint8_t* iwave;        // per unit: the wave of the current round that tries its block, or 0
+  uint8_t* inw;          // per superblock: the number of waves of the current round
+  uint16_t* isad;        // 8 per unit: SAD of its luma samples for each intra mode
+  int64_t* ucost;        // per unit: cost of its samples as the inter block codes them
+  uint8_t* ipred[3];     // intra prediction of the blocks being tried, in plane layout
+
+  // The second reference. A block predicts from reference 0 (ref) or from
+  // reference 1 (ref2); with refs == 1 nothing below is read.
+  int refs;                // references a block chooses from: 1 or 2
+  const uint8_t* ref2[3];  // planes of reference 1
+  uint8_t* refi;           // per unit: index of the reference of its block (2: see comp)
+  uint8_t* fref[3];        // refi as it was before a sharing pass (see field)
+  int ref2_scale, ref2_den;  // reference 1 is ref2_scale / ref2_den times as far away in
+                           // time as reference 0 (negative: on the other side);
+                           // ref2_scale 0: do not try scaled vectors
+  int ref2_bias_q4;        // what reference 1 must gain over reference 0, as a
+                           // cost (SAD times 16)
+  // Compound prediction (with refs == 2): the block of a unit with refi 2
+  // predicts from the mean of both references, with the vector mv into
+  // reference 0 and mv2 into reference 1.
+  int comp;                // blocks may do so
+  // With search2 reference 1 has a motion search of its own, like reference
+  // 0: its pyramid is lv2ref (level 0 is ref2[0]) and its vectors are lv2mv.
+  int search2;
+  const uint8_t* lv2ref[5];
+  int16_t* lv2mv[5];
+  int comp_bias_q4;        // what that must gain over one reference, as a cost
+  int16_t* mv2;            // per unit: row, col in 1/8 sample
 };
 
 AV1C_HD uint32_t ik_hash(uint32_t h, uint32_t v) {
@@ -127,6 +203,29 @@ AV1C_HD int ik_bit_length(uint32_t v) {
 
 // Approximate cost in bits of coding one motion vector component difference.
 AV1C_HD int ik_mv_bits(int d) { return 1 + 2 * ik_bit_length((uint32_t)av1c_abs(d)); }
+
+// The quantizer of a superblock. A block lies in one superblock, so all of
+// it is quantized alike and its decisions weigh bits alike.
+struct IkQ {
+  int dc, ac;  // the steps of the DC and of the other coefficients
+  int scale;   // 256 times the square of ac over that of the frame: the Lagrange
+               // multipliers, which follow the squared step, are scaled by it
+};
+AV1C_HD IkQ ik_q(const InterCtx& c, int ux, int uy) {
+  IkQ q;
+  q.dc = c.dc_q;
+  q.ac = c.ac_q;
+  q.scale = 256;
+  if (c.sbq) {
+    const int32_t* s = c.sbq + ((size_t)(uy >> 3) * ((c.w8 + 7) >> 3) + (ux >> 3)) * 3;
+    q.dc = s[0];
+    q.ac = s[1];
+    q.scale = s[2];
+  }
+  return q;
+}
+// A Lagrange multiplier of the frame as it is in that superblock.
+AV1C_HD int64_t ik_lam(const IkQ& q, int64_t lambda) { return (lambda * q.scale) >> 8; }
 
 // ---- samples a word at a time ----------------------------------------------------
 
@@ -206,6 +305,16 @@ AV1C_HD int ik_px(const uint8_t* p, int stride, int w, int h, int x, int y) {
   return p[(size_t)av1c_clamp(y, 0, h - 1) * stride + av1c_clamp(x, 0, w - 1)];
 }
 
+// Level k of the pyramid as the search into reference r sees it.
+AV1C_HD IkLevel ik_lv(const InterCtx& c, int k, int r) {
+  IkLevel L = c.lv[k];
+  if (r) {
+    L.ref = c.lv2ref[k];
+    L.mv = c.lv2mv[k];
+  }
+  return L;
+}
+
 // Sample (x, y) of level k >= 1 of a pyramid plane: the mean of 2x2 samples
 // of level k - 1.
 AV1C_HD uint8_t ik_downsample(const uint8_t* p, int stride, int w, int h, int x, int y) {
@@ -262,8 +371,8 @@ AV1C_HD uint32_t ik_sad_below(const IkLevel& L, const uint64_t* rows, bool have,
 // is the cost of one vector for one 8x8 block: element (ex, ey) is vector
 // (ex % W - top_range, ey % W - top_range) of block (ex / W, ey / W), with
 // W = 2 * top_range + 1.
-AV1C_HD void ik_search_top_cand(const InterCtx& c, int ex, int ey) {
-  const IkLevel& L = c.lv[c.nlev - 1];
+AV1C_HD void ik_search_top_cand(const InterCtx& c, int r, int ex, int ey) {
+  const IkLevel L = ik_lv(c, c.nlev - 1, r);
   const int W = 2 * c.top_range + 1;
   const int bx = ex / W, by = ey / W, ix = ex - bx * W, iy = ey - by * W;
   const int mx = ix - c.top_range, my = iy - c.top_range;
@@ -273,8 +382,8 @@ AV1C_HD void ik_search_top_cand(const InterCtx& c, int ex, int ey) {
 }
 
 // Picks the cheapest vector of top level block (bx, by).
-AV1C_HD void ik_search_top_pick(const InterCtx& c, int bx, int by) {
-  const IkLevel& L = c.lv[c.nlev - 1];
+AV1C_HD void ik_search_top_pick(const InterCtx& c, int r, int bx, int by) {
+  const IkLevel L = ik_lv(c, c.nlev - 1, r);
   const int W = 2 * c.top_range + 1;
   const int32_t* cost = c.topcost + ((size_t)by * L.nbx + bx) * W * W;
   int best = 0;
@@ -324,8 +433,8 @@ AV1C_HD void ik_sad_quarters(const IkLevel& L, const uint64_t* rows, bool have, 
 
 // Centre of the window of block (bx, by) of the wide search: the vector of
 // the block above.
-AV1C_HD void ik_wide_centre(const InterCtx& c, int bx, int by, int* cx, int* cy) {
-  const IkLevel& P = c.lv[c.nlev - 1];
+AV1C_HD void ik_wide_centre(const InterCtx& c, int r, int bx, int by, int* cx, int* cy) {
+  const IkLevel P = ik_lv(c, c.nlev - 1, r);
   const size_t p = (size_t)av1c_min(by >> 1, P.nby - 1) * P.nbx + av1c_min(bx >> 1, P.nbx - 1);
   *cx = P.mv[p * 2] * 2;
   *cy = P.mv[p * 2 + 1] * 2;
@@ -334,12 +443,12 @@ AV1C_HD void ik_wide_centre(const InterCtx& c, int bx, int by, int* cx, int* cy)
 // One row of the window of one block: element (ex, by) is row ex % W of block
 // (ex / W, by), with W = 2 * wide_range + 1. Keeps the cheapest vector of the
 // row for the block and for each quarter, as cost * 256 + column.
-AV1C_HD void ik_wide_cand(const InterCtx& c, int ex, int by) {
-  const IkLevel& L = c.lv[c.nlev - 2];
+AV1C_HD void ik_wide_cand(const InterCtx& c, int r, int ex, int by) {
+  const IkLevel L = ik_lv(c, c.nlev - 2, r);
   const int W = 2 * c.wide_range + 1;
   const int bx = ex / W, iy = ex - bx * W;
   int cx, cy;
-  ik_wide_centre(c, bx, by, &cx, &cy);
+  ik_wide_centre(c, r, bx, by, &cx, &cy);
   const int x = bx * 8, y = by * 8, my = cy + iy - c.wide_range;
   uint64_t cur[8];
   const bool have = ik_cur8(L, x, y, cur);
@@ -362,12 +471,12 @@ AV1C_HD void ik_wide_cand(const InterCtx& c, int ex, int by) {
 }
 
 // Picks the vector of block (bx, by) of the wide search and those of its quarters.
-AV1C_HD void ik_wide_pick(const InterCtx& c, int bx, int by) {
-  const IkLevel& L = c.lv[c.nlev - 2];
+AV1C_HD void ik_wide_pick(const InterCtx& c, int r, int bx, int by) {
+  const IkLevel L = ik_lv(c, c.nlev - 2, r);
   const IkLevel& Q = c.lv[c.nlev - 3];
   const int W = 2 * c.wide_range + 1;
   int cx, cy;
-  ik_wide_centre(c, bx, by, &cx, &cy);
+  ik_wide_centre(c, r, bx, by, &cx, &cy);
   const uint32_t* cost = c.widecost + ((size_t)by * L.nbx + bx) * W * 5;
   for (int j = 0; j < 5; j++) {
     uint32_t best = 0xFFFFFFFFu;
@@ -394,9 +503,9 @@ AV1C_HD void ik_wide_pick(const InterCtx& c, int bx, int by) {
 // best of the vector of the block above, those of its four neighbours, zero
 // and what the wide search found for the block, then every vector within 2
 // samples of it.
-AV1C_HD void ik_search(const InterCtx& c, int k, int bx, int by) {
-  const IkLevel& L = c.lv[k];
-  const IkLevel& P = c.lv[k + 1];
+AV1C_HD void ik_search(const InterCtx& c, int r, int k, int bx, int by, int16_t* out) {
+  const IkLevel L = ik_lv(c, k, r);
+  const IkLevel P = ik_lv(c, k + 1, r);
   const int x = bx * 8, y = by * 8;
   const int px = av1c_min(bx >> 1, P.nbx - 1), py = av1c_min(by >> 1, P.nby - 1);
   int pmx = 0, pmy = 0, cx = 0, cy = 0;
@@ -443,19 +552,20 @@ AV1C_HD void ik_search(const InterCtx& c, int k, int bx, int by) {
         bmy = my;
       }
     }
-  L.mv[((size_t)by * L.nbx + bx) * 2] = (int16_t)bmx;
-  L.mv[((size_t)by * L.nbx + bx) * 2 + 1] = (int16_t)bmy;
+  out[((size_t)by * L.nbx + bx) * 2] = (int16_t)bmx;
+  out[((size_t)by * L.nbx + bx) * 2 + 1] = (int16_t)bmy;
 }
 // The pyramid search loses the motion of what is small against the blocks of
 // the levels above, and near the outline of a moving object it tends to keep
 // the vector of the other side. So the vectors found for the 8x8 blocks of
 // the frame then spread: block (bx, by) takes the vector of a block nearby,
-// or one a sample away from it, when that is cheaper. field[0] holds the
-// vectors before the pass. A vector costs its SAD and the bits of its
-// difference from the nearest vector of the four blocks next to this one.
-AV1C_HD void ik_spread_search(const InterCtx& c, int bx, int by) {
-  const IkLevel& L = c.lv[0];
-  const int16_t* f = c.field[0];
+// or one a sample away from it, when that is cheaper. f holds the vectors
+// before the pass and out receives those after it. A vector costs its SAD
+// and the bits of its difference from the nearest vector of the four blocks
+// next to this one.
+AV1C_HD void ik_spread_search(const InterCtx& c, int r, int bx, int by, const int16_t* f,
+                              int16_t* out) {
+  const IkLevel L = ik_lv(c, 0, r);
   const int x = bx * 8, y = by * 8;
   uint64_t cur[8];
   const bool have = ik_cur8(L, x, y, cur);
@@ -504,9 +614,14 @@ AV1C_HD void ik_spread_search(const InterCtx& c, int bx, int by) {
   const int cx = bmx, cy = bmy;
   for (int i = 0; i < 9; i++)
     if (i != 4) consider(cx + i % 3 - 1, cy + i / 3 - 1, false);
-  L.mv[((size_t)by * L.nbx + bx) * 2] = (int16_t)bmx;
-  L.mv[((size_t)by * L.nbx + bx) * 2 + 1] = (int16_t)bmy;
+  out[((size_t)by * L.nbx + bx) * 2] = (int16_t)bmx;
+  out[((size_t)by * L.nbx + bx) * 2 + 1] = (int16_t)bmy;
 }
+
+// Cost (ik_unit_cost) of the luma of unit (ux, uy) predicted from reference ri
+// with a whole-sample vector; defined with the prediction.
+AV1C_HD uint32_t ik_whole_cost(const InterCtx& c, int ri, int ux, int uy, int mx, int my);
+AV1C_HD int ik_level(const InterCtx& c, const IkQ& q, int32_t coef, int k, int shift);
 
 // ---- block size decision -------------------------------------------------------
 
@@ -517,6 +632,59 @@ AV1C_HD void ik_spread_search(const InterCtx& c, int bx, int by) {
 // eight vectors around the best of them. SADs are computed per 8x8 unit of
 // the frame and summed per square.
 
+// Level 0 of the pyramid with reference ri in the place of its reference.
+AV1C_HD IkLevel ik_level0(const InterCtx& c, int ri) {
+  IkLevel L = c.lv[0];
+  if (ri) L.ref = c.ref2[0];
+  return L;
+}
+
+enum { IK_REF2_RANGE = 1000 };  // longest vector into reference 1, in samples
+
+// v * num / den, rounded to the nearest whole number.
+AV1C_HD int ik_scale(int v, int num, int den) {
+  const int p = v * num, a = (av1c_abs(p) + (den >> 1)) / den;
+  return p < 0 ? -a : a;
+}
+
+// Lets a unit predict from reference 1 where that is cheaper by more than
+// the bias. Reference 1 has no search of its own: the unit tries the zero
+// vector (what stands still) and the vector the search found in reference 0
+// stretched to the distance of reference 1 (what moves steadily); that
+// distance is negative when reference 1 is a later frame.
+AV1C_HD void ik_merge0_ref2(const InterCtx& c, int bx, int by, IkNode& n) {
+  const IkLevel L = ik_level0(c, 1);
+  uint64_t cur[8];
+  const bool have = ik_cur8(L, bx * 8, by * 8, cur);
+  int gx = 0, gy = 0;
+  uint32_t best = ik_sad(L, cur, have, bx * 8, by * 8, 0, 0);
+  if (c.ref2_scale != 0 && c.ref2_scale != c.ref2_den && (n.mx | n.my)) {
+    const int sx = av1c_clamp(ik_scale(n.mx, c.ref2_scale, c.ref2_den), -IK_REF2_RANGE, IK_REF2_RANGE);
+    const int sy = av1c_clamp(ik_scale(n.my, c.ref2_scale, c.ref2_den), -IK_REF2_RANGE, IK_REF2_RANGE);
+    const uint32_t s = ik_sad(L, cur, have, bx * 8, by * 8, sx, sy);
+    if (s < best) {
+      best = s;
+      gx = sx;
+      gy = sy;
+    }
+  }
+  if (c.search2) {  // what its own search found
+    const int16_t* v = c.lv2mv[0] + ((size_t)by * L.nbx + bx) * 2;
+    const uint32_t s = ik_sad(L, cur, have, bx * 8, by * 8, v[0], v[1]);
+    if (s < best) {
+      best = s;
+      gx = v[0];
+      gy = v[1];
+    }
+  }
+  if ((int32_t)(best << 4) + c.ref2_bias_q4 < (n.cost << 4)) {
+    n.mx = (int16_t)gx;
+    n.my = (int16_t)gy;
+    n.cost = (int32_t)best;
+    n.ref = 1;
+  }
+}
+
 // Level 0: every unit is a block with the vector of the search.
 AV1C_HD void ik_merge0(const InterCtx& c, int bx, int by) {
   const IkLevel& L0 = c.lv[0];
@@ -525,6 +693,11 @@ AV1C_HD void ik_merge0(const InterCtx& c, int bx, int by) {
   n.my = L0.mv[((size_t)by * L0.nbx + bx) * 2 + 1];
   n.cost = (int32_t)ik_sad(L0, bx * 8, by * 8, n.mx, n.my);
   n.merged = 1;
+  n.ref = 0;
+  if (c.refs > 1) ik_merge0_ref2(c, bx, by, n);
+  if (c.rd_decide & IK_RD_MERGE)
+    n.cost = (int32_t)(ik_whole_cost(c, n.ref, bx, by, n.mx, n.my) +
+                       ik_lam(ik_q(c, bx, by), c.mode_bit) * c.mode_block_bits);
 }
 
 // Samples of square (bx, by) of level k that are in units of the frame.
@@ -540,10 +713,13 @@ AV1C_HD bool ik_merge_allowed(const InterCtx& c, int k, int bx, int by) {
          3 + k <= c.max_block_log2;
 }
 
-// Candidate vectors of square (bx, by) of level k >= 1; the first is that of
-// its first quarter. Also returns the cost of the quarters.
-AV1C_HD int ik_merge_cands(const InterCtx& c, int k, int bx, int by, int cmx[5], int cmy[5],
-                           int32_t* split_cost) {
+enum { IK_MCANDS = 6 };  // most candidates of a square
+
+// Candidate vectors of square (bx, by) of level k >= 1, each with the
+// reference it points into (cref); the first is that of its first quarter.
+// Also returns the cost of the quarters.
+AV1C_HD int ik_merge_cands(const InterCtx& c, int k, int bx, int by, int cmx[IK_MCANDS],
+                           int cmy[IK_MCANDS], int cref[IK_MCANDS], int32_t* split_cost) {
   int ncand = 0;
   *split_cost = 0;
   for (int i = 0; i < 4; i++) {
@@ -553,19 +729,28 @@ AV1C_HD int ik_merge_cands(const InterCtx& c, int k, int bx, int by, int cmx[5],
     *split_cost += q.cost;
     cmx[ncand] = q.mx;
     cmy[ncand] = q.my;
+    cref[ncand] = q.ref;
     ncand++;
   }
   if (k < c.nlev && bx < c.lv[k].nbx && by < c.lv[k].nby) {
     cmx[ncand] = c.lv[k].mv[((size_t)by * c.lv[k].nbx + bx) * 2] << k;
     cmy[ncand] = c.lv[k].mv[((size_t)by * c.lv[k].nbx + bx) * 2 + 1] << k;
+    cref[ncand] = 0;
     ncand++;
+    if (c.search2) {
+      cmx[ncand] = c.lv2mv[k][((size_t)by * c.lv[k].nbx + bx) * 2] << k;
+      cmy[ncand] = c.lv2mv[k][((size_t)by * c.lv[k].nbx + bx) * 2 + 1] << k;
+      cref[ncand] = 1;
+      ncand++;
+    }
   }
   return ncand;
 }
 
-AV1C_HD bool ik_merge_dup(const int cmx[5], const int cmy[5], int i) {
+AV1C_HD bool ik_merge_dup(const int cmx[IK_MCANDS], const int cmy[IK_MCANDS],
+                          const int cref[IK_MCANDS], int i) {
   for (int j = 0; j < i; j++)
-    if (cmx[j] == cmx[i] && cmy[j] == cmy[i]) return true;
+    if (cmx[j] == cmx[i] && cmy[j] == cmy[i] && cref[j] == cref[i]) return true;
   return false;
 }
 
@@ -580,42 +765,53 @@ AV1C_HD uint32_t ik_node_psad(const InterCtx& c, int k, int bx, int by, int i) {
 
 // Starts square (bx, by) of level k >= 1 as not merged.
 AV1C_HD void ik_merge_begin(const InterCtx& c, int k, int bx, int by) {
-  int cmx[5], cmy[5];
+  int cmx[IK_MCANDS], cmy[IK_MCANDS], cref[IK_MCANDS];
   int32_t split_cost;
-  ik_merge_cands(c, k, bx, by, cmx, cmy, &split_cost);
+  ik_merge_cands(c, k, bx, by, cmx, cmy, cref, &split_cost);
   IkNode& n = c.nodes[k][(size_t)by * c.nbx[k] + bx];
   n.mx = (int16_t)cmx[0];
   n.my = (int16_t)cmy[0];
   n.cost = split_cost;
   n.merged = 0;
+  n.ref = cref[0];
 }
 
 // SADs of unit (ux, uy) for the candidates of its square of level k.
 AV1C_HD void ik_merge_piece1(const InterCtx& c, int k, int ux, int uy) {
   const int bx = ux >> k, by = uy >> k;
   if (!ik_merge_allowed(c, k, bx, by)) return;
-  int cmx[5], cmy[5];
+  int cmx[IK_MCANDS], cmy[IK_MCANDS], cref[IK_MCANDS];
   int32_t split_cost;
-  const int ncand = ik_merge_cands(c, k, bx, by, cmx, cmy, &split_cost);
+  const int ncand = ik_merge_cands(c, k, bx, by, cmx, cmy, cref, &split_cost);
   uint64_t cur[8];
   const bool have = ik_cur8(c.lv[0], ux * 8, uy * 8, cur);
+  const IkLevel L1 = ik_level0(c, c.refs > 1);
   for (int i = 0; i < ncand; i++)
-    if (!ik_merge_dup(cmx, cmy, i))
+    if (!ik_merge_dup(cmx, cmy, cref, i))
       c.psad[((size_t)uy * c.w8 + ux) * IK_CANDS + i] =
-          ik_sad(c.lv[0], cur, have, ux * 8, uy * 8, cmx[i], cmy[i]);
+          ik_sad(cref[i] ? L1 : c.lv[0], cur, have, ux * 8, uy * 8, cmx[i], cmy[i]);
 }
 
 // Keeps the best candidate of square (bx, by) in its node, with its SAD.
 AV1C_HD void ik_merge_pick(const InterCtx& c, int k, int bx, int by) {
   if (!ik_merge_allowed(c, k, bx, by)) return;
-  int cmx[5], cmy[5];
+  int cmx[IK_MCANDS], cmy[IK_MCANDS], cref[IK_MCANDS];
   int32_t split_cost;
-  const int ncand = ik_merge_cands(c, k, bx, by, cmx, cmy, &split_cost);
+  const int ncand = ik_merge_cands(c, k, bx, by, cmx, cmy, cref, &split_cost);
   uint32_t best = 0xFFFFFFFFu;
   int bi = 0;
   for (int i = 0; i < ncand; i++) {
-    if (ik_merge_dup(cmx, cmy, i)) continue;
+    if (ik_merge_dup(cmx, cmy, cref, i)) continue;
     const uint32_t s = ik_node_psad(c, k, bx, by, i);
+    if (c.refs > 1) {  // reference 1 has to gain the bias
+      const int64_t a = ((int64_t)s << 4) + (cref[i] ? c.ref2_bias_q4 : 0);
+      const int64_t b = ((int64_t)best << 4) + (cref[bi] ? c.ref2_bias_q4 : 0);
+      if (a < b) {
+        best = s;
+        bi = i;
+      }
+      continue;
+    }
     if (s < best) {
       best = s;
       bi = i;
@@ -625,6 +821,7 @@ AV1C_HD void ik_merge_pick(const InterCtx& c, int k, int bx, int by) {
   n.mx = (int16_t)cmx[bi];
   n.my = (int16_t)cmy[bi];
   n.cost = (int32_t)best;
+  n.ref = cref[bi];
 }
 
 // SADs of unit (ux, uy) for the eight vectors around the one ik_merge_pick
@@ -635,10 +832,12 @@ AV1C_HD void ik_merge_piece2(const InterCtx& c, int k, int ux, int uy) {
   const IkNode& n = c.nodes[k][(size_t)by * c.nbx[k] + bx];
   uint64_t cur[8];
   const bool have = ik_cur8(c.lv[0], ux * 8, uy * 8, cur);
+  const IkLevel L1 = ik_level0(c, n.ref);
+  const IkLevel& L = n.ref ? L1 : c.lv[0];
   for (int i = 0; i < 9; i++)
     if (i != 4)
       c.psad[((size_t)uy * c.w8 + ux) * IK_CANDS + i] =
-          ik_sad(c.lv[0], cur, have, ux * 8, uy * 8, n.mx + i % 3 - 1, n.my + i / 3 - 1);
+          ik_sad(L, cur, have, ux * 8, uy * 8, n.mx + i % 3 - 1, n.my + i / 3 - 1);
 }
 
 // Decides square (bx, by) of level k >= 1.
@@ -656,19 +855,56 @@ AV1C_HD void ik_merge_reduce(const InterCtx& c, int k, int bx, int by) {
       bmy = n.my + i / 3 - 1;
     }
   }
-  int cmx[5], cmy[5];
+  int cmx[IK_MCANDS], cmy[IK_MCANDS], cref[IK_MCANDS];
   int32_t split;
-  ik_merge_cands(c, k, bx, by, cmx, cmy, &split);
+  ik_merge_cands(c, k, bx, by, cmx, cmy, cref, &split);
   n.mx = (int16_t)bmx;
   n.my = (int16_t)bmy;
+  if (c.rd_decide & IK_RD_MERGE) return;  // ik_merge_decide decides
   if (3 + k <= c.min_block_log2 ||
-      ik_one_block_is_better(k, best, (uint32_t)split, ik_node_samples(c, k, bx, by), c.ac_q)) {
+      ik_one_block_is_better(k, best, (uint32_t)split, ik_node_samples(c, k, bx, by),
+                             ik_q(c, bx << k, by << k).ac)) {
     n.cost = (int32_t)best;
     n.merged = 1;
   } else {
     n.cost = split;
   }
 }
+
+// With rd_decide the square is decided by cost: the nodes hold costs, not
+// SADs. This is the cost of unit (ux, uy) for the vector ik_merge_reduce kept
+// for its square of level k.
+AV1C_HD void ik_merge_piece3(const InterCtx& c, int k, int ux, int uy) {
+  const int bx = ux >> k, by = uy >> k;
+  if (!ik_merge_allowed(c, k, bx, by)) return;
+  const IkNode& n = c.nodes[k][(size_t)by * c.nbx[k] + bx];
+  c.psad[((size_t)uy * c.w8 + ux) * IK_CANDS + 4] = ik_whole_cost(c, n.ref, ux, uy, n.mx, n.my);
+}
+
+// Decides square (bx, by) of level k >= 1 from those costs. A quarter pays
+// for a vector of its own by how far it is from that of the single block:
+// quarters that move together are cheap to code, quarters that each follow
+// their own noise are not.
+AV1C_HD void ik_merge_decide(const InterCtx& c, int k, int bx, int by) {
+  if (!ik_merge_allowed(c, k, bx, by)) return;
+  IkNode& n = c.nodes[k][(size_t)by * c.nbx[k] + bx];
+  const int64_t bit = ik_lam(ik_q(c, bx << k, by << k), c.mode_bit);
+  int64_t split = 0;
+  for (int i = 0; i < 4; i++) {
+    const int qx = bx * 2 + (i & 1), qy = by * 2 + (i >> 1);
+    if (qx >= c.nbx[k - 1] || qy >= c.nby[k - 1]) continue;
+    const IkNode& q = c.nodes[k - 1][(size_t)qy * c.nbx[k - 1] + qx];
+    split += q.cost + bit * (ik_mv_bits(q.mx - n.mx) + ik_mv_bits(q.my - n.my) + (q.ref != n.ref ? 2 : 0));
+  }
+  const int64_t whole = (int64_t)ik_node_psad(c, k, bx, by, 4) + bit * c.mode_block_bits;
+  if (3 + k <= c.min_block_log2 || whole <= split) {
+    n.cost = (int32_t)av1c_min(whole, (int64_t)0x7FFFFFFF);
+    n.merged = 1;
+  } else {
+    n.cost = (int32_t)av1c_min(split, (int64_t)0x7FFFFFFF);
+  }
+}
+
 // Writes the block size and whole-sample vector of unit (ux, uy): those of
 // the largest merged square that contains it.
 AV1C_HD void ik_resolve(const InterCtx& c, int ux, int uy) {
@@ -679,6 +915,7 @@ AV1C_HD void ik_resolve(const InterCtx& c, int ux, int uy) {
     c.blk[u] = (uint8_t)(3 + k);
     c.mv[u * 2] = (int16_t)(n.my * 8);
     c.mv[u * 2 + 1] = (int16_t)(n.mx * 8);
+    if (c.refs > 1) c.refi[u] = (uint8_t)n.ref;
     return;
   }
 }
@@ -698,6 +935,17 @@ AV1C_HD void ik_spread(const InterCtx& c, int ux, int uy) {
   const size_t u = (size_t)uy * c.w8 + ux, o = ik_origin(c, ux, uy);
   c.mv[u * 2] = c.mv[o * 2];
   c.mv[u * 2 + 1] = c.mv[o * 2 + 1];
+  if (c.refs > 1) c.refi[u] = c.refi[o];
+  if (c.comp) {
+    c.mv2[u * 2] = c.mv2[o * 2];
+    c.mv2[u * 2 + 1] = c.mv2[o * 2 + 1];
+  }
+}
+
+// Plane pl of the reference of the block that covers unit u (of its vector
+// mv: reference 0 for a compound block).
+AV1C_HD const uint8_t* ik_ref_plane(const InterCtx& c, size_t u, int pl) {
+  return c.refs > 1 && c.refi[u] == 1 ? c.ref2[pl] : c.ref[pl];
 }
 
 // Sum of candidate i over the units of the block that starts at (ux, uy).
@@ -810,10 +1058,10 @@ AV1C_HD int ik_filter_run(const IkRun& r, int q, const int16_t* f) {
   return av1c_round2(s, 3);
 }
 
-// Luma SAD of unit (ux, uy), whose source samples are srow, predicted with a
-// vector in 1/8 sample.
-AV1C_HD uint32_t ik_unit_sad(const InterCtx& c, const uint64_t* srow, int ux, int uy, int mvr,
-                             int mvc) {
+// Luma SAD of unit (ux, uy), whose source samples are srow, predicted from
+// the luma plane ref0 of a reference with a vector in 1/8 sample.
+AV1C_HD uint32_t ik_unit_sad(const InterCtx& c, const uint8_t* ref0, const uint64_t* srow, int ux,
+                             int uy, int mvr, int mvc) {
   const int last_x = c.vis_w[0] - 1, last_y = c.vis_h[0] - 1, stride = c.stride[0];
   const int fx = (2 * mvc) & 15, fy = (2 * mvr) & 15;
   const int ix = ux * 8 + ((2 * mvc) >> 4), iy = uy * 8 + ((2 * mvr) >> 4);
@@ -823,7 +1071,7 @@ AV1C_HD uint32_t ik_unit_sad(const InterCtx& c, const uint64_t* srow, int ux, in
       IK_UNROLL
       for (int r = 0; r < 8; r++)
         sad += ik_sad8(srow[r],
-                       ik_run(c.ref[0] + (size_t)av1c_clamp(iy + r, 0, last_y) * stride + ix, 8).lo);
+                       ik_run(ref0 + (size_t)av1c_clamp(iy + r, 0, last_y) * stride + ix, 8).lo);
       return sad;
     }
     const int16_t* fh = subpel_filter(0, fx);
@@ -832,7 +1080,7 @@ AV1C_HD uint32_t ik_unit_sad(const InterCtx& c, const uint64_t* srow, int ux, in
     IkRun run[13];
     IK_UNROLL
     for (int r = 0; r < 13; r++)
-      run[r] = ik_run(c.ref[0] + (size_t)av1c_clamp(iy + r - 2, 0, last_y) * stride + ix - 2, 13);
+      run[r] = ik_run(ref0 + (size_t)av1c_clamp(iy + r - 2, 0, last_y) * stride + ix - 2, 13);
     IK_UNROLL
     for (int col = 0; col < 8; col++) {
       int h[13];
@@ -850,11 +1098,269 @@ AV1C_HD uint32_t ik_unit_sad(const InterCtx& c, const uint64_t* srow, int ux, in
     return sad;
   }
   uint64_t pred[8];
-  ik_predict_piece(c.ref[0], c.stride[0], c.vis_w[0] - 1, c.vis_h[0] - 1, ux * 8, uy * 8, 8, 8,
+  ik_predict_piece(ref0, c.stride[0], c.vis_w[0] - 1, c.vis_h[0] - 1, ux * 8, uy * 8, 8, 8,
                    2 * mvc, 2 * mvr, 0, pred);
   uint32_t s = 0;
   for (int r = 0; r < 8; r++) s += ik_sad8(srow[r], pred[r]);
   return s;
+}
+
+// The 8x8 luma prediction of unit (ux, uy) from the luma plane ref0 of a
+// reference with a vector in 1/8 sample: row r in pred[r], sample c in byte c.
+AV1C_HD void ik_unit_pred(const InterCtx& c, const uint8_t* ref0, int ux, int uy, int mvr, int mvc,
+                          uint64_t* pred) {
+  const int last_x = c.vis_w[0] - 1, last_y = c.vis_h[0] - 1, stride = c.stride[0];
+  const int fx = (2 * mvc) & 15, fy = (2 * mvr) & 15;
+  const int ix = ux * 8 + ((2 * mvc) >> 4), iy = uy * 8 + ((2 * mvr) >> 4);
+  if (ix - 2 >= 0 && ix + 10 <= last_x) {
+    if ((fx | fy) == 0) {
+      IK_UNROLL
+      for (int r = 0; r < 8; r++)
+        pred[r] = ik_run(ref0 + (size_t)av1c_clamp(iy + r, 0, last_y) * stride + ix, 8).lo;
+      return;
+    }
+    const int16_t* fh = subpel_filter(0, fx);
+    const int16_t* fv = subpel_filter(0, fy);
+    const int v1 = fv[1], v2 = fv[2], v3 = fv[3], v4 = fv[4], v5 = fv[5], v6 = fv[6];
+    IkRun run[13];
+    IK_UNROLL
+    for (int r = 0; r < 13; r++)
+      run[r] = ik_run(ref0 + (size_t)av1c_clamp(iy + r - 2, 0, last_y) * stride + ix - 2, 13);
+    IK_UNROLL
+    for (int r = 0; r < 8; r++) pred[r] = 0;
+    IK_UNROLL
+    for (int col = 0; col < 8; col++) {
+      int h[13];
+      IK_UNROLL
+      for (int r = 0; r < 13; r++) h[r] = ik_filter_run(run[r], col, fh);
+      IK_UNROLL
+      for (int r = 0; r < 8; r++) {
+        const int p = av1c_clamp(av1c_round2(v1 * h[r] + v2 * h[r + 1] + v3 * h[r + 2] +
+                                                 v4 * h[r + 3] + v5 * h[r + 4] + v6 * h[r + 5],
+                                             11),
+                                 0, 255);
+        pred[r] |= (uint64_t)p << (col * 8);
+      }
+    }
+    return;
+  }
+  ik_predict_piece(ref0, stride, last_x, last_y, ux * 8, uy * 8, 8, 8, 2 * mvc, 2 * mvr, 0, pred);
+}
+
+// ---- cost of a prediction -----------------------------------------------------------
+//
+// With rd_decide the block size decision and the vector sharing compare what
+// the luma of a candidate costs to code instead of its SAD. Per 8x8 unit the
+// residual goes through an 8x8 DCT and the quantizer; the cost is the squared
+// error the levels leave plus mode_lambda times their bits, estimated as
+// ik_cost_row does. Residual the quantizer drops either way then counts as
+// distortion only, so a vector that merely follows the noise of a unit no
+// longer looks worth its bits. The unit of the cost is half a squared sample;
+// the cost of a 64x64 block fits in 31 bits.
+AV1C_HD uint32_t ik_unit_cost(const InterCtx& c, const IkQ& q, const uint64_t* srow, const uint64_t* pred) {
+  int32_t tmp[64];
+  IK_UNROLL
+  for (int j = 0; j < 8; j++) {
+    int32_t T[8];
+    IK_UNROLL
+    for (int i = 0; i < 8; i++)
+      T[i] = ((int)((srow[i] >> (8 * j)) & 255) - (int)((pred[i] >> (8 * j)) & 255)) * 4;
+    av1c_fwd_1d(T, 3, TX_1D_DCT);
+    IK_UNROLL
+    for (int i = 0; i < 8; i++) tmp[i * 8 + j] = av1c_round2(T[i], 1);
+  }
+  int64_t err = 0;
+  int bits2 = 0;
+  IK_UNROLL
+  for (int i = 0; i < 8; i++) {
+    int32_t T[8];
+    IK_UNROLL
+    for (int j = 0; j < 8; j++) T[j] = tmp[i * 8 + j];
+    av1c_fwd_1d(T, 3, TX_1D_DCT);
+    IK_UNROLL
+    for (int j = 0; j < 8; j++) {
+      const int k = i * 8 + j;
+      const int level = av1c_abs(ik_level(c, q, T[j], k, 0));
+      const int64_t e = (int64_t)av1c_abs(T[j]) - (int64_t)level * (k ? q.ac : q.dc);
+      err += e * e;
+      if (level) bits2 += 11 + 4 * (ik_bit_length((uint32_t)level) - 1);
+    }
+  }
+  bits2 += bits2 ? 6 : 2;
+  return (uint32_t)((err + ik_lam(q, c.mode_lambda) * bits2) >> 5);
+}
+
+AV1C_HD uint32_t ik_rows_sad(const uint64_t* a, const uint64_t* b) {
+  uint32_t s = 0;
+  IK_UNROLL
+  for (int r = 0; r < 8; r++) s += ik_sad8(a[r], b[r]);
+  return s;
+}
+
+AV1C_HD uint32_t ik_whole_cost(const InterCtx& c, int ri, int ux, int uy, int mx, int my) {
+  uint64_t srow[8], pred[8];
+  ik_src8(c, ux, uy, srow);
+  ik_unit_pred(c, ri ? c.ref2[0] : c.ref[0], ux, uy, my * 8, mx * 8, pred);
+  return ik_unit_cost(c, ik_q(c, ux, uy), srow, pred);
+}
+
+// ---- compound prediction ------------------------------------------------------------
+
+// ik_predict_piece at the precision compound prediction keeps before it
+// takes the mean: 16 times the samples, not clipped. out has h rows of 8.
+AV1C_HD void ik_predict_piece16(const uint8_t* ref, int stride, int last_x, int last_y, int x, int y,
+                                int w, int h, int dx16, int dy16, int four_tap, int16_t* out) {
+  const int fx = dx16 & 15, fy = dy16 & 15;
+  const int ix = x + (dx16 >> 4), iy = y + (dy16 >> 4);
+  const int16_t* fh = subpel_filter(four_tap, fx);
+  const int16_t* fv = subpel_filter(four_tap, fy);
+  int16_t mid[15 * 8];  // row r is row iy + r - 3 of the reference
+  for (int r = fy ? 1 : 3; r < (fy ? h + 6 : h + 3); r++)
+    ik_filter_row(ref + (size_t)av1c_clamp(iy + r - 3, 0, last_y) * stride, last_x, ix, w, fx, fh,
+                  mid + r * 8);
+  for (int r = 0; r < h; r++)
+    for (int col = 0; col < w; col++) {
+      if (fy == 0) {  // round2(128 * m, 7) is m
+        out[r * 8 + col] = mid[(r + 3) * 8 + col];
+        continue;
+      }
+      int s = 0;
+      for (int t = 1; t < 7; t++) s += fv[t] * mid[(r + t) * 8 + col];
+      out[r * 8 + col] = (int16_t)av1c_round2(s, 7);
+    }
+}
+
+// The mean of two such predictions as samples: row r in rows[r], sample c
+// in byte c.
+AV1C_HD void ik_comp_mean(const int16_t* a, const int16_t* b, int w, int h, uint64_t* rows) {
+  for (int r = 0; r < h; r++) {
+    uint64_t v = 0;
+    for (int col = 0; col < w; col++)
+      v |= (uint64_t)av1c_clamp(av1c_round2(a[r * 8 + col] + b[r * 8 + col], 5), 0, 255) << (8 * col);
+    rows[r] = v;
+  }
+}
+
+// The compound prediction of a w x h piece at (x, y) of plane pl for the
+// vectors (in 1/16 sample of the plane) into reference 0 and reference 1.
+AV1C_HD void ik_predict_comp(const InterCtx& c, int pl, int x, int y, int w, int h, int dx0, int dy0,
+                             int dx1, int dy1, int four_tap, uint64_t* rows) {
+  int16_t a[64], b[64];
+  ik_predict_piece16(c.ref[pl], c.stride[pl], c.vis_w[pl] - 1, c.vis_h[pl] - 1, x, y, w, h, dx0, dy0,
+                     four_tap, a);
+  ik_predict_piece16(c.ref2[pl], c.stride[pl], c.vis_w[pl] - 1, c.vis_h[pl] - 1, x, y, w, h, dx1, dy1,
+                     four_tap, b);
+  ik_comp_mean(a, b, w, h, rows);
+}
+
+// The vector into the other reference that goes with the vector (mvr, mvc)
+// of a block into reference ri: that of what moves steadily.
+AV1C_HD void ik_comp_partner(const InterCtx& c, int ri, int mvr, int mvc, int* pr, int* pc) {
+  int num = ri ? c.ref2_den : c.ref2_scale, den = ri ? c.ref2_scale : c.ref2_den;
+  if (den < 0) {
+    num = -num;
+    den = -den;
+  }
+  if (den == 0) num = 0, den = 1;
+  *pr = 2 * av1c_clamp(ik_scale(mvr >> 1, num, den), -IK_REF2_RANGE * 4, IK_REF2_RANGE * 4);
+  *pc = 2 * av1c_clamp(ik_scale(mvc >> 1, num, den), -IK_REF2_RANGE * 4, IK_REF2_RANGE * 4);
+}
+
+enum { IK_COMP_CANDS = 4 };
+
+// The pairs of vectors the block that starts at unit o may use as a compound
+// block: its own vector with, into the other reference, the vector of what
+// moves steadily and, with search2, what the search into that reference found
+// where the block is: at its first unit, at its centre and for the pyramid
+// block of its size. cand[i] is row, col into reference 0, then into
+// reference 1; returns how many there are.
+AV1C_HD int ik_comp_cands(const InterCtx& c, size_t o, int cand[IK_COMP_CANDS][4]) {
+  const int ri = c.refi[o], mvr = c.mv[o * 2], mvc = c.mv[o * 2 + 1];
+  int n = 0;
+  auto add = [&](int pr, int pc) {
+    const int v[4] = {ri ? pr : mvr, ri ? pc : mvc, ri ? mvr : pr, ri ? mvc : pc};
+    for (int j = 0; j < n; j++)
+      if (cand[j][0] == v[0] && cand[j][1] == v[1] && cand[j][2] == v[2] && cand[j][3] == v[3]) return;
+    for (int t = 0; t < 4; t++) cand[n][t] = v[t];
+    n++;
+  };
+  int pr, pc;
+  ik_comp_partner(c, ri, mvr, mvc, &pr, &pc);
+  add(pr, pc);
+  if (c.search2) {
+    const int ux = (int)(o % c.w8), uy = (int)(o / c.w8), k = c.blk[o] - 3, half = (1 << k) >> 1;
+    const IkLevel L = ik_lv(c, 0, !ri);
+    const size_t first = (size_t)uy * L.nbx + ux;
+    add(L.mv[first * 2 + 1] * 8, L.mv[first * 2] * 8);
+    if (k > 0) {
+      const size_t mid = (size_t)av1c_min(uy + half, L.nby - 1) * L.nbx + av1c_min(ux + half, L.nbx - 1);
+      add(L.mv[mid * 2 + 1] * 8, L.mv[mid * 2] * 8);
+      if (k < c.nlev) {
+        const IkLevel P = ik_lv(c, k, !ri);
+        const size_t at = (size_t)av1c_min(uy >> k, P.nby - 1) * P.nbx + av1c_min(ux >> k, P.nbx - 1);
+        add((P.mv[at * 2 + 1] << k) * 8, (P.mv[at * 2] << k) * 8);
+      }
+    }
+  }
+  return n;
+}
+
+// What unit (ux, uy) costs with each of those pairs: the SAD in entry i, or
+// with IK_RD_COMP the cost, the SAD in entry IK_SADS + i and the cost of
+// the block as it is in entry IK_COMP_CANDS.
+AV1C_HD void ik_comp_piece(const InterCtx& c, int ux, int uy) {
+  const size_t u = (size_t)uy * c.w8 + ux, o = ik_origin(c, ux, uy);
+  int cand[IK_COMP_CANDS][4];
+  const int n = ik_comp_cands(c, o, cand);
+  const int rd = c.rd_decide & IK_RD_COMP;
+  const IkQ q = ik_q(c, ux, uy);
+  uint64_t srow[8], pred[8];
+  ik_src8(c, ux, uy, srow);
+  for (int i = 0; i < n; i++) {
+    ik_predict_comp(c, 0, ux * 8, uy * 8, 8, 8, 2 * cand[i][1], 2 * cand[i][0], 2 * cand[i][3],
+                    2 * cand[i][2], 0, pred);
+    const uint32_t s = ik_rows_sad(srow, pred);
+    c.psad[u * IK_CANDS + i] = rd ? ik_unit_cost(c, q, srow, pred) : s;
+    if (rd) c.psad[u * IK_CANDS + IK_SADS + i] = s;
+  }
+  if (rd) {
+    ik_unit_pred(c, ik_ref_plane(c, o, 0), ux, uy, c.mv[o * 2], c.mv[o * 2 + 1], pred);
+    c.psad[u * IK_CANDS + IK_COMP_CANDS] = ik_unit_cost(c, q, srow, pred);
+  }
+}
+
+// Makes the block whose first unit is (ux, uy) a compound block when the
+// best of the pairs costs less than the block as it is; other units are
+// ignored.
+AV1C_HD void ik_comp_reduce(const InterCtx& c, int ux, int uy) {
+  if (!ik_is_origin(c, ux, uy)) return;
+  const size_t u = (size_t)uy * c.w8 + ux;
+  c.mv2[u * 2] = c.mv2[u * 2 + 1] = 0;
+  int cand[IK_COMP_CANDS][4];
+  const int n = ik_comp_cands(c, u, cand);
+  uint32_t s = 0xFFFFFFFFu;
+  int bi = 0;
+  for (int i = 0; i < n; i++) {
+    const uint32_t v = ik_block_psad(c, ux, uy, i);
+    if (v < s) {
+      s = v;
+      bi = i;
+    }
+  }
+  if (c.rd_decide & IK_RD_COMP) {
+    if ((int64_t)s * 16 + ik_lam(ik_q(c, ux, uy), c.mode_bit) * c.comp_bias_bits_q4 >=
+        (int64_t)ik_block_psad(c, ux, uy, IK_COMP_CANDS) * 16)
+      return;
+    s = ik_block_psad(c, ux, uy, IK_SADS + bi);
+  } else if (((int64_t)s << 4) + c.comp_bias_q4 >= ((int64_t)c.sad[u] << 4)) {
+    return;
+  }
+  c.mv[u * 2] = (int16_t)cand[bi][0];
+  c.mv[u * 2 + 1] = (int16_t)cand[bi][1];
+  c.mv2[u * 2] = (int16_t)cand[bi][2];
+  c.mv2[u * 2 + 1] = (int16_t)cand[bi][3];
+  c.refi[u] = 2;
+  c.sad[u] = s;
 }
 
 // ---- sub-sample refinement -------------------------------------------------------
@@ -871,8 +1377,19 @@ AV1C_HD void ik_refine_piece(const InterCtx& c, int ux, int uy, int step) {
   const int cr = c.mv[o * 2], cc = c.mv[o * 2 + 1];
   const int x = ux * 8, y = uy * 8, stride = c.stride[0];
   const int last_x = c.vis_w[0] - 1, last_y = c.vis_h[0] - 1;
+  const uint8_t* ref0 = ik_ref_plane(c, o, 0);
   uint64_t srow[8];
   ik_src8(c, ux, uy, srow);
+  if (c.rd_decide & IK_RD_REFINE) {  // every candidate, the centre included
+    const IkQ q = ik_q(c, ux, uy);
+    for (int i = 0; i < 9; i++) {
+      uint64_t pred[8];
+      ik_unit_pred(c, ref0, ux, uy, cr + (i / 3 - 1) * step, cc + (i % 3 - 1) * step, pred);
+      c.psad[u * IK_CANDS + i] = ik_unit_cost(c, q, srow, pred);
+      c.psad[u * IK_CANDS + IK_SADS + i] = ik_rows_sad(srow, pred);
+    }
+    return;
+  }
   const int r0 = y + ((2 * (cr - step)) >> 4) - 3;  // first row of the lowest candidate
   for (int dxi = 0; dxi < 3; dxi++) {
     const int dx16 = 2 * (cc + (dxi - 1) * step), fx = dx16 & 15;
@@ -884,7 +1401,7 @@ AV1C_HD void ik_refine_piece(const InterCtx& c, int ux, int uy, int step) {
       IkRun run[14];
       IK_UNROLL
       for (int r = 0; r < 14; r++)
-        run[r] = ik_run(c.ref[0] + (size_t)av1c_clamp(r0 + r + 1, 0, last_y) * stride + ix - 2, 13);
+        run[r] = ik_run(ref0 + (size_t)av1c_clamp(r0 + r + 1, 0, last_y) * stride + ix - 2, 13);
       int off[3], v[3][6];
       uint32_t sad[3] = {0, 0, 0};
       IK_UNROLL
@@ -920,7 +1437,7 @@ AV1C_HD void ik_refine_piece(const InterCtx& c, int ux, int uy, int step) {
     }
     int16_t mid[16 * 8];
     for (int r = 1; r < 15; r++)
-      ik_filter_row(c.ref[0] + (size_t)av1c_clamp(r0 + r, 0, last_y) * stride, last_x,
+      ik_filter_row(ref0 + (size_t)av1c_clamp(r0 + r, 0, last_y) * stride, last_x,
                     x + (dx16 >> 4), 8, fx, fh, mid + r * 8);
     for (int dyi = 0; dyi < 3; dyi++) {
       const int i = dyi * 3 + dxi;
@@ -945,20 +1462,22 @@ AV1C_HD void ik_refine_reduce(const InterCtx& c, int ux, int uy, int step) {
   if (!ik_is_origin(c, ux, uy)) return;
   const size_t u = (size_t)uy * c.w8 + ux;
   const int cr = c.mv[u * 2], cc = c.mv[u * 2 + 1];
-  uint32_t best = step == 4 ? ik_block_psad(c, ux, uy, 4) : c.sad[u];
-  int br = cr, bc = cc;
+  const int rd = c.rd_decide & IK_RD_REFINE;
+  uint32_t best = step == 4 || rd ? ik_block_psad(c, ux, uy, 4) : c.sad[u];
+  int br = cr, bc = cc, bi = 4;
   for (int i = 0; i < 9; i++) {
     if (i == 4) continue;
     const uint32_t s = ik_block_psad(c, ux, uy, i);
     if (s < best) {
       best = s;
+      bi = i;
       br = cr + (i / 3 - 1) * step;
       bc = cc + (i % 3 - 1) * step;
     }
   }
   c.mv[u * 2] = (int16_t)br;
   c.mv[u * 2 + 1] = (int16_t)bc;
-  c.sad[u] = best;
+  c.sad[u] = rd ? ik_block_psad(c, ux, uy, IK_SADS + bi) : best;
 }
 
 // ---- vector sharing ----------------------------------------------------------------
@@ -966,9 +1485,14 @@ AV1C_HD void ik_refine_reduce(const InterCtx& c, int ux, int uy, int step) {
 // A block may take the vector of a neighbour when that costs less than coding
 // its own: a vector that is already in the neighbourhood is cheap to signal.
 // The candidates are the distinct vectors, before the pass, of six units
-// along the top and left of the block, and zero. The passes alternate between
-// the two copies of the vectors in c.field, so that a pass also has those
-// from before the previous pass.
+// along the top and left of the block, and zero. Pass p reads the vectors as
+// they were before it from c.field[p % 3] and those from before the previous
+// pass from the copy before that one; the third copy receives the vectors
+// for the next pass. With two references a vector comes with its reference
+// (c.fref, the third entry of a candidate): a block may take both from a
+// neighbour. The passes after the compound decision (`comp`) share the
+// vector pairs of compound blocks as well: those come with the vector into
+// reference 1 (c.field2, the last two entries).
 
 // Unit i of the six for the block of n x n units that starts at (ux, uy);
 // false when it is outside the frame.
@@ -980,91 +1504,156 @@ AV1C_HD bool ik_share_unit(const InterCtx& c, int ux, int uy, int n, int i, size
   return true;
 }
 
-AV1C_HD int ik_share_cands(const InterCtx& c, const int16_t* field, int ux, int uy,
-                           int cand[7][2]) {
+// What unit q holds in a set of vectors (field), references (fref) and, when
+// the vector pairs of compound blocks count, vectors into reference 1
+// (field2, else null): row and column of its vector, its reference, and for
+// a compound block (reference 2) its vector into reference 1.
+AV1C_HD void ik_share_get(const InterCtx& c, const int16_t* field, const uint8_t* fref,
+                          const int16_t* field2, size_t q, int v[5]) {
+  v[0] = field[q * 2];
+  v[1] = field[q * 2 + 1];
+  v[2] = c.refs > 1 ? fref[q] : 0;
+  const bool pair = field2 && v[2] == 2;
+  v[3] = pair ? field2[q * 2] : 0;
+  v[4] = pair ? field2[q * 2 + 1] : 0;
+}
+
+// The same from what the units held before sharing pass `pass`.
+AV1C_HD void ik_share_get(const InterCtx& c, int pass, bool comp, size_t q, int v[5]) {
+  ik_share_get(c, c.field[pass % 3], c.fref[pass % 3], comp ? c.field2[pass % 3] : nullptr, q, v);
+}
+
+AV1C_HD bool ik_share_same(const int* a, const int* b) {
+  return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4];
+}
+
+AV1C_HD int ik_share_cands(const InterCtx& c, const int16_t* field, const uint8_t* fref,
+                           const int16_t* field2, int ux, int uy, int cand[7][5]) {
   const int n = 1 << (c.blk[(size_t)uy * c.w8 + ux] - 3);
   int nc = 0;
   for (int i = 0; i < 7; i++) {
-    int mr = 0, mc = 0;
+    int v[5] = {0, 0, 0, 0, 0};
     if (i < 6) {
       size_t q;
       if (!ik_share_unit(c, ux, uy, n, i, &q)) continue;
-      mr = field[q * 2];
-      mc = field[q * 2 + 1];
+      ik_share_get(c, field, fref, field2, q, v);
     }
     bool seen = false;
-    for (int j = 0; j < nc; j++) seen |= cand[j][0] == mr && cand[j][1] == mc;
+    for (int j = 0; j < nc; j++) seen |= ik_share_same(cand[j], v);
     if (seen) continue;
-    cand[nc][0] = mr;
-    cand[nc][1] = mc;
+    for (int t = 0; t < 5; t++) cand[nc][t] = v[t];
     nc++;
   }
   return nc;
 }
 
+AV1C_HD int ik_share_cands(const InterCtx& c, int pass, bool comp, int ux, int uy, int cand[7][5]) {
+  return ik_share_cands(c, c.field[pass % 3], c.fref[pass % 3], comp ? c.field2[pass % 3] : nullptr,
+                        ux, uy, cand);
+}
+
 // True when the previous pass left the vector of the block that starts at
 // (ux, uy) and those of its six units as they were. That pass then decided
 // from what this one would see and kept the block's vector, so this one has
-// nothing to do for the block.
-AV1C_HD bool ik_share_settled(const InterCtx& c, int pass, int ux, int uy) {
-  if (pass == 0) return false;
-  const int16_t* now = c.field[pass & 1];
-  const int16_t* was = c.field[(pass - 1) & 1];
+// nothing to do for the block. `first` is set for a pass that has none before it.
+AV1C_HD bool ik_share_settled(const InterCtx& c, int pass, bool first, bool comp, int ux, int uy) {
+  if (first) return false;
   const size_t u = (size_t)uy * c.w8 + ux;
-  if (now[u * 2] != was[u * 2] || now[u * 2 + 1] != was[u * 2 + 1]) return false;
   const int n = 1 << (c.blk[u] - 3);
-  for (int i = 0; i < 6; i++) {
-    size_t q;
-    if (!ik_share_unit(c, ux, uy, n, i, &q)) continue;
-    if (now[q * 2] != was[q * 2] || now[q * 2 + 1] != was[q * 2 + 1]) return false;
+  for (int i = -1; i < 6; i++) {
+    size_t q = u;
+    if (i >= 0 && !ik_share_unit(c, ux, uy, n, i, &q)) continue;
+    int now[5], was[5];
+    ik_share_get(c, pass, comp, q, now);
+    ik_share_get(c, pass + 2, comp, q, was);
+    if (!ik_share_same(now, was)) return false;
   }
   return true;
 }
 
-// SADs of unit (ux, uy) for the candidates of its block.
-AV1C_HD void ik_share_piece(const InterCtx& c, int ux, int uy, int pass) {
+// What unit (ux, uy) costs with the candidates of its block: SADs, or with
+// IK_RD_SHARE costs in entry i and SADs in entry IK_SADS + i, with the block
+// as it is in entry 7 (there are at most seven candidates).
+AV1C_HD void ik_share_piece(const InterCtx& c, int ux, int uy, int pass, bool first, bool comp) {
   const size_t u = (size_t)uy * c.w8 + ux, o = ik_origin(c, ux, uy);
   const int ox = (int)(o % c.w8), oy = (int)(o / c.w8);
-  if (ik_share_settled(c, pass, ox, oy)) return;
-  const int16_t* field = c.field[pass & 1];
-  int cand[7][2];
-  const int nc = ik_share_cands(c, field, ox, oy, cand);
-  const int mvr = field[o * 2], mvc = field[o * 2 + 1];
+  if (ik_share_settled(c, pass, first, comp, ox, oy)) return;
+  int cand[7][5], own[5];
+  const int nc = ik_share_cands(c, pass, comp, ox, oy, cand);
+  ik_share_get(c, pass, comp, o, own);
+  const int rd = c.rd_decide & IK_RD_SHARE;
   uint64_t srow[8];
   ik_src8(c, ux, uy, srow);
-  for (int i = 0; i < nc; i++)
-    if (cand[i][0] != mvr || cand[i][1] != mvc)
-      c.psad[u * IK_CANDS + i] = ik_unit_sad(c, srow, ux, uy, cand[i][0], cand[i][1]);
+  for (int i = 0; i <= nc; i++) {
+    const bool is_own = i == nc;
+    if (is_own && !rd) break;  // c.sad has the SAD of the block as it is
+    const int* v = is_own ? own : cand[i];
+    if (!is_own && ik_share_same(v, own)) continue;
+    const int slot = is_own ? 7 : i;
+    if (!rd && v[2] != 2) {
+      c.psad[u * IK_CANDS + slot] = ik_unit_sad(c, v[2] ? c.ref2[0] : c.ref[0], srow, ux, uy, v[0], v[1]);
+      continue;
+    }
+    uint64_t pred[8];
+    if (v[2] == 2)
+      ik_predict_comp(c, 0, ux * 8, uy * 8, 8, 8, 2 * v[1], 2 * v[0], 2 * v[4], 2 * v[3], 0, pred);
+    else
+      ik_unit_pred(c, v[2] ? c.ref2[0] : c.ref[0], ux, uy, v[0], v[1], pred);
+    const uint32_t s = ik_rows_sad(srow, pred);
+    c.psad[u * IK_CANDS + slot] = rd ? ik_unit_cost(c, ik_q(c, ux, uy), srow, pred) : s;
+    if (rd) c.psad[u * IK_CANDS + IK_SADS + slot] = s;
+  }
+}
+
+// Bits of the vector (r, col) given the best predictor for it among the
+// candidates: a vector into reference ri, that of a compound block into it,
+// or zero.
+AV1C_HD int ik_share_rate(const int cand[7][5], int nc, int ri, int r, int col) {
+  int rate = 1 << 20;
+  for (int i = 0; i < nc; i++) {
+    const int* v = cand[i];
+    if (v[2] == 2 && ri == 1)
+      rate = av1c_min(rate, ik_mv_bits((r - v[3]) >> 1) + ik_mv_bits((col - v[4]) >> 1));
+    else if (v[2] == ri || (v[2] == 2 && ri == 0) || (v[0] | v[1]) == 0)
+      rate = av1c_min(rate, ik_mv_bits((r - v[0]) >> 1) + ik_mv_bits((col - v[1]) >> 1));
+  }
+  return rate;
 }
 
 // Decides for the block whose first unit is (ux, uy); other units are ignored.
-AV1C_HD void ik_share_reduce(const InterCtx& c, int ux, int uy, int pass) {
-  if (!ik_is_origin(c, ux, uy) || ik_share_settled(c, pass, ux, uy)) return;
+AV1C_HD void ik_share_reduce(const InterCtx& c, int ux, int uy, int pass, bool first, bool comp) {
+  if (!ik_is_origin(c, ux, uy) || ik_share_settled(c, pass, first, comp, ux, uy)) return;
   const size_t u = (size_t)uy * c.w8 + ux;
-  const int16_t* field = c.field[pass & 1];
-  int cand[7][2];
-  const int nc = ik_share_cands(c, field, ux, uy, cand);
-  const int mvr = field[u * 2], mvc = field[u * 2 + 1];
-  // Bits of the block's own vector given the best predictor among them.
-  int rate = 1 << 20;
-  for (int i = 0; i < nc; i++)
-    rate = av1c_min(rate, ik_mv_bits((mvr - cand[i][0]) >> 1) + ik_mv_bits((mvc - cand[i][1]) >> 1));
-  int32_t best = (int32_t)(c.sad[u] << 4) + c.lambda_q4 * rate;
-  int br = mvr, bc = mvc;
-  uint32_t bsad = c.sad[u];
+  int cand[7][5], own[5];
+  const int nc = ik_share_cands(c, pass, comp, ux, uy, cand);
+  ik_share_get(c, pass, comp, u, own);
+  // Bits of the block's own vectors.
+  const int rate = own[2] == 2 ? ik_share_rate(cand, nc, 0, own[0], own[1]) +
+                                     ik_share_rate(cand, nc, 1, own[3], own[4])
+                               : ik_share_rate(cand, nc, own[2], own[0], own[1]);
+  const int rd = c.rd_decide & IK_RD_SHARE;
+  const int64_t bit = ik_lam(ik_q(c, ux, uy), c.mode_bit);
+  int64_t best = rd ? (int64_t)ik_block_psad(c, ux, uy, 7) + bit * rate
+                    : (int64_t)(c.sad[u] << 4) + c.lambda_q4 * rate;
+  const int* b = own;
+  uint32_t bsad = rd ? ik_block_psad(c, ux, uy, IK_SADS + 7) : c.sad[u];
   for (int i = 0; i < nc; i++) {
-    if (cand[i][0] == mvr && cand[i][1] == mvc) continue;
+    if (ik_share_same(cand[i], own)) continue;
     const uint32_t s = ik_block_psad(c, ux, uy, i);
-    const int32_t cost = (int32_t)(s << 4) + c.lambda_q4 * 2;
+    const int64_t cost = rd ? (int64_t)s + bit * 2 : (int64_t)(s << 4) + c.lambda_q4 * 2;
     if (cost < best) {
       best = cost;
-      br = cand[i][0];
-      bc = cand[i][1];
-      bsad = s;
+      b = cand[i];
+      bsad = rd ? ik_block_psad(c, ux, uy, IK_SADS + i) : s;
     }
   }
-  c.mv[u * 2] = (int16_t)br;
-  c.mv[u * 2 + 1] = (int16_t)bc;
+  c.mv[u * 2] = (int16_t)b[0];
+  c.mv[u * 2 + 1] = (int16_t)b[1];
+  if (c.refs > 1) c.refi[u] = (uint8_t)b[2];
+  if (comp) {
+    c.mv2[u * 2] = (int16_t)b[3];
+    c.mv2[u * 2 + 1] = (int16_t)b[4];
+  }
   c.sad[u] = bsad;
 }
 // ---- prediction, transform, quantization, reconstruction --------------------------
@@ -1079,21 +1668,38 @@ AV1C_HD void ik_predict_unit(const InterCtx& c, int ux, int uy) {
   const int bl = c.blk[q], mask = (1 << (bl - 3)) - 1;
   if ((ux & ~mask) != (qx & ~mask) || (uy & ~mask) != (qy & ~mask)) return;
   const int mvr = c.mv[q * 2], mvc = c.mv[q * 2 + 1];
+  const bool comp = c.comp && c.refi[q] == 2;
+  const int pr = comp ? c.mv2[q * 2] : 0, pc = comp ? c.mv2[q * 2 + 1] : 0;
   uint64_t rows[8];
-  ik_predict_piece(c.ref[0], c.stride[0], c.vis_w[0] - 1, c.vis_h[0] - 1, ux * 8, uy * 8, 8, 8,
-                   2 * mvc, 2 * mvr, 0, rows);
+  if (comp)
+    ik_predict_comp(c, 0, ux * 8, uy * 8, 8, 8, 2 * mvc, 2 * mvr, 2 * pc, 2 * pr, 0, rows);
+  else
+    ik_predict_piece(ik_ref_plane(c, q, 0), c.stride[0], c.vis_w[0] - 1, c.vis_h[0] - 1, ux * 8,
+                     uy * 8, 8, 8, 2 * mvc, 2 * mvr, 0, rows);
   for (int r = 0; r < 8; r++)
     ik_put(c.rec[0] + (size_t)(uy * 8 + r) * c.stride[0] + ux * 8, rows[r], 8);
   for (int pl = 1; pl < 3; pl++) {
-    ik_predict_piece(c.ref[pl], c.stride[pl], c.vis_w[pl] - 1, c.vis_h[pl] - 1, ux * 4, uy * 4, 4, 4,
-                     mvc, mvr, bl == 3, rows);
+    if (comp)
+      ik_predict_comp(c, pl, ux * 4, uy * 4, 4, 4, mvc, mvr, pc, pr, bl == 3, rows);
+    else
+      ik_predict_piece(ik_ref_plane(c, q, pl), c.stride[pl], c.vis_w[pl] - 1, c.vis_h[pl] - 1, ux * 4,
+                       uy * 4, 4, 4, mvc, mvr, bl == 3, rows);
     for (int r = 0; r < 4; r++)
       ik_put(c.rec[pl] + (size_t)(uy * 4 + r) * c.stride[pl] + ux * 4, rows[r], 4);
   }
 }
 
-AV1C_HD int ik_level(const InterCtx& c, int32_t coef, int k, int shift) {
-  return av1c_clamp(av1c_quantize(coef, k ? c.ac_q : c.dc_q, shift, c.round_q8), -32767, 32767);
+// The level of a coefficient. Going from zero to one costs far more bits than
+// going from one level to the next, so the two round differently: with
+// round_q8 below one, with round_hi_q8 above.
+AV1C_HD int ik_level(const InterCtx& c, const IkQ& sq, int32_t coef, int k, int shift) {
+  const uint32_t q = (uint32_t)(k ? sq.ac : sq.dc);
+  const uint32_t a = (uint32_t)av1c_abs(coef) << shift;
+  uint32_t level = a / q;
+  const uint32_t rest = a - level * q;
+  if (rest + ((q * (uint32_t)(level ? c.round_hi_q8 : c.round_q8)) >> 8) >= q) level++;
+  level = level > 32767 ? 32767 : level;
+  return coef < 0 ? -(int)level : (int)level;
 }
 
 // The estimated cost of a transform block is its squared error plus rd_lambda
@@ -1102,7 +1708,7 @@ AV1C_HD int ik_level(const InterCtx& c, int32_t coef, int k, int shift) {
 // block of side 1 << n from its coefficients co: st[0..1] the energy of the
 // row, st[2..3] the squared quantization error, st[4] the half bits of its
 // non-zero levels.
-AV1C_HD void ik_cost_row(const InterCtx& c, const int32_t* co, int n, int i, int32_t* st) {
+AV1C_HD void ik_cost_row(const InterCtx& c, const IkQ& q, const int32_t* co, int n, int i, int32_t* st) {
   const int tw = av1c_min(1 << n, 32), shift = dq_shift_for(n);
   int64_t kept = 0, err = 0;
   int bits2 = 0;
@@ -1110,9 +1716,9 @@ AV1C_HD void ik_cost_row(const InterCtx& c, const int32_t* co, int n, int i, int
     const int k = i * tw + j;
     const int64_t v = (int64_t)co[j] << shift;
     kept += v * v;
-    const int level = ik_level(c, co[j], k, shift);
+    const int level = ik_level(c, q, co[j], k, shift);
     if (level) {
-      const int64_t e = v - (int64_t)level * (k ? c.ac_q : c.dc_q);
+      const int64_t e = v - (int64_t)level * (k ? q.ac : q.dc);
       err += e * e;
       int a = av1c_abs(level), m = 0;
       while (a >>= 1) m++;
@@ -1131,7 +1737,8 @@ AV1C_HD void ik_cost_row(const InterCtx& c, const int32_t* co, int n, int i, int
 // Sums the rows of a block of side 1 << n (st: terms of its first row, one
 // row per `stride`). What a 64x64 transform drops beyond 32x32 is the energy
 // of the residual (sse) that the kept coefficients do not hold.
-AV1C_HD int64_t ik_cost_sum(const InterCtx& c, const int32_t* st, int stride, int n, uint64_t sse) {
+AV1C_HD int64_t ik_cost_sum(const InterCtx& c, const IkQ& q, const int32_t* st, int stride, int n,
+                            uint64_t sse) {
   const int tw = av1c_min(1 << n, 32);
   int64_t kept = 0, err = 0, bits2 = 0;
   for (int i = 0; i < tw; i++) {
@@ -1142,32 +1749,89 @@ AV1C_HD int64_t ik_cost_sum(const InterCtx& c, const int32_t* st, int stride, in
   }
   bits2 += bits2 ? 6 : 2;
   const int64_t total = (int64_t)sse * 64;
-  return (n == 6 && total > kept ? total - kept : 0) + err + c.rd_lambda * bits2;
+  return (n == 6 && total > kept ? total - kept : 0) + err + ik_lam(q, c.rd_lambda) * bits2;
 }
 
 // Quantizes row i of a transform block of side 1 << n: writes its levels to
 // out and leaves the dequantized coefficients in co. Returns the end of
 // block position this row needs: one more than the largest scan position of
 // its non-zero levels, or 0.
-AV1C_HD int ik_quant_row(const InterCtx& c, int32_t* co, int16_t* out, int n, int i) {
+AV1C_HD int ik_quant_row(const InterCtx& c, const IkQ& q, int32_t* co, int16_t* out, int n, int i) {
   const int tw = av1c_min(1 << n, 32), shift = dq_shift_for(n);
   const uint16_t* iscan = c.iscan[n];
   int eob = 0;
   for (int j = 0; j < tw; j++) {
     const int k = i * tw + j;
-    const int level = ik_level(c, co[j], k, shift);
+    const int level = ik_level(c, q, co[j], k, shift);
     out[j] = (int16_t)level;
-    co[j] = av1c_dequantize(level, k ? c.ac_q : c.dc_q, shift);
+    co[j] = av1c_dequantize(level, k ? q.ac : q.dc, shift);
     if (level) eob = av1c_max(eob, iscan[k] + 1);
   }
   return eob;
 }
 
-// The largest of the values ik_quant_row returned for the rows of a block.
+// A quarter of v, or the largest value when that does not fit.
+AV1C_HD int32_t ik_quarter32(int64_t v) {
+  v >>= 2;
+  return (int32_t)(uint32_t)(v > 0xFFFFFFFFll ? 0xFFFFFFFFll : v);
+}
+
+// ik_quant_row which also says what the row costs, for the decision of
+// ik_rd_eob: st[0] gets the end of block position in its low 16 bits and
+// the half bits of the levels above them, st[1] a quarter of the energy of
+// the coefficients and st[2] a quarter of the squared quantization error.
+AV1C_HD void ik_quant_row_rd(const InterCtx& c, const IkQ& sq, int32_t* co, int16_t* out, int n, int i,
+                             int32_t* st) {
+  const int tw = av1c_min(1 << n, 32), shift = dq_shift_for(n);
+  const uint16_t* iscan = c.iscan[n];
+  int eob = 0, bits2 = 0;
+  int64_t kept = 0, err = 0;
+  for (int j = 0; j < tw; j++) {
+    const int k = i * tw + j, q = k ? sq.ac : sq.dc;
+    const int64_t v = (int64_t)co[j] << shift;
+    const int level = ik_level(c, sq, co[j], k, shift);
+    out[j] = (int16_t)level;
+    co[j] = av1c_dequantize(level, q, shift);
+    kept += v * v;
+    if (level) {
+      eob = av1c_max(eob, iscan[k] + 1);
+      const int64_t e = v - (int64_t)level * q;
+      err += e * e;
+      bits2 += 11 + 4 * (ik_bit_length((uint32_t)av1c_abs(level)) - 1);
+    } else {
+      err += v * v;
+    }
+  }
+  st[0] = eob | (bits2 << 16);
+  st[1] = ik_quarter32(kept);
+  st[2] = ik_quarter32(err);
+}
+
+// The largest of the end of block positions the rows of a block need (the
+// low 16 bits of what the quantization left for each row).
 AV1C_HD int ik_eob_max(const int32_t* st, int stride, int n) {
   const int tw = av1c_min(1 << n, 32);
   int eob = 0;
-  for (int i = 0; i < tw; i++) eob = av1c_max(eob, st[(size_t)i * stride]);
+  for (int i = 0; i < tw; i++) eob = av1c_max(eob, st[(size_t)i * stride] & 0xFFFF);
+  return eob;
+}
+
+// The end of block position of a transform block from what ik_quant_row_rd
+// left for its rows, or 0 when its levels cost more than they gain: when the
+// energy they carry is below the error they leave plus rdz_lambda times
+// their bits. A block coded as all zero costs a few bits less still.
+AV1C_HD int ik_rd_eob(const InterCtx& c, const IkQ& q, const int32_t* st, int stride, int n) {
+  const int tw = av1c_min(1 << n, 32);
+  int eob = 0;
+  uint64_t kept = 0, err = 0, bits2 = 0;
+  for (int i = 0; i < tw; i++) {
+    const int32_t* r = st + (size_t)i * stride;
+    eob = av1c_max(eob, r[0] & 0xFFFF);
+    bits2 += (uint32_t)r[0] >> 16;
+    kept += (uint32_t)r[1];
+    err += (uint32_t)r[2];
+  }
+  if (eob && kept <= err + (((uint64_t)ik_lam(q, c.rdz_lambda) * (bits2 + 4)) >> 2)) eob = 0;
   return eob;
 }
 // ---- luma transform ---------------------------------------------------------------
@@ -1222,6 +1886,7 @@ AV1C_HD void ik_luma_fwd_col(const InterCtx& c, int x, int uy) {
 // padded plane.
 AV1C_HD void ik_luma_fwd_row(const InterCtx& c, int ux, int y) {
   const int stride = c.stride[0], qy = av1c_min(y >> 3, c.h8 - 1);
+  const IkQ q = ik_q(c, ux, qy);
   for (int t = 3; t <= 6; t++) {
     const int s = 1 << (t - 3);
     if (ux & (s - 1)) continue;
@@ -1231,7 +1896,7 @@ AV1C_HD void ik_luma_fwd_row(const InterCtx& c, int ux, int y) {
     const size_t at = (size_t)oy * 8 * stride + ux * 8;
     av1c_fwd_dct_row(c.ftmp[t - 3] + at, stride, c.fw[t - 3] + at, stride, t, i);
     if (use == 2)
-      ik_cost_row(c, c.fw[t - 3] + at + (size_t)i * stride, t, i,
+      ik_cost_row(c, q, c.fw[t - 3] + at + (size_t)i * stride, t, i,
                   c.ftmp[t - 3] + at + (size_t)i * stride);
   }
 }
@@ -1245,7 +1910,7 @@ AV1C_HD void ik_tx_cost(const InterCtx& c, int t, int ux, int uy) {
   if (t == 6)
     for (int j = 0; j < 64; j++) sse += c.colsse[(size_t)uy * stride + ux * 8 + j];
   c.txcost[((size_t)uy * c.w8 + ux) * 4 + (t - 3)] =
-      ik_cost_sum(c, c.ftmp[t - 3] + (size_t)uy * 8 * stride + ux * 8, stride, t, sse);
+      ik_cost_sum(c, ik_q(c, ux, uy), c.ftmp[t - 3] + (size_t)uy * 8 * stride + ux * 8, stride, t, sse);
 }
 
 // Chooses the luma transform size of the block whose first unit is (ux, uy);
@@ -1258,7 +1923,7 @@ AV1C_HD void ik_tx_decide(const InterCtx& c, int ux, int uy) {
   if (t == 0) {
     int64_t best = 0;
     for (int cand = bl; cand >= bl - 2 && cand >= 3; cand--) {
-      int64_t cost = c.rd_lambda * (cand == bl ? 2 : 10);  // split flags
+      int64_t cost = ik_lam(ik_q(c, ux, uy), c.rd_lambda) * (cand == bl ? 2 : 10);  // split flags
       const int s = 1 << (cand - 3);
       for (int v = uy; v < ey; v += s)
         for (int u = ux; u < ex; u += s) cost += c.txcost[((size_t)v * c.w8 + u) * 4 + (cand - 3)];
@@ -1280,7 +1945,11 @@ AV1C_HD void ik_luma_quant_row(const InterCtx& c, int ux, int y) {
   const int oy = qy & ~(s - 1), i = y - oy * 8;
   if (i >= av1c_min(1 << t, 32)) return;
   const size_t at = (size_t)y * stride + ux * 8;
-  c.ftmp[t - 3][at] = ik_quant_row(c, c.fw[t - 3] + at, c.coef[0] + at, t, i);
+  const IkQ q = ik_q(c, ux, qy);
+  if (c.rdz_lambda)
+    ik_quant_row_rd(c, q, c.fw[t - 3] + at, c.coef[0] + at, t, i, c.ftmp[t - 3] + at);
+  else
+    c.ftmp[t - 3][at] = ik_quant_row(c, q, c.fw[t - 3] + at, c.coef[0] + at, t, i);
 }
 
 // End of block position of the transform block that starts at unit (ux, uy),
@@ -1289,8 +1958,9 @@ AV1C_HD void ik_luma_eob(const InterCtx& c, int ux, int uy) {
   const size_t u = (size_t)uy * c.w8 + ux;
   const int t = c.tx[u];
   if ((ux | uy) & ((1 << (t - 3)) - 1)) return;
-  c.eob[0][u] = (uint16_t)ik_eob_max(c.ftmp[t - 3] + (size_t)uy * 8 * c.stride[0] + ux * 8,
-                                     c.stride[0], t);
+  const int32_t* st = c.ftmp[t - 3] + (size_t)uy * 8 * c.stride[0] + ux * 8;
+  c.eob[0][u] = (uint16_t)(c.rdz_lambda ? ik_rd_eob(c, ik_q(c, ux, uy), st, c.stride[0], t)
+                                        : ik_eob_max(st, c.stride[0], t));
 }
 // Inverse row pass. Elements as ik_luma_fwd_row.
 AV1C_HD void ik_luma_inv_row(const InterCtx& c, int ux, int y) {
@@ -1354,9 +2024,13 @@ AV1C_HD void ik_chroma_quant_row(const InterCtx& c, int ux, int y) {
   if (ux & (s - 1)) return;
   const int oy = qy & ~(s - 1), i = y - oy * 4;
   if (i >= (1 << (bl - 1))) return;
+  const IkQ q = ik_q(c, ux, qy);
   for (int pl = 1; pl < 3; pl++) {
     const size_t at = (size_t)y * c.stride[pl] + ux * 4;
-    c.ctmp[pl - 1][at] = ik_quant_row(c, c.cw[pl - 1] + at, c.coef[pl] + at, bl - 1, i);
+    if (c.rdz_lambda)
+      ik_quant_row_rd(c, q, c.cw[pl - 1] + at, c.coef[pl] + at, bl - 1, i, c.ctmp[pl - 1] + at);
+    else
+      c.ctmp[pl - 1][at] = ik_quant_row(c, q, c.cw[pl - 1] + at, c.coef[pl] + at, bl - 1, i);
   }
 }
 
@@ -1365,9 +2039,11 @@ AV1C_HD void ik_chroma_quant_row(const InterCtx& c, int ux, int y) {
 AV1C_HD void ik_chroma_eob(const InterCtx& c, int ux, int uy) {
   if (!ik_is_origin(c, ux, uy)) return;
   const size_t u = (size_t)uy * c.w8 + ux;
-  for (int pl = 1; pl < 3; pl++)
-    c.eob[pl][u] = (uint16_t)ik_eob_max(c.ctmp[pl - 1] + (size_t)uy * 4 * c.stride[pl] + ux * 4,
-                                        c.stride[pl], c.blk[u] - 1);
+  for (int pl = 1; pl < 3; pl++) {
+    const int32_t* st = c.ctmp[pl - 1] + (size_t)uy * 4 * c.stride[pl] + ux * 4;
+    c.eob[pl][u] = (uint16_t)(c.rdz_lambda ? ik_rd_eob(c, ik_q(c, ux, uy), st, c.stride[pl], c.blk[u] - 1)
+                                           : ik_eob_max(st, c.stride[pl], c.blk[u] - 1));
+  }
 }
 // Elements as ik_chroma_fwd_row.
 AV1C_HD void ik_chroma_inv_row(const InterCtx& c, int ux, int y) {
@@ -1431,6 +2107,10 @@ AV1C_HD void ik_lf_edge(const InterCtx& c, int pass, int ux, int uy) {
   lf_unit(f, pass, ux, uy);
 }
 
+}  // namespace av1c
+#include "cdef_kernels.h"
+namespace av1c {
+
 // ---- the steps of a frame ---------------------------------------------------------
 
 struct IkDownsample {
@@ -1441,6 +2121,8 @@ struct IkDownsample {
     const size_t at = (size_t)y * B.stride + x;
     const_cast<uint8_t*>(B.cur)[at] = ik_downsample(A.cur, A.stride, A.w, A.h, x, y);
     const_cast<uint8_t*>(B.ref)[at] = ik_downsample(A.ref, A.stride, A.w, A.h, x, y);
+    if (c.search2)
+      const_cast<uint8_t*>(c.lv2ref[k])[at] = ik_downsample(c.lv2ref[k - 1], A.stride, A.w, A.h, x, y);
   }
 };
 #define IK_STEP(name, call)                                               \
@@ -1452,24 +2134,67 @@ struct IkDownsample {
     int arg;                                                              \
     AV1C_HD void operator()(const InterCtx& c, int x, int y) const { call; } \
   }
-IK_STEP(IkSearchTopCand, ik_search_top_cand(c, x, y));
-IK_STEP(IkSearchTopPick, ik_search_top_pick(c, x, y));
-IK_STEP(IkWideCand, ik_wide_cand(c, x, y));
-IK_STEP(IkWidePick, ik_wide_pick(c, x, y));
-IK_STEP1(IkSearch, k, ik_search(c, k, x, y));
-IK_STEP(IkSpreadSearch, ik_spread_search(c, x, y));
+IK_STEP1(IkSearchTopCand, r, ik_search_top_cand(c, r, x, y));
+IK_STEP1(IkSearchTopPick, r, ik_search_top_pick(c, r, x, y));
+IK_STEP1(IkWideCand, r, ik_wide_cand(c, r, x, y));
+IK_STEP1(IkWidePick, r, ik_wide_pick(c, r, x, y));
+// Vectors of the 8x8 blocks of the frame into reference r: copy i of c.field,
+// or those of level 0.
+AV1C_HD int16_t* ik_vectors(const InterCtx& c, int r, int i) {
+  return i < 0 ? ik_lv(c, 0, r).mv : c.field[i];
+}
+struct IkSearch {
+  int r, k, to;  // reference; level; where the vectors go when it is level 0 (see ik_vectors)
+  AV1C_HD void operator()(const InterCtx& c, int x, int y) const {
+    ik_search(c, r, k, x, y, k ? ik_lv(c, k, r).mv : ik_vectors(c, r, to));
+  }
+};
+struct IkSpreadSearch {
+  int r, from, to;  // see ik_vectors
+  AV1C_HD void operator()(const InterCtx& c, int x, int y) const {
+    ik_spread_search(c, r, x, y, ik_vectors(c, r, from), ik_vectors(c, r, to));
+  }
+};
+// Keeps the vector of unit (x, y) in copy i of c.field.
+struct IkSnapshot {
+  int i;
+  AV1C_HD void operator()(const InterCtx& c, int x, int y) const {
+    const size_t u = (size_t)y * c.w8 + x;
+    c.field[i][u * 2] = c.mv[u * 2];
+    c.field[i][u * 2 + 1] = c.mv[u * 2 + 1];
+    if (c.refs > 1) c.fref[i][u] = c.refi[u];
+    if (c.comp) {
+      c.field2[i][u * 2] = c.mv2[u * 2];
+      c.field2[i][u * 2 + 1] = c.mv2[u * 2 + 1];
+    }
+  }
+};
 IK_STEP(IkMerge0, ik_merge0(c, x, y));
 IK_STEP1(IkMergeBegin, k, ik_merge_begin(c, k, x, y));
 IK_STEP1(IkMergePiece1, k, ik_merge_piece1(c, k, x, y));
 IK_STEP1(IkMergePick, k, ik_merge_pick(c, k, x, y));
 IK_STEP1(IkMergePiece2, k, ik_merge_piece2(c, k, x, y));
 IK_STEP1(IkMergeReduce, k, ik_merge_reduce(c, k, x, y));
+IK_STEP1(IkMergePiece3, k, ik_merge_piece3(c, k, x, y));
+IK_STEP1(IkMergeDecide, k, ik_merge_decide(c, k, x, y));
 IK_STEP(IkResolve, ik_resolve(c, x, y));
 IK_STEP1(IkRefinePiece, step, ik_refine_piece(c, x, y, step));
 IK_STEP1(IkRefineReduce, step, ik_refine_reduce(c, x, y, step));
 IK_STEP(IkSpread, ik_spread(c, x, y));
-IK_STEP1(IkSharePiece, pass, ik_share_piece(c, x, y, pass));
-IK_STEP1(IkShareReduce, pass, ik_share_reduce(c, x, y, pass));
+IK_STEP(IkCompPiece, ik_comp_piece(c, x, y));
+IK_STEP(IkCompReduce, ik_comp_reduce(c, x, y));
+struct IkSharePiece {
+  int pass, first, comp;
+  AV1C_HD void operator()(const InterCtx& c, int x, int y) const {
+    ik_share_piece(c, x, y, pass, first != 0, comp != 0);
+  }
+};
+struct IkShareReduce {
+  int pass, first, comp;
+  AV1C_HD void operator()(const InterCtx& c, int x, int y) const {
+    ik_share_reduce(c, x, y, pass, first != 0, comp != 0);
+  }
+};
 IK_STEP(IkPredict, ik_predict_unit(c, x, y));
 IK_STEP(IkLumaFwdCol, ik_luma_fwd_col(c, x, y));
 IK_STEP(IkLumaFwdRow, ik_luma_fwd_row(c, x, y));
@@ -1487,92 +2212,160 @@ IK_STEP(IkChromaInvRow, ik_chroma_inv_row(c, x, y));
 IK_STEP(IkChromaInvCol, ik_chroma_inv_col(c, x, y));
 IK_STEP(IkLfMap, ik_lf_map(c, x, y));
 IK_STEP1(IkLfEdge, pass, ik_lf_edge(c, pass, x, y));
+// CDEF
+IK_STEP(IkCdefMap, ik_cdef_map(c, x, y));
+IK_STEP(IkCdefMeasure, ik_cdef_measure(c, x, y));
+IK_STEP(IkCdefPick, ik_cdef_pick(c, x, y));
+IK_STEP(IkCdefApply, ik_cdef_apply(c, x, y));
 #undef IK_STEP
 #undef IK_STEP1
 
 enum {
   IK_PHASE_PYRAMID, IK_PHASE_SEARCH, IK_PHASE_MERGE, IK_PHASE_REFINE, IK_PHASE_SHARE,
-  IK_PHASE_PREDICT, IK_PHASE_TX_CHOICE, IK_PHASE_LUMA, IK_PHASE_CHROMA, IK_PHASE_DEBLOCK, IK_PHASES
+  IK_PHASE_RESIDUAL, IK_PHASE_DEBLOCK, IK_PHASE_CDEF,
+  IK_PHASE_INTRA,  // intra blocks in inter frames; runs between the residual and deblocking
+  IK_PHASES
 };
+
+// A step as part of a group of steps that the drivers may run cell by cell: the
+// frame is cut into cells (superblocks, or the blocks of a pyramid level), a
+// cell holds ew x eh elements of the step, and an element only reads what
+// the steps of the group before it wrote in its own cell, or what was there
+// before the group. So a driver may also finish a cell before it starts the
+// next one, and the CUDA driver runs a group as one kernel with a block of
+// threads per cell. w x h are the elements of the frame; a part with w = 0
+// does nothing.
+template <class Step>
+struct IkPart {
+  Step step;
+  int ew, eh, w, h;
+};
+template <class Step>
+AV1C_HD IkPart<Step> ik_part(Step step, int ew, int eh, int w, int h) {
+  IkPart<Step> p;
+  p.step = step;
+  p.ew = ew;
+  p.eh = eh;
+  p.w = w;
+  p.h = h;
+  return p;
+}
+
+}  // namespace av1c
+#include "intra_kernels.h"
+namespace av1c {
 
 // Runs the steps of a frame in order. run(step, w, h) must call
 // step(c, x, y) for every x < w and y < h, in any order or in parallel;
-// run.copy(dst, src, bytes) copies between buffers of c; run.phase(i) marks
-// the end of a group of steps. Without `decide` the block sizes and vectors in c are kept.
+// run.group(threads, cx, cy, parts...) does that for each part in turn, or
+// cell by cell for the cx x cy cells (threads is how many elements of a cell
+// are worth running at once); run.phase(i) marks the end of a set of steps.
+// Without `decide` the block sizes and vectors in c are kept.
 template <class Run>
 void ik_frame(const InterCtx& c, int share_passes, bool decide, Run& run) {
-  const int lw = c.pw8 * 8, lh = c.ph8 * 8;  // padded luma plane; chroma is half
-  const size_t field_bytes = (size_t)c.w8 * c.h8 * 2 * sizeof(int16_t);
+  const int lw = c.pw8 * 8, lh = c.ph8 * 8;    // padded luma plane; chroma is half
+  const int sx = c.pw8 >> 3, sy = c.ph8 >> 3;  // superblocks
+  const int w8 = c.w8, h8 = c.h8;
   if (decide) {
-    for (int k = 1; k < c.nlev; k++) run(IkDownsample{k}, c.lv[k].w, c.lv[k].h);
+    // A sample of a level is the mean of four of the level below it, which
+    // are in the same superblock.
+    auto level = [&](int k) {
+      return ik_part(IkDownsample{k}, 64 >> k, 64 >> k, k < c.nlev ? c.lv[k].w : 0, k < c.nlev ? c.lv[k].h : 0);
+    };
+    run.group(256, sx, sy, level(1), level(2), level(3), level(4));
     run.phase(IK_PHASE_PYRAMID);
+    // A block of the top level and the four blocks of the wide search under it.
     const IkLevel& top = c.lv[c.nlev - 1];
-    const int W = 2 * c.top_range + 1;
-    run(IkSearchTopCand{}, top.nbx * W, top.nby * W);
-    run(IkSearchTopPick{}, top.nbx, top.nby);
-    for (int k = c.nlev - 2; k >= 0; k--) {
-      if (c.wide_range && k == c.nlev - 2) {
-        run(IkWideCand{}, c.lv[k].nbx * (2 * c.wide_range + 1), c.lv[k].nby);
-        run(IkWidePick{}, c.lv[k].nbx, c.lv[k].nby);
-      } else {
-        run(IkSearch{k}, c.lv[k].nbx, c.lv[k].nby);
-      }
-    }
-    for (int pass = 0; pass < c.spread_passes; pass++) {
-      run.copy(c.field[0], c.lv[0].mv, field_bytes);
-      run(IkSpreadSearch{}, c.lv[0].nbx, c.lv[0].nby);
+    const IkLevel& below = c.lv[c.nlev - 2];
+    const int W = 2 * c.top_range + 1, V = 2 * c.wide_range + 1;
+    const bool wide = c.wide_range > 0;
+    for (int r = 0; r <= c.search2; r++) {  // the search into each reference in turn
+      run.group(256, top.nbx, top.nby, ik_part(IkSearchTopCand{r}, W, W, top.nbx * W, top.nby * W),
+                ik_part(IkSearchTopPick{r}, 1, 1, top.nbx, top.nby),
+                ik_part(IkWideCand{r}, 2 * V, 2, wide ? below.nbx * V : 0, below.nby),
+                ik_part(IkWidePick{r}, 2, 2, wide ? below.nbx : 0, below.nby));
+      // The levels below read the vectors of the blocks around the one above,
+      // and a spreading pass those of blocks further away: a step each.
+      const int to = c.spread_passes > 0 ? 0 : -1;
+      for (int k = c.nlev - (wide ? 3 : 2); k >= 0; k--)
+        run(IkSearch{r, k, to}, c.lv[k].nbx, c.lv[k].nby);
+      for (int pass = 0; pass < c.spread_passes; pass++)
+        run(IkSpreadSearch{r, pass & 1, pass == c.spread_passes - 1 ? -1 : (pass + 1) & 1},
+            c.lv[0].nbx, c.lv[0].nby);
     }
     run.phase(IK_PHASE_SEARCH);
-    run(IkMerge0{}, c.nbx[0], c.nby[0]);
-    for (int k = 1; k < 4; k++) {
-      run(IkMergeBegin{k}, c.nbx[k], c.nby[k]);
-      run(IkMergePiece1{k}, c.w8, c.h8);
-      run(IkMergePick{k}, c.nbx[k], c.nby[k]);
-      run(IkMergePiece2{k}, c.w8, c.h8);
-      run(IkMergeReduce{k}, c.nbx[k], c.nby[k]);
-    }
-    run(IkResolve{}, c.w8, c.h8);
+    // The block size decision of a superblock.
+#define IK_MERGE(k)                                                        \
+  ik_part(IkMergeBegin{k}, 8 >> k, 8 >> k, c.nbx[k], c.nby[k]),            \
+      ik_part(IkMergePiece1{k}, 8, 8, w8, h8),                             \
+      ik_part(IkMergePick{k}, 8 >> k, 8 >> k, c.nbx[k], c.nby[k]),         \
+      ik_part(IkMergePiece2{k}, 8, 8, w8, h8),                             \
+      ik_part(IkMergeReduce{k}, 8 >> k, 8 >> k, c.nbx[k], c.nby[k]),       \
+      ik_part(IkMergePiece3{k}, 8, 8, c.rd_decide & IK_RD_MERGE ? w8 : 0, h8), \
+      ik_part(IkMergeDecide{k}, 8 >> k, 8 >> k, c.rd_decide & IK_RD_MERGE ? c.nbx[k] : 0, c.nby[k])
+    run.group(64, sx, sy, ik_part(IkMerge0{}, 8, 8, c.nbx[0], c.nby[0]), IK_MERGE(1), IK_MERGE(2),
+              IK_MERGE(3), ik_part(IkResolve{}, 8, 8, w8, h8));
+#undef IK_MERGE
     run.phase(IK_PHASE_MERGE);
-    for (int step = 4; step >= 2; step >>= 1) {
-      run(IkRefinePiece{step}, c.w8, c.h8);
-      run(IkRefineReduce{step}, c.w8, c.h8);
-    }
-    run(IkSpread{}, c.w8, c.h8);
+    run.group(64, sx, sy, ik_part(IkRefinePiece{4}, 8, 8, w8, h8),
+              ik_part(IkRefineReduce{4}, 8, 8, w8, h8), ik_part(IkRefinePiece{2}, 8, 8, w8, h8),
+              ik_part(IkRefineReduce{2}, 8, 8, w8, h8), ik_part(IkSpread{}, 8, 8, w8, h8),
+              ik_part(IkSnapshot{0}, 8, 8, share_passes > 0 ? w8 : 0, h8));
     run.phase(IK_PHASE_REFINE);
-    for (int pass = 0; pass < share_passes; pass++) {
-      run.copy(c.field[pass & 1], c.mv, field_bytes);
-      run(IkSharePiece{pass}, c.w8, c.h8);
-      run(IkShareReduce{pass}, c.w8, c.h8);
-      run(IkSpread{}, c.w8, c.h8);
+    // A sharing pass reads the vectors other superblocks had before it.
+    for (int pass = 0; pass < share_passes; pass++)
+      run.group(64, sx, sy, ik_part(IkSharePiece{pass, pass == 0, 0}, 8, 8, w8, h8),
+                ik_part(IkShareReduce{pass, pass == 0, 0}, 8, 8, w8, h8),
+                ik_part(IkSpread{}, 8, 8, w8, h8),
+                ik_part(IkSnapshot{(pass + 1) % 3}, 8, 8, pass + 1 < share_passes ? w8 : 0, h8));
+    // Compound blocks: a block reads the references and its own vector. Then
+    // the blocks share again, now also the vector pairs of compound blocks.
+    if (c.comp) {
+      run.group(64, sx, sy, ik_part(IkCompPiece{}, 8, 8, w8, h8), ik_part(IkCompReduce{}, 8, 8, w8, h8),
+                ik_part(IkSpread{}, 8, 8, w8, h8),
+                ik_part(IkSnapshot{share_passes % 3}, 8, 8, c.comp_share > 0 ? w8 : 0, h8));
+      for (int i = 0; i < c.comp_share; i++) {
+        const int pass = share_passes + i;
+        run.group(64, sx, sy, ik_part(IkSharePiece{pass, i == 0, 1}, 8, 8, w8, h8),
+                  ik_part(IkShareReduce{pass, i == 0, 1}, 8, 8, w8, h8),
+                  ik_part(IkSpread{}, 8, 8, w8, h8),
+                  ik_part(IkSnapshot{(pass + 1) % 3}, 8, 8, i + 1 < c.comp_share ? w8 : 0, h8));
+      }
     }
     run.phase(IK_PHASE_SHARE);
   }
-  run(IkPredict{}, c.pw8, c.ph8);
-  run.phase(IK_PHASE_PREDICT);
-  run(IkLumaFwdCol{}, lw, c.h8);
-  run(IkLumaFwdRow{}, c.w8, lh);
-  run(IkTxCost{}, c.w8 * 4, c.h8);
-  run(IkTxDecide{}, c.w8, c.h8);
-  run.phase(IK_PHASE_TX_CHOICE);
-  run(IkLumaQuantRow{}, c.w8, lh);
-  run(IkLumaEob{}, c.w8, c.h8);
-  run(IkLumaInvRow{}, c.w8, lh);
-  run(IkLumaInvCol{}, lw, c.h8);
-  run.phase(IK_PHASE_LUMA);
-  run(IkChromaFwdCol{}, lw / 2, c.h8);
-  run(IkChromaFwdRow{}, c.w8, lh / 2);
-  run(IkChromaQuantRow{}, c.w8, lh / 2);
-  run(IkChromaEob{}, c.w8, c.h8);
-  run(IkChromaInvRow{}, c.w8, lh / 2);
-  run(IkChromaInvCol{}, lw / 2, c.h8);
-  run.phase(IK_PHASE_CHROMA);
+  // Prediction and residual of a superblock: a transform block is inside a
+  // block, and a block inside a superblock.
+  run.group(256, sx, sy, ik_part(IkPredict{}, 8, 8, c.pw8, c.ph8),
+            ik_part(IkLumaFwdCol{}, 64, 8, lw, h8), ik_part(IkLumaFwdRow{}, 8, 64, w8, lh),
+            ik_part(IkTxCost{}, 32, 8, w8 * 4, h8), ik_part(IkTxDecide{}, 8, 8, w8, h8),
+            ik_part(IkLumaQuantRow{}, 8, 64, w8, lh), ik_part(IkLumaEob{}, 8, 8, w8, h8),
+            ik_part(IkLumaInvRow{}, 8, 64, w8, lh), ik_part(IkLumaInvCol{}, 64, 8, lw, h8),
+            ik_part(IkChromaFwdCol{}, 32, 8, lw / 2, h8), ik_part(IkChromaFwdRow{}, 8, 32, w8, lh / 2),
+            ik_part(IkChromaQuantRow{}, 8, 32, w8, lh / 2), ik_part(IkChromaEob{}, 8, 8, w8, h8),
+            ik_part(IkChromaInvRow{}, 8, 32, w8, lh / 2), ik_part(IkChromaInvCol{}, 32, 8, lw / 2, h8),
+            ik_part(IkLfMap{}, 8, 8, c.lf[0].level | c.lf[1].level ? w8 : 0, h8));
+  run.phase(IK_PHASE_RESIDUAL);
+  if (c.intra) ik_intra_frame(c, decide, run);
   if (c.lf[0].level | c.lf[1].level) {
-    // All vertical edges, then all horizontal ones.
-    run(IkLfMap{}, c.w8, c.h8);
-    run(IkLfEdge{0}, c.w8, c.h8);
-    run(IkLfEdge{1}, c.w8, c.h8);
+    // All vertical edges, then all horizontal ones: an edge changes samples
+    // of the units on both sides of it.
+    run(IkLfEdge{0}, w8, h8);
+    run(IkLfEdge{1}, w8, h8);
   }
   run.phase(IK_PHASE_DEBLOCK);
+  if (c.cdef_on) {
+    // The filter of a unit reads the deblocked samples around it and writes
+    // another frame. With several strength sets every superblock first takes
+    // the one that leaves the smallest error.
+    run(IkCdefMap{}, w8, h8);
+    if (c.cdef_bits) {
+      run(IkCdefMeasure{}, (w8 + 1) / 2, h8);
+      run(IkCdefPick{}, sx, sy);
+    }
+    run(IkCdefApply{}, w8, h8);
+  }
+  run.phase(IK_PHASE_CDEF);
 }
 
 }  // namespace av1c

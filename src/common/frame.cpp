@@ -19,6 +19,21 @@ static FILE* binary_stream(FILE* f) {
   return f;
 }
 
+static long long tell64(FILE* f) {
+#ifdef _WIN32
+  return _ftelli64(f);
+#else
+  return ftello(f);
+#endif
+}
+static int seek64(FILE* f, long long off, int whence) {
+#ifdef _WIN32
+  return _fseeki64(f, off, whence);
+#else
+  return fseeko(f, off, whence);
+#endif
+}
+
 bool Y4mReader::open(const std::string& path, std::string* err) {
   f_ = path == "-" ? binary_stream(stdin) : fopen(path.c_str(), "rb");
   if (!f_) {
@@ -63,7 +78,26 @@ bool Y4mReader::open(const std::string& path, std::string* err) {
     return false;
   }
   if (fps_den_ <= 0) fps_den_ = 1;
+  // A file whose frames all have the plain 6-byte header can be read from
+  // any frame on.
+  if (path != "-") {
+    const long long cw = (width_ + 1) >> 1, ch = (height_ + 1) >> 1;
+    frame_bytes_ = 6 + (long long)width_ * height_ + 2 * cw * ch;
+    data_start_ = tell64(f_);
+    char mark[6];
+    const bool plain = fread(mark, 1, 6, f_) == 6 && memcmp(mark, "FRAME\n", 6) == 0;
+    if (plain && seek64(f_, 0, SEEK_END) == 0) {
+      const long long size = tell64(f_) - data_start_;
+      if (size % frame_bytes_ == 0) frames_ = size / frame_bytes_;
+    }
+    seek64(f_, data_start_, SEEK_SET);
+  }
   return true;
+}
+
+bool Y4mReader::seek_frame(long long n) {
+  if (frames_ < 0 || n < 0 || n > frames_) return false;
+  return seek64(f_, data_start_ + n * frame_bytes_, SEEK_SET) == 0;
 }
 
 bool Y4mReader::read(Frame& dst) {

@@ -1,9 +1,12 @@
-// av1cuda command line encoder: y4m in, IVF out; either may be a pipe.
+// av1cuda command line encoder: y4m in, or H.264 / HEVC decoded on the GPU;
+// IVF out; either may be a pipe.
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -11,6 +14,7 @@
 
 #include "../common/frame.h"
 #include "../enc/encoder.h"
+#include "../enc/nvdec.h"
 
 using namespace av1c;
 
@@ -18,6 +22,9 @@ static void usage() {
   fprintf(stderr,
           "usage: av1cuda -i in.y4m -o out.ivf [options]\n"
           "  -i, -o             \"-\" reads the standard input, writes the standard output\n"
+          "  --nvdec h264|hevc  the input is an H.264 or HEVC stream with start codes (Annex B):\n"
+          "                     the GPU decodes it and the frames stay in its memory (needs --gpu)\n"
+          "  --fps N[/D]        frame rate, instead of what the input tells\n"
           "rate and quality\n"
           "  --q N              quantizer index 1..255 of inter frames (default 100)\n"
           "  --bitrate K        aim at K kbit/s on average instead of a fixed quantizer\n"
@@ -25,11 +32,22 @@ static void usage() {
           "  --scenecut 0|1     key frame where the scene changes (default 1)\n"
           "  --key-q-offset N   quantizer of key frames against inter frames (default -30)\n"
           "speed\n"
+          "  --preset NAME      fastest, fast, balanced (default), quality or max: which\n"
+          "                     tools are on (CDEF, long-term reference, B frames, intra blocks\n"
+          "                     in inter frames); max is for the smallest files and several\n"
+          "                     times slower (decisions by cost, a pyramid of B frames,\n"
+          "                     quantizers per superblock from a lookahead, one tile);\n"
+          "                     options after it change what it set\n"
           "  --gpu              run the pixel stages of inter frames with CUDA\n"
           "  --no-psnr          do not fetch the reconstruction of inter frames (GPU); the\n"
           "                     encoder then works one frame ahead of its output\n"
+          "  --parallel N       encode N segments of the input at once; the input must be\n"
+          "                     a y4m file, and every segment starts with a key frame\n"
+          "  --segment N        frames per segment with --parallel (default: --keyint)\n"
           "  --threads N        threads for tiles (default: all cores)\n"
           "  --tile-cols-log2 N, --tile-rows-log2 N   (default: by picture size)\n"
+          "  --key-tile-cols-log2 N, --key-tile-rows-log2 N   tiles of key frames (default -1:\n"
+          "                     as the other frames; -2: a few, by picture size)\n"
           "tools\n"
           "  --deblock X        strength of the deblocking filter against its default; 0: off\n"
           "  --wide-range N     range of the wide motion search (default 16; 0: off)\n"
@@ -38,19 +56,76 @@ static void usage() {
           "  --me-lambda X      weight of vector bits in the motion search (default 0.35)\n"
           "  --tx-select N      luma transform size: 0 largest, 1 by cost, 2 smallest\n"
           "  --tx-lambda X      weight of bits in that choice (default 0.06)\n"
-          "  --inter-round N    quantizer rounding of inter frames in 1/256 (default 43)\n"
+          "  --repeat 0|1       a frame identical to the one before it shows that one again (default 1)\n"
+          "  --inter-round N    quantizer rounding of inter frames in 1/256 (default 70)\n"
+          "  --inter-round-high N  the same between two levels that are not zero (default 96)\n"
+          "  --rd-zero X        weight of bits when a transform block may become all zero;\n"
+          "                     0: off (default 0.11)\n"
           "  --cdf-update 0|1   inter frames inherit symbol statistics (default 1)\n"
+          "  --rd-decide N      inter frames decide by what a choice costs to code, not by\n"
+          "                     SAD; sum of 1 block sizes, 2 vector sharing, 4 sub-sample\n"
+          "                     vectors, 8 compound prediction (default 0)\n"
+          "  --mode-lambda X    weight of bits in those decisions (default 0.08)\n"
+          "  --mode-block-bits N  bits a block is taken to cost by itself (default 6)\n"
+          "  --key-rd N         key frames decide block sizes and modes by rate and distortion,\n"
+          "                     trying N luma modes of a block for real (default 0: off)\n"
+          "  --key-lambda X     weight of bits in that (default 0.08)\n"
           "  --min-block N, --max-block N   block sizes: 8, 16, 32, 64 (default 8, 64)\n"
           "  --partition MODE   key frames: fixed | variance (default variance)\n"
           "  --intra-modes N    0: DC only, 1: non-directional + V/H, 2: all (default 2)\n"
           "  --adst 0|1         mode dependent luma transform type (default 1)\n"
+          "  --cdef 0|1         directional enhancement filter after deblocking (default 1)\n"
+          "  --cdef-strength X  its strengths against their default (default 1)\n"
+          "  --cdef-bits N      inter frames: 2^N strength sets, one per superblock (default 1)\n"
+          "  --cdef-damping N   3..6 (default 0: by the quantizer)\n"
+          "  --sb-q N           1: key frames and anchors give every superblock a quantizer\n"
+          "                     of its own, lower where the frames after it predict more\n"
+          "                     from it (default 0; uses --lookahead)\n"
+          "  --sb-q-strength X  how far those go (default 1)\n"
+          "  --sb-q-res N       they differ from the frame's by multiples of 2^N (default 2)\n"
+          "  --sb-q-fuzz N      testing: random ones in every frame, at most N away\n"
+          "  --lookahead N      frames read ahead of the one being coded (default 0)\n"
+          "  --cdef-fixed A,B,C,D   luma primary, secondary, chroma primary, secondary\n"
+          "                     strength for every frame (-1: default)\n"
+          "  --intra-in-inter 0|1  intra blocks in inter frames (default 1)\n"
+          "  --intra-rounds N   rounds in which those blocks are tried (default 1)\n"
+          "  --intra-waves N    waves of a superblock in a round, 1..15 (default 2)\n"
+          "  --intra-max-block N  the largest block that is tried: 8, 16, 32 or 64 (default 64)\n"
+          "  --intra-lambda X   weight of bits in that choice (default 0.06)\n"
+          "  --intra-bias N     half bits an intra block is taken to cost extra (default 12)\n"
+          "  --intra-gate X     try a block whose intra SAD is below X times its inter SAD (default 1)\n"
+          "  --intra-min X      and whose inter SAD per sample is at least X quantizer steps (default 0)\n"
+          "  --refs 1|2         references of an inter frame: the frame before, or also a\n"
+          "                     long-term one (default 2)\n"
+          "  --gold-interval N  the long-term reference is replaced every N frames\n"
+          "                     (default 16; 0: it stays the key frame)\n"
+          "  --gold-q-offset N  quantizer of the frames that replace it (default -30)\n"
+          "  --ref2-bias X      bits the long-term reference must save in a block (default 2)\n"
+          "  --ref2-search 0|1  the second reference gets a motion search of its own (default 0)\n"
+          "  --bframes N        B frames in a row: frames coded after the frame that follows\n"
+          "                     them, from that frame, the one before them or the mean of\n"
+          "                     both; no frame refers to them (0 to 3, default 1; 0 also\n"
+          "                     means every frame leaves as soon as it has arrived)\n"
+          "  --b-pyramid 0|1    of three B frames in a row the middle one is coded first and\n"
+          "                     the other two refer to it (default 0)\n"
+          "  --b-q-offset N     added to the quantizer of B frames (default 30)\n"
+          "  --b-mid-q-offset N the same for that middle frame (default 12)\n"
+          "  --b-share-passes N passes after the compound decision in which blocks of a B\n"
+          "                     frame also take the vector pairs of neighbours (default 0)\n"
+          "  --b-scene-max X    no B frames where a frame differs more than this from the\n"
+          "                     one before it, as --stats prints it (default 0.29)\n"
+          "  --b-compound 0|1   blocks of B frames may use the mean of both frames (default 1)\n"
+          "  --b-comp-bias X    bits that must save in a block (default 2)\n"
+          "  --b-ref2-bias X    bits the later frame must save in a block of a B frame (default 0)\n"
           "testing\n"
           "  --frames N         encode at most N frames\n"
+          "  --start N          skip the first N frames (a y4m file)\n"
           "  --recon FILE       write the encoder's reconstruction as raw yuv420p\n"
           "  --gpu-check        --gpu, and compare every frame with the CPU\n"
           "  --fuzz SEED        random partitions and modes, for conformance tests\n"
           "  --stats, --timing  per-frame statistics, time per stage\n"
-          "  --trace FILE       symbol trace\n");
+          "  --trace FILE       symbol trace\n"
+          "  --intra-force N    make about one block in N of the inter frames an intra block\n");
 }
 
 // Tiles let the entropy coder use every core; one costs some bits, so small
@@ -65,10 +140,10 @@ static int log2_block(int n) { return n >= 64 ? 6 : (n >= 32 ? 5 : (n >= 16 ? 4 
 // Reads the input one frame ahead of the encoder on a thread of its own.
 class ReadAhead {
  public:
+  // Reads into the two frames at buf, which the caller has allocated.
   // max_frames < 0: all of them.
-  ReadAhead(Y4mReader& reader, int width, int height, int max_frames)
-      : reader_(reader), left_(max_frames) {
-    for (auto& f : buf_) f.alloc(width, height);
+  ReadAhead(Y4mReader& reader, Frame* buf, long long max_frames)
+      : reader_(reader), left_(max_frames), buf_(buf) {
     thread_ = std::thread([this] { work(); });
   }
   ~ReadAhead() {
@@ -109,8 +184,8 @@ class ReadAhead {
   }
 
   Y4mReader& reader_;
-  int left_;
-  Frame buf_[2];
+  long long left_;
+  Frame* buf_;
   int fill_ = 0;  // the buffer the thread fills; changes only while it waits
   int state_ = FILLING;
   bool stop_ = false;
@@ -118,12 +193,164 @@ class ReadAhead {
   std::condition_variable cv_;
   std::thread thread_;
 };
+
+// What the frames written so far add up to.
+struct Totals {
+  int frames = 0, inter_frames = 0;
+  size_t bytes = 0;
+  double psnr[3] = {0, 0, 0};
+  double ms_pixel = 0, ms_entropy = 0, ms_key = 0;
+};
+
+// Writes a temporal unit and adds its statistics.
+static void emit(IvfWriter& ivf, Totals& t, const FrameStats& st, const std::vector<uint8_t>& tu,
+                 bool stats) {
+  if (tu.empty()) return;
+  ivf.write_frame(tu.data(), tu.size(), (uint64_t)t.frames);
+  t.bytes += st.bytes;
+  if (stats)
+    fprintf(stderr,
+            "%4d %c q %3d scene %.2f %7zu B  %.2f dB  mode %6zu mv %6zu coef %7zu bits  blk %d/%d/%d/%d skip %d  "
+            "nearest %d near %d global %d new %d\n",
+            t.frames, st.key ? 'K' : st.type, st.q, st.scene, st.bytes, st.psnr_y, st.bits_mode, st.bits_mv, st.bits_coef,
+            st.blocks[0], st.blocks[1], st.blocks[2], st.blocks[3], st.skips, st.modes[0],
+            st.modes[1], st.modes[2], st.modes[3]);
+  if (stats && !st.key)
+    fprintf(stderr,
+            "       coef bits y/u/v %zu/%zu/%zu  nonzero %d/%d/%d  pred mad %.2f  "
+            "tx %d/%d/%d/%d\n",
+            st.bits_plane[0], st.bits_plane[1], st.bits_plane[2], st.nonzero[0], st.nonzero[1],
+            st.nonzero[2], st.pred_mad, st.tx[0], st.tx[1], st.tx[2], st.tx[3]);
+  if (stats && st.intra)
+    fprintf(stderr, "       intra blocks %d  %zu bits  %zu samples\n", st.intra, st.intra_bits, st.intra_area);
+  if (stats && !st.key && (st.ref2 || st.comp || st.gold))
+    fprintf(stderr, "       ref2 %d blocks  compound %d blocks%s\n", st.ref2, st.comp,
+            st.gold ? "  becomes the long-term reference" : "");
+  if (st.key) {
+    t.ms_key += st.ms_entropy;
+  } else {
+    t.ms_pixel += st.ms_pixel;
+    t.ms_entropy += st.ms_entropy;
+    t.inter_frames++;
+  }
+  t.psnr[0] += st.psnr_y;
+  t.psnr[1] += st.psnr_u;
+  t.psnr[2] += st.psnr_v;
+  t.frames++;
+}
+
+// Encodes `jobs` segments of a y4m file at once, each with an encoder of its
+// own, and writes them in order. A segment is `segment` frames that start
+// with a key frame and do not refer to the frames before them, so its bytes
+// are those of encoding it alone. The pixel stages of the encoders share the
+// GPU. *started is when all the encoders were ready.
+static bool encode_parallel(const std::string& in, long long first, long long count, int segment,
+                            int jobs, EncoderConfig cfg, IvfWriter& ivf, Totals& totals, bool stats,
+                            std::chrono::steady_clock::time_point* started, std::string* err) {
+  struct Segment {
+    std::vector<std::vector<uint8_t>> units;
+    std::vector<FrameStats> stats;
+    bool done = false;
+  };
+  const long long nseg = (count + segment - 1) / segment;
+  jobs = (int)std::min<long long>(jobs, nseg);
+  cfg.threads = av1c_max(cfg.threads / jobs, 1);
+  std::vector<Segment> segs((size_t)nseg);
+  std::mutex m;
+  std::condition_variable cv;
+  long long next = 0, written = 0;
+  int ready = 0;
+  bool failed = false, go = false;
+  auto fail = [&](const std::string& what) {
+    std::lock_guard<std::mutex> lock(m);
+    if (!failed) *err = what;
+    failed = true;
+    cv.notify_all();
+  };
+  auto worker = [&] {
+    Y4mReader reader;
+    std::string e;
+    if (!reader.open(in, &e)) return fail(e);
+    Frame buf[2];
+    for (auto& f : buf) f.alloc(cfg.width, cfg.height);
+    Encoder enc(cfg);
+    if (!enc.error().empty()) return fail(enc.error());
+    {
+      std::lock_guard<std::mutex> lock(m);
+      ready++;
+      cv.notify_all();
+    }
+    std::vector<uint8_t> tu;
+    for (bool again = false;; again = true) {
+      long long seg;
+      {
+        // Not too far ahead of what is written: finished segments wait in memory.
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait(lock, [&] { return failed || (go && (next >= nseg || next < written + 2 * jobs)); });
+        if (failed || next >= nseg) return;
+        seg = next++;
+      }
+      Segment& s = segs[(size_t)seg];
+      const long long begin = first + seg * segment;
+      const long long frames = std::min<long long>(segment, first + count - begin);
+      if (!reader.seek_frame(begin)) return fail("cannot seek in " + in);
+      if (again) enc.restart();
+      {
+        ReadAhead ahead(reader, buf, frames);
+        auto keep = [&] {
+          FrameStats st;
+          for (tu.clear(); enc.next(tu, &st); tu.clear()) {
+            s.units.push_back(tu);
+            s.stats.push_back(st);
+          }
+        };
+        while (const Frame* frame = ahead.next()) {
+          enc.encode(*frame);
+          if (!enc.error().empty()) return fail(enc.error());
+          keep();
+        }
+        while (enc.flush()) keep();
+        if (!enc.error().empty()) return fail(enc.error());
+      }
+      if ((long long)s.units.size() != frames) return fail("the input ended early");
+      std::lock_guard<std::mutex> lock(m);
+      s.done = true;
+      cv.notify_all();
+    }
+  };
+  std::vector<std::thread> threads;
+  for (int i = 0; i < jobs; i++) threads.emplace_back(worker);
+  {
+    std::unique_lock<std::mutex> lock(m);
+    cv.wait(lock, [&] { return failed || ready == jobs; });
+    *started = std::chrono::steady_clock::now();
+    go = true;
+    cv.notify_all();
+  }
+  for (;;) {
+    std::unique_lock<std::mutex> lock(m);
+    cv.wait(lock, [&] { return failed || written >= nseg || segs[(size_t)written].done; });
+    if (failed || written >= nseg) break;
+    Segment& s = segs[(size_t)written];
+    lock.unlock();
+    for (size_t i = 0; i < s.units.size(); i++) emit(ivf, totals, s.stats[i], s.units[i], stats);
+    std::vector<std::vector<uint8_t>>().swap(s.units);
+    lock.lock();
+    written++;
+    cv.notify_all();
+  }
+  for (auto& t : threads) t.join();
+  return !failed;
+}
+
 int main(int argc, char** argv) {
-  std::string in, out, recon_path, trace_path;
+  std::string in, out, recon_path, trace_path, nvdec;
+  int fps_num = 0, fps_den = 1;
   EncoderConfig cfg;
   cfg.threads = av1c_max((int)std::thread::hardware_concurrency(), 1);
   cfg.tile_cols_log2 = cfg.tile_rows_log2 = -1;  // by picture size
-  int max_frames = -1;
+  long long max_frames = -1, start = 0;
+  int parallel = 1, segment = 0;
   bool stats = false, timing = false;
   for (int i = 1; i < argc; i++) {
     const std::string a = argv[i];
@@ -140,9 +367,18 @@ int main(int argc, char** argv) {
     else if (a == "--bitrate") cfg.bitrate_kbps = atoi(next());
     else if (a == "--scenecut") cfg.scenecut = atoi(next()) != 0;
     else if (a == "--keyint") cfg.keyint = atoi(next());
+    else if (a == "--preset") {
+      if (!apply_preset(cfg, next())) {
+        fprintf(stderr, "--preset: fastest, fast, balanced, quality or max\n");
+        return 2;
+      }
+    }
     else if (a == "--key-q-offset") cfg.key_q_offset = atoi(next());
     else if (a == "--cdf-update") cfg.cdf_update = atoi(next()) != 0;
-    else if (a == "--frames") max_frames = atoi(next());
+    else if (a == "--frames") max_frames = atoll(next());
+    else if (a == "--start") start = atoll(next());
+    else if (a == "--parallel") parallel = atoi(next());
+    else if (a == "--segment") segment = atoi(next());
     else if (a == "--recon") recon_path = next();
     else if (a == "--min-block") cfg.min_block_log2 = log2_block(atoi(next()));
     else if (a == "--max-block") cfg.max_block_log2 = log2_block(atoi(next()));
@@ -151,22 +387,77 @@ int main(int argc, char** argv) {
     else if (a == "--adst") cfg.adst = atoi(next()) != 0;
     else if (a == "--tile-cols-log2") cfg.tile_cols_log2 = atoi(next());
     else if (a == "--tile-rows-log2") cfg.tile_rows_log2 = atoi(next());
+    else if (a == "--key-tile-cols-log2") cfg.key_tile_cols_log2 = atoi(next());
+    else if (a == "--key-tile-rows-log2") cfg.key_tile_rows_log2 = atoi(next());
     else if (a == "--threads") cfg.threads = atoi(next());
     else if (a == "--fuzz") cfg.fuzz_seed = (uint32_t)strtoul(next(), nullptr, 10);
     else if (a == "--trace") trace_path = next();
     else if (a == "--stats") stats = true;
     else if (a == "--inter-round") cfg.inter_round = atoi(next());
+    else if (a == "--inter-round-high") cfg.inter_round_high = atoi(next());
+    else if (a == "--rd-zero") cfg.rd_zero = (float)atof(next());
     else if (a == "--deblock") cfg.deblock = (float)atof(next());
     else if (a == "--share-passes") cfg.share_passes = atoi(next());
     else if (a == "--spread-passes") cfg.spread_passes = atoi(next());
     else if (a == "--wide-range") cfg.wide_range = atoi(next());
     else if (a == "--tx-select") cfg.tx_select = atoi(next());
     else if (a == "--tx-lambda") cfg.tx_lambda = (float)atof(next());
+    else if (a == "--rd-decide") cfg.rd_decide = atoi(next());
+    else if (a == "--mode-lambda") cfg.mode_lambda = (float)atof(next());
+    else if (a == "--mode-block-bits") cfg.mode_block_bits = atoi(next());
     else if (a == "--me-lambda") cfg.me_lambda = (float)atof(next());
+    else if (a == "--cdef") cfg.cdef = atoi(next()) != 0;
+    else if (a == "--cdef-strength") cfg.cdef_strength = (float)atof(next());
+    else if (a == "--cdef-bits") cfg.cdef_bits = atoi(next());
+    else if (a == "--sb-q") cfg.sb_q = atoi(next());
+    else if (a == "--sb-q-res") cfg.sb_q_res_log2 = atoi(next());
+    else if (a == "--sb-q-strength") cfg.sb_q_strength = (float)atof(next());
+    else if (a == "--sb-q-fuzz") cfg.sb_q_fuzz = atoi(next());
+    else if (a == "--lookahead") cfg.lookahead = atoi(next());
+    else if (a == "--cdef-damping") cfg.cdef_damping = atoi(next());
+    else if (a == "--cdef-fixed") sscanf(next(), "%d,%d,%d,%d", &cfg.cdef_fixed[0], &cfg.cdef_fixed[1], &cfg.cdef_fixed[2], &cfg.cdef_fixed[3]);
     else if (a == "--gpu") cfg.gpu = true;
     else if (a == "--gpu-check") cfg.gpu_check = true;
     else if (a == "--no-psnr") cfg.host_recon = false;
+    else if (a == "--repeat") cfg.repeat = atoi(next()) != 0;
     else if (a == "--timing") timing = true;
+    else if (a == "--nvdec") nvdec = next();
+    else if (a == "--fps") {
+      const char* v = next();
+      const char* den = strchr(v, '/');
+      fps_num = atoi(v);
+      fps_den = den ? atoi(den + 1) : 1;
+    }
+    // Intra blocks in inter frames.
+    else if (a == "--intra-in-inter") cfg.intra_in_inter = atoi(next());
+    else if (a == "--intra-rounds") cfg.intra_rounds = atoi(next());
+    else if (a == "--intra-waves") cfg.intra_waves = atoi(next());
+    else if (a == "--intra-max-block") cfg.intra_max_block = atoi(next());
+    else if (a == "--intra-lambda") cfg.intra_lambda = (float)atof(next());
+    else if (a == "--intra-bias") cfg.intra_bias = atoi(next());
+    else if (a == "--intra-gate") cfg.intra_gate = (float)atof(next());
+    else if (a == "--intra-min") cfg.intra_min = (float)atof(next());
+    else if (a == "--intra-force") cfg.intra_force = atoi(next());
+    // refs
+    else if (a == "--refs") cfg.refs = atoi(next());
+    else if (a == "--gold-interval") cfg.gold_interval = atoi(next());
+    else if (a == "--gold-q-offset") cfg.gold_q_offset = atoi(next());
+    else if (a == "--ref2-bias") cfg.ref2_bias = (float)atof(next());
+    else if (a == "--bframes") cfg.bframes = atoi(next());
+    else if (a == "--b-q-offset") cfg.b_q_offset = atoi(next());
+    else if (a == "--b-ref2-bias") cfg.b_ref2_bias = (float)atof(next());
+    else if (a == "--b-compound") cfg.b_compound = atoi(next()) != 0;
+    else if (a == "--b-scene-max") cfg.b_scene_max = (float)atof(next());
+    else if (a == "--b-comp-bias") cfg.b_comp_bias = (float)atof(next());
+    else if (a == "--ref2-search") cfg.ref2_search = atoi(next()) != 0;
+    else if (a == "--b-share-passes") cfg.b_share_passes = atoi(next());
+    else if (a == "--b-pyramid") cfg.b_pyramid = atoi(next()) != 0;
+    else if (a == "--b-mid-q-offset") cfg.b_mid_q_offset = atoi(next());
+    else if (a == "--key-rd") cfg.key_rd = atoi(next());
+    else if (a == "--key-lambda") cfg.key_lambda = (float)atof(next());
+    else if (a == "--key-rd-prune") cfg.key_rd_prune = atoi(next()) != 0;
+    else if (a == "--key-satd") cfg.key_satd = atoi(next()) != 0;
+    else if (a == "--key-round") cfg.key_round = atoi(next());
     else {
       usage();
       return 2;
@@ -178,18 +469,64 @@ int main(int argc, char** argv) {
   }
 
   Y4mReader reader;
+  std::unique_ptr<NvDecoder> decoder;  // declared before the encoder, which reads its frames
   std::string err;
-  if (!reader.open(in, &err)) {
-    fprintf(stderr, "error: %s\n", err.c_str());
-    return 1;
+  if (!nvdec.empty()) {
+    if (nvdec != "h264" && nvdec != "hevc") {
+      usage();
+      return 2;
+    }
+    if (!cfg.gpu && !cfg.gpu_check) err = "--nvdec needs --gpu";
+    else if (parallel > 1 || start > 0) err = "--nvdec does not go with --parallel or --start";
+    else {
+#ifdef AV1C_CUDA
+      decoder = open_nvdec(in, nvdec == "hevc" ? NV_CODEC_HEVC : NV_CODEC_H264, &err, frames_held(cfg));
+#else
+      err = "this build has no CUDA";
+#endif
+    }
+    if (!decoder) {
+      fprintf(stderr, "error: %s\n", err.c_str());
+      return 1;
+    }
+    cfg.width = decoder->width();
+    cfg.height = decoder->height();
+    if (decoder->fps_num() > 0 && decoder->fps_den() > 0) {
+      cfg.fps_num = decoder->fps_num();
+      cfg.fps_den = decoder->fps_den();
+    }
+    cfg.full_range = decoder->full_range();
+  } else {
+    if (!reader.open(in, &err)) {
+      fprintf(stderr, "error: %s\n", err.c_str());
+      return 1;
+    }
+    cfg.width = reader.width();
+    cfg.height = reader.height();
+    cfg.fps_num = reader.fps_num();
+    cfg.fps_den = reader.fps_den();
+    cfg.full_range = reader.full_range();
   }
-  cfg.width = reader.width();
-  cfg.height = reader.height();
-  cfg.fps_num = reader.fps_num();
-  cfg.fps_den = reader.fps_den();
-  cfg.full_range = reader.full_range();
+  if (fps_num > 0 && fps_den > 0) {
+    cfg.fps_num = fps_num;
+    cfg.fps_den = fps_den;
+  }
   if (cfg.tile_cols_log2 < 0) cfg.tile_cols_log2 = auto_tile_log2(cfg.width);
   if (cfg.tile_rows_log2 < 0) cfg.tile_rows_log2 = auto_tile_log2(cfg.height);
+  if (start > 0 && !reader.seek_frame(start)) {
+    fprintf(stderr, "error: --start needs a y4m file with at least that many frames\n");
+    return 1;
+  }
+  if (parallel > 1) {
+    if (segment <= 0) segment = cfg.keyint;
+    const char* why = reader.frame_count() < 0 ? "a y4m file as input"
+                      : (segment <= 0 ? "--segment or a key frame interval"
+                         : (!recon_path.empty() || !trace_path.empty() || cfg.fuzz_seed ? "no --recon, --trace or --fuzz" : nullptr));
+    if (why) {
+      fprintf(stderr, "error: --parallel needs %s\n", why);
+      return 1;
+    }
+  }
   FILE* trace = nullptr;
   if (!trace_path.empty()) {
     trace = fopen(trace_path.c_str(), "w");
@@ -207,74 +544,86 @@ int main(int argc, char** argv) {
   }
 
   if (!recon_path.empty()) cfg.host_recon = true;
-  // Declared before the encoder, which may page-lock the frame buffers.
-  ReadAhead ahead(reader, cfg.width, cfg.height, max_frames);
-  Encoder enc(cfg);
-  if (!enc.error().empty()) {
-    fprintf(stderr, "error: %s\n", enc.error().c_str());
-    return 1;
-  }
-  const auto t_all = std::chrono::steady_clock::now();
-  double ms_pixel = 0, ms_entropy = 0, ms_key = 0;
-  int inter_frames = 0;
-  std::vector<uint8_t> tu;
-  size_t total_bytes = 0;
-  double psnr[3] = {0, 0, 0};
+  Totals totals;
   double enc_seconds = 0;
-  int frames = 0;  // temporal units written
-  // Writes a temporal unit; with a delayed encoder it belongs to an earlier
-  // frame than the one just passed in.
-  auto emit = [&](const FrameStats& st) {
-    if (tu.empty()) return;
-    ivf.write_frame(tu.data(), tu.size(), (uint64_t)frames);
-    total_bytes += st.bytes;
-    if (stats)
-      fprintf(stderr,
-              "%4d %c q %3d scene %.2f %7zu B  %.2f dB  mode %6zu mv %6zu coef %7zu bits  blk %d/%d/%d/%d skip %d  "
-              "nearest %d near %d global %d new %d\n",
-              frames, st.key ? 'K' : 'P', st.q, st.scene, st.bytes, st.psnr_y, st.bits_mode, st.bits_mv, st.bits_coef,
-              st.blocks[0], st.blocks[1], st.blocks[2], st.blocks[3], st.skips, st.modes[0],
-              st.modes[1], st.modes[2], st.modes[3]);
-    if (stats && !st.key)
-      fprintf(stderr,
-              "       coef bits y/u/v %zu/%zu/%zu  nonzero %d/%d/%d  pred mad %.2f  "
-              "tx %d/%d/%d/%d\n",
-              st.bits_plane[0], st.bits_plane[1], st.bits_plane[2], st.nonzero[0], st.nonzero[1],
-              st.nonzero[2], st.pred_mad, st.tx[0], st.tx[1], st.tx[2], st.tx[3]);
-    if (st.key) {
-      ms_key += st.ms_entropy;
-    } else {
-      ms_pixel += st.ms_pixel;
-      ms_entropy += st.ms_entropy;
-      inter_frames++;
+  auto t_all = std::chrono::steady_clock::now();  // from when the encoder is ready
+  if (parallel > 1) {
+    long long count = reader.frame_count() - start;
+    if (max_frames >= 0) count = std::min(count, max_frames);
+    if (count > 0 && !encode_parallel(in, start, count, segment, parallel, cfg, ivf, totals, stats, &t_all, &err)) {
+      fprintf(stderr, "error: %s\n", err.c_str());
+      return 1;
     }
-    psnr[0] += st.psnr_y;
-    psnr[1] += st.psnr_u;
-    psnr[2] += st.psnr_v;
-    frames++;
-  };
-  while (const Frame* frame = ahead.next()) {
-    tu.clear();
-    const auto t0 = std::chrono::steady_clock::now();
-    const FrameStats st = enc.encode(*frame, tu);
-    enc_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    enc_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
+  } else {
+    // Declared before the encoder, which may page-lock the frame buffers.
+    Frame buf[2];
+    std::unique_ptr<ReadAhead> ahead;
+    if (!decoder) {
+      for (auto& f : buf) f.alloc(cfg.width, cfg.height);
+      ahead.reset(new ReadAhead(reader, buf, max_frames));
+    }
+    Encoder enc(cfg);
     if (!enc.error().empty()) {
       fprintf(stderr, "error: %s\n", enc.error().c_str());
       return 1;
     }
-    if (recon) write_yuv(recon, enc.recon());
-    emit(st);
-  }
-  {
-    tu.clear();
-    const auto t0 = std::chrono::steady_clock::now();
-    const FrameStats st = enc.flush(tu);
-    enc_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    emit(st);
+    t_all = std::chrono::steady_clock::now();
+    std::vector<uint8_t> tu;
+    // Writes the temporal units that are complete: one for every frame, in
+    // the order of the frames, but not always in the call that took the frame.
+    auto drain = [&] {
+      FrameStats st;
+      for (tu.clear(); enc.next(tu, &st); tu.clear()) {
+        if (recon) write_yuv(recon, enc.recon());
+        emit(ivf, totals, st, tu, stats);
+      }
+    };
+    // Encodes the frames next_frame() returns, on the host or in GPU memory.
+    auto encode_all = [&](auto&& next_frame) {
+      while (const auto* frame = next_frame()) {
+        const auto t0 = std::chrono::steady_clock::now();
+        enc.encode(*frame);
+        enc_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (!enc.error().empty()) {
+          err = enc.error();
+          return false;
+        }
+        drain();
+      }
+      return true;
+    };
+    bool ok;
+    if (decoder) {
+      long long left = max_frames;
+      ok = encode_all([&]() -> const DeviceFrame* {
+        if (left == 0) return nullptr;
+        if (left > 0) left--;
+        return decoder->next();
+      });
+      if (ok && !(err = decoder->error()).empty()) ok = false;
+    } else {
+      ok = encode_all([&] { return ahead->next(); });
+    }
+    if (!ok) {
+      fprintf(stderr, "error: %s\n", err.c_str());
+      return 1;
+    }
+    for (bool more = true; more;) {
+      const auto t0 = std::chrono::steady_clock::now();
+      more = enc.flush();
+      enc_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      drain();
+    }
+    if (!enc.error().empty()) {
+      fprintf(stderr, "error: %s\n", enc.error().c_str());
+      return 1;
+    }
   }
   ivf.close();
   if (recon) fclose(recon);
   if (trace) fclose(trace);
+  const int frames = totals.frames, inter_frames = totals.inter_frames;
   if (frames == 0) {
     fprintf(stderr, "error: no frames read\n");
     return 1;
@@ -284,15 +633,15 @@ int main(int argc, char** argv) {
     const double all = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
     fprintf(stderr, "timing: inter frames %d  pixel %.3f ms  entropy %.3f ms  | key frames %d  %.2f ms  | "
                     "wall %.3f s (%.1f fps with file io)\n",
-            inter_frames, inter_frames ? ms_pixel / inter_frames : 0.0,
-            inter_frames ? ms_entropy / inter_frames : 0.0, frames - inter_frames,
-            frames > inter_frames ? ms_key / (frames - inter_frames) : 0.0, all, frames / all);
+            inter_frames, inter_frames ? totals.ms_pixel / inter_frames : 0.0,
+            inter_frames ? totals.ms_entropy / inter_frames : 0.0, frames - inter_frames,
+            frames > inter_frames ? totals.ms_key / (frames - inter_frames) : 0.0, all, frames / all);
   }
   // The result goes where the stream does not.
   fprintf(out == "-" ? stderr : stdout,
           "frames %d  bytes %zu  kbps %.1f  psnr_y %.3f  psnr_u %.3f  psnr_v %.3f  enc_fps %.2f\n",
-          frames, total_bytes, total_bytes * 8.0 * fps / frames / 1000.0, psnr[0] / frames,
-         psnr[1] / frames, psnr[2] / frames, frames / enc_seconds);
+          frames, totals.bytes, totals.bytes * 8.0 * fps / frames / 1000.0, totals.psnr[0] / frames,
+          totals.psnr[1] / frames, totals.psnr[2] / frames, frames / enc_seconds);
   // Before the process winds down: the result has been seen to get lost there.
   fflush(stdout);
   return 0;

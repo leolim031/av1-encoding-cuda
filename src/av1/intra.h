@@ -45,19 +45,20 @@ AV1C_HD void intra_edges(const uint8_t* plane, int stride, int x, int y, int w, 
 
 AV1C_HD const uint8_t* sm_weights(int log2) {
   switch (log2) {
-    case 2: return spec::Sm_Weights_Tx_4x4;
-    case 3: return spec::Sm_Weights_Tx_8x8;
-    case 4: return spec::Sm_Weights_Tx_16x16;
-    case 5: return spec::Sm_Weights_Tx_32x32;
-    default: return spec::Sm_Weights_Tx_64x64;
+    case 2: return spec::hd::Sm_Weights_Tx_4x4();
+    case 3: return spec::hd::Sm_Weights_Tx_8x8();
+    case 4: return spec::hd::Sm_Weights_Tx_16x16();
+    case 5: return spec::hd::Sm_Weights_Tx_32x32();
+    default: return spec::hd::Sm_Weights_Tx_64x64();
   }
 }
 
-// Writes the w x h prediction for the given mode into dst.
+// Writes rows i0 to i1 - 1 and columns j0 to j1 - 1 of the w x h prediction
+// for the given mode; dst is where sample (i0, j0) goes.
 // angle_delta is AngleDeltaY / AngleDeltaUV (-3..3), used by directional modes.
-AV1C_HD void intra_predict(int mode, int angle_delta, int log2w, int log2h, int have_left,
-                           int have_above, const uint8_t* above, const uint8_t* left,
-                           uint8_t* dst, int dst_stride) {
+AV1C_HD void intra_predict_rect(int mode, int angle_delta, int log2w, int log2h, int have_left,
+                                int have_above, const uint8_t* above, const uint8_t* left, int i0,
+                                int i1, int j0, int j1, uint8_t* dst, int dst_stride) {
   const int w = 1 << log2w, h = 1 << log2h;
   if (mode == DC_PRED) {
     int v;
@@ -77,14 +78,14 @@ AV1C_HD void intra_predict(int mode, int angle_delta, int log2w, int log2h, int 
     } else {
       v = 128;
     }
-    for (int i = 0; i < h; i++)
-      for (int j = 0; j < w; j++) dst[i * dst_stride + j] = (uint8_t)v;
+    for (int i = i0; i < i1; i++)
+      for (int j = j0; j < j1; j++) dst[(i - i0) * dst_stride + j - j0] = (uint8_t)v;
     return;
   }
   if (mode == PAETH_PRED) {
     const int tl = above[-1];
-    for (int i = 0; i < h; i++) {
-      for (int j = 0; j < w; j++) {
+    for (int i = i0; i < i1; i++) {
+      for (int j = j0; j < j1; j++) {
         const int base = above[j] + left[i] - tl;
         const int p_left = av1c_abs(base - left[i]);
         const int p_top = av1c_abs(base - above[j]);
@@ -93,7 +94,7 @@ AV1C_HD void intra_predict(int mode, int angle_delta, int log2w, int log2h, int 
         if (p_left <= p_top && p_left <= p_tl) v = left[i];
         else if (p_top <= p_tl) v = above[j];
         else v = tl;
-        dst[i * dst_stride + j] = (uint8_t)v;
+        dst[(i - i0) * dst_stride + j - j0] = (uint8_t)v;
       }
     }
     return;
@@ -101,28 +102,28 @@ AV1C_HD void intra_predict(int mode, int angle_delta, int log2w, int log2h, int 
   if (mode == SMOOTH_PRED) {
     const uint8_t* wx = sm_weights(log2w);
     const uint8_t* wy = sm_weights(log2h);
-    for (int i = 0; i < h; i++) {
-      for (int j = 0; j < w; j++) {
+    for (int i = i0; i < i1; i++) {
+      for (int j = j0; j < j1; j++) {
         const int s = wy[i] * above[j] + (256 - wy[i]) * left[h - 1] + wx[j] * left[i] +
                       (256 - wx[j]) * above[w - 1];
-        dst[i * dst_stride + j] = (uint8_t)av1c_round2(s, 9);
+        dst[(i - i0) * dst_stride + j - j0] = (uint8_t)av1c_round2(s, 9);
       }
     }
     return;
   }
   if (mode == SMOOTH_V_PRED) {
     const uint8_t* wy = sm_weights(log2h);
-    for (int i = 0; i < h; i++)
-      for (int j = 0; j < w; j++)
-        dst[i * dst_stride + j] =
+    for (int i = i0; i < i1; i++)
+      for (int j = j0; j < j1; j++)
+        dst[(i - i0) * dst_stride + j - j0] =
             (uint8_t)av1c_round2(wy[i] * above[j] + (256 - wy[i]) * left[h - 1], 8);
     return;
   }
   if (mode == SMOOTH_H_PRED) {
     const uint8_t* wx = sm_weights(log2w);
-    for (int i = 0; i < h; i++)
-      for (int j = 0; j < w; j++)
-        dst[i * dst_stride + j] =
+    for (int i = i0; i < i1; i++)
+      for (int j = j0; j < j1; j++)
+        dst[(i - i0) * dst_stride + j - j0] =
             (uint8_t)av1c_round2(wx[j] * left[i] + (256 - wx[j]) * above[w - 1], 8);
     return;
   }
@@ -131,30 +132,30 @@ AV1C_HD void intra_predict(int mode, int angle_delta, int log2w, int log2h, int 
   static const uint8_t mode_to_angle[9] = {0, 90, 180, 45, 135, 113, 157, 203, 67};
   const int p_angle = mode_to_angle[mode] + angle_delta * ANGLE_STEP;
   if (p_angle == 90) {
-    for (int i = 0; i < h; i++)
-      for (int j = 0; j < w; j++) dst[i * dst_stride + j] = above[j];
+    for (int i = i0; i < i1; i++)
+      for (int j = j0; j < j1; j++) dst[(i - i0) * dst_stride + j - j0] = above[j];
   } else if (p_angle == 180) {
-    for (int i = 0; i < h; i++)
-      for (int j = 0; j < w; j++) dst[i * dst_stride + j] = left[i];
+    for (int i = i0; i < i1; i++)
+      for (int j = j0; j < j1; j++) dst[(i - i0) * dst_stride + j - j0] = left[i];
   } else if (p_angle < 90) {
-    const int dx = spec::Dr_Intra_Derivative[p_angle];
+    const int dx = spec::hd::Dr_Intra_Derivative()[p_angle];
     const int max_base_x = w + h - 1;
-    for (int i = 0; i < h; i++) {
+    for (int i = i0; i < i1; i++) {
       const int idx = (i + 1) * dx;
       const int shift = (idx >> 1) & 0x1F;
-      for (int j = 0; j < w; j++) {
+      for (int j = j0; j < j1; j++) {
         const int base = (idx >> 6) + j;
-        dst[i * dst_stride + j] =
+        dst[(i - i0) * dst_stride + j - j0] =
             base < max_base_x
                 ? (uint8_t)av1c_round2(above[base] * (32 - shift) + above[base + 1] * shift, 5)
                 : above[max_base_x];
       }
     }
   } else if (p_angle < 180) {
-    const int dx = spec::Dr_Intra_Derivative[180 - p_angle];
-    const int dy = spec::Dr_Intra_Derivative[p_angle - 90];
-    for (int i = 0; i < h; i++) {
-      for (int j = 0; j < w; j++) {
+    const int dx = spec::hd::Dr_Intra_Derivative()[180 - p_angle];
+    const int dy = spec::hd::Dr_Intra_Derivative()[p_angle - 90];
+    for (int i = i0; i < i1; i++) {
+      for (int j = j0; j < j1; j++) {
         int idx = (j << 6) - (i + 1) * dx;
         int base = idx >> 6;
         int v;
@@ -167,21 +168,29 @@ AV1C_HD void intra_predict(int mode, int angle_delta, int log2w, int log2h, int 
           const int shift = (idx >> 1) & 0x1F;
           v = av1c_round2(left[base] * (32 - shift) + left[base + 1] * shift, 5);
         }
-        dst[i * dst_stride + j] = (uint8_t)v;
+        dst[(i - i0) * dst_stride + j - j0] = (uint8_t)v;
       }
     }
   } else {
-    const int dy = spec::Dr_Intra_Derivative[270 - p_angle];
-    for (int j = 0; j < w; j++) {
+    const int dy = spec::hd::Dr_Intra_Derivative()[270 - p_angle];
+    for (int j = j0; j < j1; j++) {
       const int idx = (j + 1) * dy;
       const int shift = (idx >> 1) & 0x1F;
-      for (int i = 0; i < h; i++) {
+      for (int i = i0; i < i1; i++) {
         const int base = (idx >> 6) + i;
-        dst[i * dst_stride + j] =
+        dst[(i - i0) * dst_stride + j - j0] =
             (uint8_t)av1c_round2(left[base] * (32 - shift) + left[base + 1] * shift, 5);
       }
     }
   }
+}
+
+// Writes the whole w x h prediction for the given mode into dst.
+AV1C_HD void intra_predict(int mode, int angle_delta, int log2w, int log2h, int have_left,
+                           int have_above, const uint8_t* above, const uint8_t* left,
+                           uint8_t* dst, int dst_stride) {
+  intra_predict_rect(mode, angle_delta, log2w, log2h, have_left, have_above, above, left, 0,
+                     1 << log2h, 0, 1 << log2w, dst, dst_stride);
 }
 
 }  // namespace av1c

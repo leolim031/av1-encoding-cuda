@@ -33,8 +33,15 @@ void init_inter_ctx(InterCtx& c, const InterParams& p, const InterGeometry& g, c
   c.dc_q = p.dc_q;
   c.ac_q = p.ac_q;
   c.round_q8 = p.round_q8;
+  c.round_hi_q8 = p.round_hi_q8;
+  c.rdz_lambda = (int64_t)((double)p.rd_zero * p.ac_q * p.ac_q / 2 + 0.5);
   c.lambda_q4 = (int)(p.lambda * 16 + 0.5f);
   c.rd_lambda = (int64_t)((double)p.tx_lambda * p.ac_q * p.ac_q / 2 + 0.5);
+  c.rd_decide = p.rd_decide;
+  c.mode_lambda = (int64_t)((double)p.mode_lambda * p.ac_q * p.ac_q / 2 + 0.5);
+  c.mode_bit = (int)(c.mode_lambda >> 4);  // two half bits, in units of 32 squared coefficient units
+  c.mode_block_bits = p.mode_block_bits;
+  c.comp_bias_bits_q4 = (int)(p.comp_bias * 16 + 0.5f);
   c.min_block_log2 = p.min_block_log2;
   c.max_block_log2 = p.max_block_log2;
   c.tx_select = p.tx_select;
@@ -60,6 +67,43 @@ void init_inter_ctx(InterCtx& c, const InterParams& p, const InterGeometry& g, c
     c.stride[pl] = layout.p[pl].stride;
     c.vis_w[pl] = layout.p[pl].width;
     c.vis_h[pl] = layout.p[pl].height;
+  }
+  // CDEF
+  c.cdef_on = p.cdef.filters();
+  c.cdef_damping = p.cdef.damping;
+  c.cdef_bits = p.cdef.bits;
+  memcpy(c.cdef_str, p.cdef.str, sizeof(c.cdef_str));
+  c.intra = p.intra;
+  c.intra_force = p.intra_force;
+  c.intra_rounds = p.intra_rounds;
+  c.intra_waves = av1c_clamp(p.intra_waves, 1, (int)IK_INTRA_WAVES);
+  c.intra_max_bl = p.intra_max_bl;
+  c.intra_bias = p.intra_bias;
+  c.intra_gate_q4 = (int)(p.intra_gate * 16 + 0.5f);
+  c.intra_min_sad = (int)(p.intra_min * p.ac_q * 8 + 0.5f);
+  c.intra_lambda = (int64_t)((double)p.intra_lambda * p.ac_q * p.ac_q / 2 + 0.5);
+  c.tile_w8 = p.tile_w8 > 0 ? p.tile_w8 : 1 << 20;
+  c.tile_h8 = p.tile_h8 > 0 ? p.tile_h8 : 1 << 20;
+  // refs
+  c.refs = p.refs;
+  c.ref2_scale = p.ref2_scale;
+  c.ref2_den = av1c_max(p.ref2_den, 1);
+  c.comp = p.refs > 1 && p.comp;
+  c.search2 = p.refs > 1 && p.search2 && !p.fuzz_seed;
+  c.comp_share = av1c_max(p.comp_share, 0);
+  c.comp_bias_q4 = (int)(p.comp_bias * p.lambda * 16 + 0.5f);
+  c.ref2_bias_q4 = (int)(p.ref2_bias * p.lambda * 16 + 0.5f);
+}
+
+void fill_sbq(const InterParams& p, std::vector<int32_t>& table) {
+  const size_t n = (size_t)((p.mi_cols + 15) >> 4) * ((p.mi_rows + 15) >> 4);
+  table.resize(n * 3);
+  const int64_t frame = (int64_t)p.ac_q * p.ac_q;
+  for (size_t i = 0; i < n; i++) {
+    const int64_t ac = ac_q(p.sb_q[i]);
+    table[i * 3] = dc_q(p.sb_q[i]);
+    table[i * 3 + 1] = (int32_t)ac;
+    table[i * 3 + 2] = (int32_t)((256 * ac * ac + frame / 2) / frame);
   }
 }
 
@@ -110,28 +154,94 @@ void fuzz_block(const InterParams& p, InterData& d, int ux, int uy, int k) {
       mvc = pick(b, 2000);
       break;
   }
+  // Intra blocks in inter frames: about a quarter of the blocks ask to be one.
+  int intra = 0;
+  if (p.intra && ik_hash(h, 3) % 4 == 0)
+    intra = ik_intra_pack(ik_intra_mode((int)(ik_hash(h, 4) % IK_INTRA_MODES)), DC_PRED);
   const int n = 1 << k;
+  // Which reference: the first, the second, or with compound blocks the
+  // mean of both, whose second vector is chosen like the first.
+  const bool comp = p.refs > 1 && p.comp;
+  const int ri = comp ? (int)(ik_hash(h, 5) % 3) : (int)(ik_hash(h, 3) & 1);
+  int mv2r = 0, mv2c = 0;
+  if (ri == 2) {
+    const uint32_t a2 = ik_hash(h, 6), b2 = ik_hash(h, 7);
+    switch ((h >> 12) % 8) {
+      case 0:
+        break;
+      case 1:
+      case 2:
+        if (ux > 0) {
+          mv2r = d.mv2[((size_t)uy * d.w8 + ux - 1) * 2];
+          mv2c = d.mv2[((size_t)uy * d.w8 + ux - 1) * 2 + 1];
+        }
+        break;
+      case 3:
+        if (uy > 0) {
+          mv2r = d.mv2[((size_t)(uy - 1) * d.w8 + ux) * 2];
+          mv2c = d.mv2[((size_t)(uy - 1) * d.w8 + ux) * 2 + 1];
+        }
+        break;
+      case 4:
+      case 5:
+        mv2r = pick(a2, 32);
+        mv2c = pick(b2, 32);
+        break;
+      case 6:
+        mv2r = pick(a2, 256);
+        mv2c = pick(b2, 256);
+        break;
+      default:
+        mv2r = pick(a2, 2000);
+        mv2c = pick(b2, 2000);
+        break;
+    }
+  }
   for (int y = uy; y < av1c_min(uy + n, d.h8); y++)
     for (int x = ux; x < av1c_min(ux + n, d.w8); x++) {
       const size_t u = (size_t)y * d.w8 + x;
       d.blk[u] = (uint8_t)(3 + k);
       d.mv[u * 2] = (int16_t)mvr;
       d.mv[u * 2 + 1] = (int16_t)mvc;
+      d.intra[u] = (uint8_t)intra;
+      if (p.refs > 1) d.ref[u] = (uint8_t)ri;
+      d.mv2[u * 2] = (int16_t)mv2r;
+      d.mv2[u * 2 + 1] = (int16_t)mv2c;
     }
 }
 
 // Runs the elements of a step on CPU threads, one row of the grid at a time.
 struct CpuRun {
   const InterCtx& c;
+  ThreadPool* pool;
   int threads;
   template <class Step>
   void operator()(Step step, int w, int h) {
-    parallel_for(h, threads, [&](int y) {
+    parallel_for(pool, h, threads, [&](int y) {
       for (int x = 0; x < w; x++) step(c, x, y);
     });
   }
-  void copy(void* dst, const void* src, size_t bytes) { memcpy(dst, src, bytes); }
+  // The reference: a part after the other, each over the whole frame.
+  template <class... Part>
+  void group(int, int, int, const Part&... part) {
+    ((*this)(part.step, part.w, part.h), ...);
+  }
   void phase(int) {}
+  // Intra blocks in inter frames: see ik_intra_frame. The waves run cell by
+  // cell, so that a cell without any costs nothing.
+  void enter(int) {}
+  template <class Part>
+  void cell(const Part& p, int cx, int cy, int wave) {
+    for (int y = cy * p.eh; y < av1c_min((cy + 1) * p.eh, p.h); y++)
+      for (int x = cx * p.ew; x < av1c_min((cx + 1) * p.ew, p.w); x++) p.step(c, x, y, wave);
+  }
+  template <class... Part>
+  void waves(int, int cx, int cy, const uint8_t* count, int, const Part&... part) {
+    parallel_for(pool, cy, threads, [&](int y) {
+      for (int x = 0; x < cx; x++)
+        for (int wave = 1; wave <= count[(size_t)y * cx + x]; wave++) (cell(part, x, y, wave), ...);
+    });
+  }
 };
 
 class InterCpu : public InterStage { public:
@@ -140,11 +250,17 @@ class InterCpu : public InterStage { public:
     for (int k = 1; k < geo_.nlev; k++) {
       cur_[k].resize((size_t)geo_.w[k] * geo_.h[k]);
       ref_[k].resize((size_t)geo_.w[k] * geo_.h[k]);
+      ref2_[k].resize((size_t)geo_.w[k] * geo_.h[k]);
     }
-    for (int k = 0; k < geo_.nlev; k++) lvmv_[k].resize((size_t)geo_.nbx[k] * geo_.nby[k] * 2);
+    for (int k = 0; k < geo_.nlev; k++) {
+      lvmv_[k].resize((size_t)geo_.nbx[k] * geo_.nby[k] * 2);
+      lvmv2_[k].resize((size_t)geo_.nbx[k] * geo_.nby[k] * 2);
+    }
     for (int k = 0; k < 4; k++) nodes_[k].resize((size_t)geo_.mbx[k] * geo_.mby[k]);
     const size_t units = (size_t)geo_.nbx[0] * geo_.nby[0];
     for (auto& f : field_) f.resize(units * 2);
+    for (auto& f : field2_) f.resize(units * 2);
+    for (auto& f : fref_) f.resize(units);
     psad_.resize(units * IK_CANDS);
     lft_.resize(units);
     txcost_.resize(units * 4);
@@ -165,6 +281,17 @@ class InterCpu : public InterStage { public:
       qmv_.resize((size_t)geo_.nbx[top - 2] * geo_.nby[top - 2] * 2);
     }
     colsse_.resize((size_t)layout_.p[0].stride * geo_.nby[0]);
+    // CDEF
+    deblocked_.alloc(width, height);
+    cdef_skip_.resize(units);
+    cdef_sse_.resize(units * CDEF_MAX_SETS);
+    // Intra blocks in inter frames.
+    icand_.resize(units);
+    iwave_.resize(units);
+    inw_.resize((size_t)(layout_.p[0].stride >> 6) * (layout_.p[0].rows >> 6));
+    isad_.resize(units * 8);
+    ucost_.resize(units);
+    for (int pl = 0; pl < 3; pl++) ipred_[pl].resize((size_t)layout_.p[pl].stride * layout_.p[pl].rows);
   }
 
   const char* name() const override { return "cpu"; }
@@ -175,6 +302,10 @@ class InterCpu : public InterStage { public:
              Frame* recon) override {
     InterCtx c;
     init_inter_ctx(c, p, geo_, layout_);
+    if (p.sb_q) {
+      fill_sbq(p, sbq_);
+      c.sbq = sbq_.data();
+    }
     c.lv[0].cur = src.p[0].data.data();
     c.lv[0].ref = ref.p[0].data.data();
     for (int k = 0; k < geo_.nlev; k++) {
@@ -207,18 +338,45 @@ class InterCpu : public InterStage { public:
     c.blk = d.blk.data();
     c.tx = d.tx.data();
     c.mv = d.mv.data();
-    for (int i = 0; i < 2; i++) c.field[i] = field_[i].data();
+    for (int i = 0; i < 3; i++) c.field[i] = field_[i].data();
     c.sad = d.sad.data();
     c.psad = psad_.data();
     c.lft = lft_.data();
     c.txcost = txcost_.data();
     for (int n = 2; n < 7; n++) c.iscan[n] = scan_tables().inv + ScanTables::inv_offset(n);
+    // CDEF: the frame is built in a buffer of this stage and filtered into recon.
+    if (c.cdef_on)
+      for (int pl = 0; pl < 3; pl++) {
+        c.cdef[pl] = c.rec[pl];
+        c.rec[pl] = deblocked_.p[pl].data.data();
+      }
+    c.cdef_skip = cdef_skip_.data();
+    c.cdef_sse = cdef_sse_.data();
+    c.cdef_idx = d.cdef_idx.data();
+    c.imode = d.intra.data();
+    c.icand = icand_.data();
+    c.iwave = iwave_.data();
+    c.inw = inw_.data();
+    c.isad = isad_.data();
+    c.ucost = ucost_.data();
+    for (int pl = 0; pl < 3; pl++) c.ipred[pl] = ipred_[pl].data();
+    if (p.refs > 1) {  // refs
+      for (int pl = 0; pl < 3; pl++) c.ref2[pl] = p.ref2->p[pl].data.data();
+      c.refi = d.ref.data();
+      c.mv2 = d.mv2.data();
+      for (int i = 0; i < 3; i++) c.fref[i] = fref_[i].data();
+      for (int i = 0; i < 3; i++) c.field2[i] = field2_[i].data();
+      for (int k = 0; k < geo_.nlev; k++) {
+        c.lv2ref[k] = k ? ref2_[k].data() : c.ref2[0];
+        c.lv2mv[k] = lvmv2_[k].data();
+      }
+    }
 
     if (p.fuzz_seed) {
       fuzz_decisions(p, d);
       memset(d.sad.data(), 0, d.sad.size() * sizeof(uint32_t));
     }
-    CpuRun run{c, p.threads};
+    CpuRun run{c, p.pool, p.threads};
     ik_frame(c, p.share_passes, p.fuzz_seed == 0, run);
     uint64_t sad = 0;
     for (int uy = 0; uy < c.h8; uy++)
@@ -230,16 +388,26 @@ class InterCpu : public InterStage { public:
  private:
   InterGeometry geo_;
   Frame layout_;
-  std::vector<uint8_t> cur_[5], ref_[5];
-  std::vector<int16_t> lvmv_[5];
+  std::vector<uint8_t> cur_[5], ref_[5], ref2_[5];
+  std::vector<int16_t> lvmv_[5], lvmv2_[5];
   std::vector<IkNode> nodes_[4];
-  std::vector<int16_t> field_[2], qmv_;
+  std::vector<int16_t> field_[3], field2_[3], qmv_;
+  std::vector<uint8_t> fref_[3];  // refs
   std::vector<uint32_t> widecost_;
   std::vector<uint32_t> psad_;
   std::vector<uint8_t> lft_;
   std::vector<int64_t> txcost_;
   std::vector<int32_t> fw_[4], ftmp_[4], cw_[2], ctmp_[2], topcost_;
   std::vector<uint32_t> colsse_;
+  std::vector<int32_t> sbq_;
+  // CDEF
+  Frame deblocked_;  // the frame before the filter
+  std::vector<uint8_t> cdef_skip_;
+  std::vector<uint32_t> cdef_sse_;
+  // Intra blocks in inter frames.
+  std::vector<uint8_t> icand_, iwave_, inw_, ipred_[3];
+  std::vector<uint16_t> isad_;
+  std::vector<int64_t> ucost_;
 };
 
 }  // namespace

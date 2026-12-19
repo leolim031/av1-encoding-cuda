@@ -10,10 +10,17 @@
 // CDFs are stored inverted: icdf[i] = 32768 - cdf[i], icdf[N - 1] = 0, and
 // icdf[N] is the adaptation counter.
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#ifdef _MSC_VER
+#include <intrin.h>
+#define AV1C_EC_INLINE __forceinline
+#else
+#define AV1C_EC_INLINE inline __attribute__((always_inline))
+#endif
 
 namespace av1c {
 
@@ -23,9 +30,41 @@ class SymbolEncoder {
 
   void reset() {
     buf_.clear();
-    low_ = 0;
-    rng_ = 0x8000;
-    cnt_ = -9;
+    st_.low = 0;
+    st_.rng = 0x8000;
+    st_.cnt = -9;
+  }
+
+  // The state of the arithmetic coder. Code that writes many symbols in a
+  // row takes a copy with state(), passes it to the symbol functions below
+  // and hands it back with set_state(): as a local it stays in registers,
+  // which the members cannot, since the bytes the coder writes may alias them.
+  // Until it is handed back the other functions of the encoder must not be used.
+  struct State {
+    uint64_t low;
+    unsigned rng;
+    int cnt;
+  };
+  State state() const { return st_; }
+  void set_state(const State& st) { st_ = st; }
+  AV1C_EC_INLINE void symbol(State& st, int s, uint16_t* icdf, int n) {
+    if (dry_) {
+      dry_bits_ += cost_q8(icdf, s);
+      return;
+    }
+    if (trace_) trace_symbol(s, icdf, n);
+    if (probe_) probe_(probe_ctx_, s, icdf, n);
+    encode_cdf(st, s, icdf, n);
+    update_cdf(icdf, s, n);
+  }
+  AV1C_EC_INLINE void bit(State& st, int b) {
+    static const uint16_t half[3] = {16384, 0, 0};
+    if (dry_) {
+      dry_bits_ += 256;
+      return;
+    }
+    if (trace_) fprintf(trace_, "B %d 128\n", b);
+    encode_cdf(st, b, half, 2);
   }
 
   // Optional symbol trace, one line per symbol, comparable with the trace
@@ -39,25 +78,50 @@ class SymbolEncoder {
     probe_ctx_ = ctx;
   }
 
-  // Encodes symbol s of an N-symbol alphabet and adapts the CDF.
-  void symbol(int s, uint16_t* icdf, int n) {
+  // Counting mode: the symbol functions write nothing and leave the CDFs as
+  // they are, and add up what the symbols would cost instead, in 1/256 bit.
+  // For trying out a choice before it is coded.
+  void set_dry(bool on) { dry_ = on; }
+  uint64_t dry_bits() const { return dry_bits_; }
+  // Cost of symbol s with the given inverse CDF, in 1/256 bit.
+  static unsigned cost_q8(const uint16_t* icdf, int s) {
+    static const CostTable table;
+    return table.v[((s > 0 ? icdf[s - 1] : 32768u) - icdf[s]) >> 4];
+  }
+
+  // Encodes symbol s of an N-symbol alphabet and adapts the CDF. Inlined:
+  // n is a constant where it is called, which fixes the length of the
+  // adaptation loop.
+  AV1C_EC_INLINE void symbol(int s, uint16_t* icdf, int n) {
+    if (dry_) {
+      dry_bits_ += cost_q8(icdf, s);
+      return;
+    }
     if (trace_) trace_symbol(s, icdf, n);
     if (probe_) probe_(probe_ctx_, s, icdf, n);
-    encode_cdf(s, icdf, n);
+    encode_cdf(st_, s, icdf, n);
     update_cdf(icdf, s, n);
   }
 
   // Encodes with a CDF that is not adapted.
   void symbol_static(int s, const uint16_t* icdf, int n) {
+    if (dry_) {
+      dry_bits_ += cost_q8(icdf, s);
+      return;
+    }
     if (trace_) trace_symbol(s, icdf, n);
-    encode_cdf(s, icdf, n);
+    encode_cdf(st_, s, icdf, n);
   }
 
   // One equiprobable bit (the L(1) descriptor of the specification).
   void bit(int b) {
     static const uint16_t half[3] = {16384, 0, 0};
+    if (dry_) {
+      dry_bits_ += 256;
+      return;
+    }
     if (trace_) fprintf(trace_, "B %d 128\n", b);
-    encode_cdf(b, half, 2);
+    encode_cdf(st_, b, half, 2);
   }
 
   void literal(int value, int bits) {
@@ -66,8 +130,8 @@ class SymbolEncoder {
 
   // Terminates the stream and returns the bytes of the tile.
   const std::vector<uint8_t>& finish() {
-    uint64_t l = low_;
-    int c = cnt_;
+    uint64_t l = st_.low;
+    int c = st_.cnt;
     int s = 10;
     const uint64_t m = 0x3FFF;
     uint64_t e = ((l + m) & ~m) | (m + 1);
@@ -91,13 +155,26 @@ class SymbolEncoder {
   const std::vector<uint8_t>& bytes() const { return buf_; }
 
   // Bits written so far, rounded up (for rate estimates).
-  size_t bits_used() const { return buf_.size() * 8 + (size_t)(cnt_ + 10); }
+  size_t bits_used() const { return buf_.size() * 8 + (size_t)(st_.cnt + 10); }
 
  private:
-  static int msb(unsigned v) {
-    int n = 0;
-    while (v >>= 1) n++;
-    return n;
+  // -log2 of a probability in 1/2048, in 1/256 bit.
+  struct CostTable {
+    uint16_t v[2049];
+    CostTable() {
+      for (int i = 0; i <= 2048; i++)
+        v[i] = (uint16_t)(-std::log2((i < 2048 ? i + 0.5 : 2048.0) / 2048.0) * 256.0 + 0.5);
+    }
+  };
+  // Position of the highest set bit of v, which is not zero.
+  static AV1C_EC_INLINE int msb(unsigned v) {
+#ifdef _MSC_VER
+    unsigned long n;
+    _BitScanReverse(&n, v);
+    return (int)n;
+#else
+    return 31 - __builtin_clz(v);
+#endif
   }
 
   void propagate_carry(size_t offs) {
@@ -123,20 +200,20 @@ class SymbolEncoder {
     return low;
   }
 
-  void normalize(uint64_t low, unsigned rng) {
+  AV1C_EC_INLINE void normalize(State& st, uint64_t low, unsigned rng) {
     const int d = 15 ^ msb(rng);
-    int s = cnt_ + d;
+    int s = st.cnt + d;
     if (s >= 40) {
-      low = flush(low, cnt_, s);
+      low = flush(low, st.cnt, s);
       s = (s & 7) - 8;
     }
-    low_ = low << d;
-    rng_ = rng << d;
-    cnt_ = s;
+    st.low = low << d;
+    st.rng = rng << d;
+    st.cnt = s;
   }
 
-  void encode_cdf(int s, const uint16_t* icdf, int nsyms) {
-    const unsigned r = rng_;
+  AV1C_EC_INLINE void encode_cdf(State& st, int s, const uint16_t* icdf, int nsyms) {
+    const unsigned r = st.rng;
     const int N = nsyms - 1;
     const unsigned fl = icdf[s - (s > 0)];
     const unsigned fh = icdf[s];
@@ -145,18 +222,16 @@ class SymbolEncoder {
     const unsigned pv = r8 * (fh >> 6) >> 1;
     const unsigned rk = r - 4 * (unsigned)(N - s);
     const unsigned um = (s > 0 && fl < 32768) ? pu + 4 : rk;
-    normalize(low_ + (rk - um), um - pv);
+    normalize(st, st.low + (rk - um), um - pv);
   }
 
-  static void update_cdf(uint16_t* icdf, int val, int nsymbs) {
+  static AV1C_EC_INLINE void update_cdf(uint16_t* icdf, int val, int nsymbs) {
     const int count = icdf[nsymbs];
     const int rate = 3 + (count > 15) + (count > 31) + (nsymbs > 3 ? 2 : (nsymbs > 1 ? 1 : 0));
     for (int i = 0; i < nsymbs - 1; i++) {
-      if (i < val) {
-        icdf[i] += (uint16_t)((32768 - icdf[i]) >> rate);
-      } else {
-        icdf[i] -= (uint16_t)(icdf[i] >> rate);
-      }
+      const unsigned c = icdf[i];
+      const unsigned up = c + ((32768 - c) >> rate), down = c - (c >> rate);
+      icdf[i] = (uint16_t)(i < val ? up : down);
     }
     icdf[nsymbs] += (count < 32);
   }
@@ -168,9 +243,9 @@ class SymbolEncoder {
   }
 
   std::vector<uint8_t> buf_;
-  uint64_t low_;
-  unsigned rng_;
-  int cnt_;
+  State st_;
+  bool dry_ = false;
+  uint64_t dry_bits_ = 0;
   FILE* trace_ = nullptr;
   Probe probe_ = nullptr;
   void* probe_ctx_ = nullptr;
