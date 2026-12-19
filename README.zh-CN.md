@@ -17,7 +17,13 @@
 
 # av1cuda
 
-**让没有 AV1 硬件编码的 NVIDIA 显卡，也能用显卡把视频快速压成 AV1。**
+**显卡不支持 AV1 编码，就只能用 CPU 编？av1cuda 让任何一代支持 CUDA 的 NVIDIA 显卡，都能直接用显卡编 AV1。**
+
+<p align="center">
+  <img src="docs/images/card_zh.jpg" alt="问题：显卡不支持 AV1 编码，只能交给 CPU 编；解决：av1cuda 用显卡编 AV1，任何一代支持 CUDA 的 NVIDIA 显卡都行，1 分钟 1080p 视频 7 秒编完，557 组测试解码逐像素一致" width="100%">
+</p>
+
+## 解决什么问题
 
 <p align="center">
   <img src="docs/images/what-it-does.jpg" alt="一叠视频画面经过显卡的成千上万个计算核心，变成一个小得多的 AV1 文件" width="100%">
@@ -31,7 +37,7 @@
   <img src="docs/images/gpus_zh.jpg" alt="GTX 10 到 RTX 50 六代显卡：只有 RTX 40、50 自带 AV1 编码器，av1cuda 在全部六代上都能出 AV1" width="100%">
 </p>
 
-更早的显卡（RTX 30、20，GTX 16、10 等）想出 AV1，只能交给 CPU。**av1cuda 换了个办法：不用专用芯片，而是用显卡里成千上万个通用计算核心（CUDA）来编码**，所以只要是能跑 CUDA 的 NVIDIA 显卡都能用。
+更早的显卡（RTX 30、20，GTX 16、10 等）想出 AV1，只能交给 CPU。**av1cuda 换了个办法：不用专用芯片，而是用显卡里成千上万个通用计算核心（CUDA）来编码**，所以任何一代 NVIDIA 显卡，只要支持 CUDA 就能用（准确地说是 CUDA 12.8 支持的：计算能力 5.0 起，也就是 GTX 900 那一代到 RTX 50）。
 
 ## 和 SVT-AV1 有什么不同
 
@@ -47,13 +53,10 @@ SVT-AV1、libaom、rav1e 这些常用的 AV1 编码器都是软件编码器，**
 | SVT-AV1 等软件编码器 | **只能用 CPU** | 任何电脑，越多核越快 | 9 秒 / 62 秒（16 核 CPU，preset 10） |
 | **av1cuda** | **显卡的 CUDA 核心** | 能跑 CUDA 的 NVIDIA 显卡 | **7 秒 / 22 秒**（RTX 3090 Ti） |
 
-## 重点
+## 速度和文件大小
 
-- **给谁用**：有 NVIDIA 显卡、但不是 RTX 40/50，又想要 AV1 的人。
-- **在显卡上跑**：SVT-AV1 等 AV1 编码器只能用 CPU；av1cuda 用显卡编码，分辨率越高差别越明显。
 - **多快**（RTX 3090 Ti 上实测）：1080p 每秒 240 帧以上（编码稳定后 267–295 帧），1 分钟的视频约 7 秒编完，和显卡自带的 HEVC 硬件编码差不多快；4K 比只能用 CPU 的 SVT-AV1 preset 10 快约 2.7 倍，但文件比它大。
 - **文件多大**：默认档和 H.264（x264 medium）差不多大；`--preset max` 档小约 15%，和 HEVC 的 x265 medium 相当，但速度只有默认档的三分之一左右。
-- **画面对不对**：557 组测试里，每条码流用两个主流 AV1 解码器解出来都与编码器自己的结果逐像素相同。
 - **还差在哪**：同样画质，文件比 RTX 40/50 自带的 AV1 硬件编码大（默认档约大 35–65%，`max` 档约大 7–25%，按公开数据推算），也比 CPU 上慢档的 SVT-AV1 大。同一张卡自带的 HEVC 硬件编码一样快、文件还小一些，所以 av1cuda 是给一定要 AV1 的场合用的。只支持 8-bit；只在 Windows 和 RTX 3090 Ti 上测过，更老、更弱的显卡会慢一些。
 
 <picture>

@@ -17,7 +17,13 @@
 
 # av1cuda
 
-**Fast AV1 encoding on the graphics card, for NVIDIA cards that have no AV1 hardware encoder.**
+**No AV1 encoder on your graphics card, so AV1 has to run on the CPU? av1cuda lets any generation of NVIDIA card that runs CUDA encode AV1 on the GPU itself.**
+
+<p align="center">
+  <img src="docs/images/card.jpg" alt="Problem: the card has no AV1 encoder, so AV1 falls back to the CPU. Solution: av1cuda encodes AV1 on the GPU, on any NVIDIA generation that runs CUDA; one minute of 1080p in 7 seconds; 557 test streams decode pixel-exact" width="100%">
+</p>
+
+## The problem it solves
 
 <p align="center">
   <img src="docs/images/what-it-does.jpg" alt="A stack of video frames passes through the thousands of cores of a graphics card and comes out as a much smaller AV1 file" width="100%">
@@ -31,7 +37,7 @@ Encoding takes a lot of computing, which usually goes either to a dedicated chip
   <img src="docs/images/gpus.jpg" alt="Six generations of cards from GTX 10 to RTX 50: only RTX 40 and 50 have a built-in AV1 encoder, av1cuda makes AV1 on all six" width="100%">
 </p>
 
-On older cards (RTX 30 and 20, GTX 16 and 10, and the rest) AV1 has been a job for the CPU. **av1cuda does it differently: it leaves the dedicated chip alone and encodes on the thousands of general-purpose cores of the card (CUDA)**, so it works on any NVIDIA card that runs CUDA.
+On older cards (RTX 30 and 20, GTX 16 and 10, and the rest) AV1 has been a job for the CPU. **av1cuda does it differently: it leaves the dedicated chip alone and encodes on the thousands of general-purpose cores of the card (CUDA)**, so it works on any generation of NVIDIA card that runs CUDA (precisely, those CUDA 12.8 supports: compute capability 5.0 and up, the GTX 900 generation to RTX 50).
 
 ## How it differs from SVT-AV1
 
@@ -47,13 +53,10 @@ SVT-AV1, libaom and rav1e, the usual AV1 encoders, are software encoders that **
 | SVT-AV1 and other software encoders | **the CPU only** | any, faster with more cores | 9 s / 62 s (16-core CPU, preset 10) |
 | **av1cuda** | **the CUDA cores of the card** | any NVIDIA card that runs CUDA | **7 s / 22 s** (RTX 3090 Ti) |
 
-## In short
+## Speed and file size
 
-- **Who it is for**: anyone with an NVIDIA card other than RTX 40/50 who wants AV1.
-- **On the GPU**: SVT-AV1 and the other AV1 encoders run only on the CPU; av1cuda encodes on the graphics card, which matters more the higher the resolution.
 - **How fast** (measured on an RTX 3090 Ti): over 240 frames per second at 1080p (267–295 once it is running), so one minute of video takes about 7 seconds, about as fast as the card's own HEVC hardware encoder. At 4K it is about 2.7 times as fast as SVT-AV1 preset 10, which runs only on the CPU, though its files are larger.
 - **How small**: the default preset makes files about as large as H.264 (x264 medium). `--preset max` makes them about 15% smaller, on par with the HEVC encoder x265 medium, at about a third of the speed.
-- **Correct**: in all 557 test cases, two widely used AV1 decoders turn every stream back into exactly the pixels the encoder made.
 - **Where it falls short**: at the same quality, files are larger than those of the AV1 hardware encoder of RTX 40/50 (about 35–65% larger with the default preset, 7–25% with `max`, estimated from public data) and larger than those of the slower SVT-AV1 presets. The HEVC hardware encoder of the same card is as fast and makes somewhat smaller files, so av1cuda is for when the output has to be AV1. 8-bit only; tested only on Windows and an RTX 3090 Ti, and older or smaller cards will be slower.
 
 <picture>
