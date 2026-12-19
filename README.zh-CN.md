@@ -8,20 +8,22 @@
 
 <p align="center">
   <img alt="codec AV1" src="https://img.shields.io/badge/codec-AV1-2ea44f">
-  <img alt="CUDA 12" src="https://img.shields.io/badge/CUDA-12.x-76b900?logo=nvidia&logoColor=white">
+  <img alt="能跑 CUDA 的显卡都能用" src="https://img.shields.io/badge/runs%20on-any%20CUDA%20GPU-76b900?logo=nvidia&logoColor=white">
   <img alt="C++17" src="https://img.shields.io/badge/C%2B%2B-17-00599c?logo=cplusplus&logoColor=white">
   <img alt="一致性 89/89" src="https://img.shields.io/badge/conformance-89%2F89-2ea44f">
   <img alt="1080p 287 到 339 fps" src="https://img.shields.io/badge/1080p-287%E2%80%93339%20fps-1f6feb">
   <img alt="4K 109 到 120 fps" src="https://img.shields.io/badge/4K-109%E2%80%93120%20fps-1f6feb">
+  <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/license-MIT-97ca00"></a>
 </p>
 
 # av1cuda
 
-**给没有 AV1 硬件编码的 NVIDIA 显卡从头写的 AV1 视频编码器。**
+**用 CUDA 从头写的 AV1 视频编码器。只要是能跑 CUDA 的 NVIDIA 显卡就能用，有没有 AV1 硬件编码都行。**
 
-RTX 40、50 系显卡能用硬件编码 AV1，RTX 3090 Ti 不能：`av1_nvenc` 直接报 *Codec not supported*，软件编码器又会把所有 CPU 核心占满。`av1cuda` 把编码器里最重的部分放到 GPU 上：运动搜索、预测、变换、量化、重建和去块滤波都是 CUDA 内核，CPU 只负责写码流，每个 tile 一个线程。
+AV1 硬件编码只有 RTX 40、50 系显卡才有；更早的显卡上 `av1_nvenc` 直接报 *Codec not supported*，软件编码器又会把所有 CPU 核心占满。`av1cuda` 完全不用硬件编码器：运动搜索、预测、变换、量化、重建和去块滤波都是普通的 CUDA 内核，所以能跑 CUDA 的显卡都能用它编码 AV1，RTX 30、20 系，GTX 16、10 系等等都可以。CPU 只负责写码流，每个 tile 一个线程。
 
-- **快。** RTX 3090 Ti 上 1080p 287–339 fps，4K 109–120 fps。
+- **能跑 CUDA 就能用。** 不依赖 NVENC，也不绑定某一代显卡。内核能为 CUDA 12.8 支持的每一代显卡编译，从计算能力 5.0（GTX 900 那一代）到 12.0（RTX 50 系），构建时自动选本机显卡的那一种。
+- **快。** 在开发用的 RTX 3090 Ti 上，1080p 287–339 fps，4K 109–120 fps。
 - **对。** 89 组一致性测试的每条码流，用 `libdav1d` 和 `libaom` 解码都与编码器自己的重建逐像素相同。CPU 路径和 GPU 路径输出的码流逐位一致。
 - **能用。** 固定质量或平均码率，场景切换自动插关键帧，支持管道输入输出，一条命令把任意视频连同音频转成 AV1。
 - **还没做完。** 同画质下码率比同一张卡的 HEVC 硬件编码多约 40%。[数据](#结果)和[路线图](#现状与路线图)在下面。
@@ -78,7 +80,7 @@ crowd_run 第 120 帧，20 Mbit/s。这个片段是专门用来为难编码器�
 
 ## 快速上手
 
-需要 Windows、NVIDIA 显卡、CUDA Toolkit 12.x、带 C++ 的 Visual Studio 2022、Python 3；跑测试和转码脚本还要 PATH 里有 `ffmpeg`。
+需要 Windows、任意一张 CUDA Toolkit 支持的 NVIDIA 显卡、CUDA Toolkit 12.x、带 C++ 的 Visual Studio 2022、Python 3；跑测试和转码脚本还要 PATH 里有 `ffmpeg`。
 
 ```powershell
 git clone --recursive https://github.com/leolim031/av1-encoding-cuda.git
@@ -90,7 +92,9 @@ cmake -S . -B build\av1cuda -G Ninja -DCMAKE_BUILD_TYPE=Release "-DPython3_EXECU
 cmake --build build\av1cuda
 ```
 
-`scripts\env.ps1` 按默认安装目录找 Visual Studio 2022 Community 和 CUDA 12.8。装在别处时先设置 `AV1C_VCVARS` 或 `AV1C_CUDA`。CUDA 代码按计算能力 8.6（RTX 30 系）编译，换别的显卡要改 `CMakeLists.txt` 里的 `-arch=sm_86`。
+`scripts\env.ps1` 按默认安装目录找 Visual Studio 2022 Community 和 CUDA 12.8。装在别处时先设置 `AV1C_VCVARS` 或 `AV1C_CUDA`。
+
+内核按本机显卡的架构编译。要给别的显卡编译，或者编一个几代显卡通用的程序，在第一条 `cmake` 命令后面加上例如 `"-DCMAKE_CUDA_ARCHITECTURES=61;75;86"`。
 
 把任意视频转成 AV1 并保留音频：
 
@@ -174,7 +178,7 @@ python tests\bdsuite.py --refs hevc_nvenc_p,svt10  # 6 个片段的 BD-rate（�
 - [ ] ffmpeg 编码器插件、OBS
 - [ ] 10-bit 和其他色度格式（现在只支持 8-bit 4:2:0）
 
-只在一台机器上开发和测试过：Windows 11、RTX 3090 Ti、CUDA 12.8、MSVC 14.44。Linux 没有测试过。
+本页的数据都来自同一台机器：Windows 11、RTX 3090 Ti、CUDA 12.8、MSVC 14.44。其他显卡的速度随算力高低而变，欢迎反馈实测结果。Linux 没有测试过。
 
 ## 仓库结构
 
@@ -194,4 +198,6 @@ python tests\bdsuite.py --refs hevc_nvenc_p,svt10  # 6 个片段的 BD-rate（�
 - 表和变换来自 [AV1 Bitstream & Decoding Process Specification](https://github.com/AOMediaCodec/av1-spec)。
 - 测试片源来自 [Xiph.org Video Test Media](https://media.xiph.org/video/derf/)。
 
-项目本身的许可证还没有选定。
+## 许可证
+
+[MIT](LICENSE)。从 libaom 移植的熵编码算术部分沿用它的 BSD 2-Clause 条款，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

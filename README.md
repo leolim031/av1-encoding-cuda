@@ -8,20 +8,22 @@
 
 <p align="center">
   <img alt="codec AV1" src="https://img.shields.io/badge/codec-AV1-2ea44f">
-  <img alt="CUDA 12" src="https://img.shields.io/badge/CUDA-12.x-76b900?logo=nvidia&logoColor=white">
+  <img alt="runs on any CUDA GPU" src="https://img.shields.io/badge/runs%20on-any%20CUDA%20GPU-76b900?logo=nvidia&logoColor=white">
   <img alt="C++17" src="https://img.shields.io/badge/C%2B%2B-17-00599c?logo=cplusplus&logoColor=white">
   <img alt="conformance 89/89" src="https://img.shields.io/badge/conformance-89%2F89-2ea44f">
   <img alt="1080p 287 to 339 fps" src="https://img.shields.io/badge/1080p-287%E2%80%93339%20fps-1f6feb">
   <img alt="4K 109 to 120 fps" src="https://img.shields.io/badge/4K-109%E2%80%93120%20fps-1f6feb">
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-97ca00"></a>
 </p>
 
 # av1cuda
 
-**An AV1 video encoder written from scratch for NVIDIA cards that have no AV1 hardware encoder.**
+**An AV1 video encoder written from scratch in CUDA. It runs on any NVIDIA GPU that runs CUDA, with or without an AV1 hardware encoder.**
 
-RTX 40 and 50 cards encode AV1 in hardware. An RTX 3090 Ti cannot: `av1_nvenc` answers *Codec not supported*, and the software encoders keep every CPU core busy. `av1cuda` puts the heavy part of the encoder on the GPU instead. Motion search, prediction, transforms, quantisation, reconstruction and deblocking run as CUDA kernels, and the CPU only writes the bitstream, one thread per tile.
+Hardware AV1 encoding only exists on RTX 40 and 50 cards; on everything older, `av1_nvenc` answers *Codec not supported* and software encoders keep every CPU core busy. `av1cuda` does not use the hardware encoder at all. Motion search, prediction, transforms, quantisation, reconstruction and deblocking are ordinary CUDA kernels, so a card that runs CUDA can encode AV1 with it: RTX 30 and 20, GTX 16 and 10 series, and the rest. The CPU only writes the bitstream, one thread per tile.
 
-- **Fast.** 287–339 fps at 1080p and 109–120 fps at 4K on an RTX 3090 Ti.
+- **Any CUDA card.** Nothing depends on NVENC or on one GPU generation. The kernels compile for every GPU generation CUDA 12.8 supports, from compute capability 5.0 (the GTX 900 generation) to 12.0 (RTX 50 series), and the build picks the one in your machine.
+- **Fast.** 287–339 fps at 1080p and 109–120 fps at 4K on an RTX 3090 Ti, the card it was developed on.
 - **Correct.** Every stream of the 89 conformance cases decodes with both `libdav1d` and `libaom` to exactly the pixels the encoder reconstructed. The CPU and GPU paths produce identical bits.
 - **Usable.** Constant quality or average bitrate, scene-cut key frames, pipes in and out, and one command that turns any video into AV1 with its audio.
 - **Not finished.** At the same quality it still needs about 40% more bits than the HEVC hardware encoder of the same card. The [numbers](#results) and the [roadmap](#status-and-roadmap) are below.
@@ -78,7 +80,7 @@ Frame 120 of crowd_run at 20 Mbit/s, a clip built to be hard to compress. Click 
 
 ## Quick start
 
-You need Windows, an NVIDIA GPU, the CUDA Toolkit 12.x, Visual Studio 2022 with C++, Python 3 and, for the tests and the transcode script, `ffmpeg` on the PATH.
+You need Windows, any NVIDIA GPU that your CUDA Toolkit supports, the CUDA Toolkit 12.x, Visual Studio 2022 with C++, Python 3 and, for the tests and the transcode script, `ffmpeg` on the PATH.
 
 ```powershell
 git clone --recursive https://github.com/leolim031/av1-encoding-cuda.git
@@ -90,7 +92,9 @@ cmake -S . -B build\av1cuda -G Ninja -DCMAKE_BUILD_TYPE=Release "-DPython3_EXECU
 cmake --build build\av1cuda
 ```
 
-`scripts\env.ps1` looks for Visual Studio 2022 Community and CUDA 12.8 in their default folders. Set `AV1C_VCVARS` or `AV1C_CUDA` first if yours are somewhere else. The CUDA code is compiled for compute capability 8.6 (RTX 30 series); for another card change `-arch=sm_86` in `CMakeLists.txt`.
+`scripts\env.ps1` looks for Visual Studio 2022 Community and CUDA 12.8 in their default folders. Set `AV1C_VCVARS` or `AV1C_CUDA` first if yours are somewhere else.
+
+The kernels are compiled for the GPU in the machine. To build for another card, or one binary for several generations, add for example `"-DCMAKE_CUDA_ARCHITECTURES=61;75;86"` to the first `cmake` line.
 
 Turn any video into AV1 and keep its audio:
 
@@ -174,7 +178,7 @@ A conformance case passes when `libdav1d` and `libaom-av1`, both through ffmpeg,
 - [ ] ffmpeg encoder plugin, OBS
 - [ ] 10-bit and other chroma formats (now 8-bit 4:2:0 only)
 
-Developed and tested on one machine: Windows 11, RTX 3090 Ti, CUDA 12.8, MSVC 14.44. Linux is untested.
+All numbers on this page come from one machine: Windows 11, RTX 3090 Ti, CUDA 12.8, MSVC 14.44. Other cards will be faster or slower with their compute power; reports from them are welcome. Linux is untested.
 
 ## Repository
 
@@ -194,4 +198,6 @@ Developed and tested on one machine: Windows 11, RTX 3090 Ti, CUDA 12.8, MSVC 14
 - Tables and transforms come from the [AV1 Bitstream & Decoding Process Specification](https://github.com/AOMediaCodec/av1-spec).
 - Test clips are from the [Xiph.org Video Test Media](https://media.xiph.org/video/derf/) collection.
 
-A licence for the project itself has not been chosen yet.
+## License
+
+[MIT](LICENSE). The range coder arithmetic ported from libaom keeps its BSD 2-Clause terms, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

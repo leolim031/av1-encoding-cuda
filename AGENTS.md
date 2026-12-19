@@ -1,6 +1,6 @@
 # av1_encoder_cuda
 
-在没有 AV1 硬件编码的 RTX 3090 Ti 上，用 CUDA 加速 AV1 编码，速度和压缩效率向 RTX 40/50 的硬件 AV1 编码看齐。做法是从头写一个 GPU 原生编码器 `av1cuda`：运动搜索、预测、变换、量化、重建在 GPU 上，熵编码在 CPU 上按 tile 并行。
+用 CUDA 做 AV1 编码，面向所有能跑 CUDA 的 NVIDIA 显卡（不依赖 NVENC），速度和压缩效率向 RTX 40/50 的硬件 AV1 编码看齐。做法是从头写一个 GPU 原生编码器 `av1cuda`：运动搜索、预测、变换、量化、重建在 GPU 上，熵编码在 CPU 上按 tile 并行。开发机是没有 AV1 硬件编码的 RTX 3090 Ti。
 
 ## 本机环境
 
@@ -35,7 +35,9 @@
 
 ## 约定
 
-- 编译 CUDA 目标用 `-arch=sm_86`。
+- CUDA 目标按本机显卡的架构编译（`CMAKE_CUDA_ARCHITECTURES` 默认 `native`，本机是 8.6）；要支持别的显卡时在配置时指定，不在源码里写死架构。
+- 对外的说法是「能跑 CUDA 的 NVIDIA 显卡都能用」；实测数据只来自 RTX 3090 Ti，写数据时注明。
+- 许可证是 MIT（`LICENSE`）；移植自 libaom 的部分的声明在 `THIRD_PARTY_NOTICES.md`。
 - 码流正确性以 ffmpeg 里的 `libdav1d` 和 `libaom-av1` 两个解码器为准，两者输出都要与编码器自己的重建逐像素一致。
 - 码流常量和变换由 `tools/` 的脚本从 `third_party/av1-spec` 生成，不手写；libaom 只当参考解码器用（熵编码器的算术部分是它的移植，出处写在 `src/av1/entropy.h`）。
 - 帧间帧的像素阶段只写在 `src/enc/inter_kernels.h` 里，CPU 和 GPU 必须逐位一致。改了它：先用 `--gpu-check` 跑一段 1080p，再跑两套一致性测试。

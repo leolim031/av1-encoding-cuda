@@ -27,7 +27,12 @@ add_custom_command(
 add_custom_target(av1c_gen DEPENDS ${GEN_DIR}/av1c_spec_tables.h ${GEN_DIR}/av1c_txfm_gen.h)
 
 # The pixel stages of inter frames also run as CUDA kernels when a CUDA
-# compiler is available.
+# compiler is available. They are compiled for the GPU of this machine unless
+# CMAKE_CUDA_ARCHITECTURES names others, e.g. -DCMAKE_CUDA_ARCHITECTURES=61 or
+# "50;61;75;86;89;120" for a binary that runs on every generation.
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+  set(CMAKE_CUDA_ARCHITECTURES native)
+endif()
 include(CheckLanguage)
 check_language(CUDA)
 option(AV1C_CUDA "Build the CUDA pixel stages" ON)
@@ -46,8 +51,6 @@ add_library(av1c STATIC
   ${AV1C_CUDA_SOURCES})
 if(AV1C_CUDA_SOURCES)
   target_compile_definitions(av1c PUBLIC AV1C_CUDA)
-  set_source_files_properties(src/enc/inter_cuda.cu PROPERTIES COMPILE_OPTIONS "-arch=sm_86")
-  set_target_properties(av1c PROPERTIES CUDA_ARCHITECTURES OFF)
 endif()
 add_dependencies(av1c av1c_gen)
 target_include_directories(av1c PUBLIC ${GEN_DIR} ${CMAKE_SOURCE_DIR}/src)
