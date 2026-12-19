@@ -1,16 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 404" width="860" height="404" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 404" width="860" height="404" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans','PingFang SC','Microsoft YaHei','Noto Sans CJK SC',Helvetica,Arial,sans-serif">
 <title>Rate-distortion curves of av1cuda, hevc_nvenc and SVT-AV1 on two 1080p clips</title>
+<rect width="860" height="404" rx="6" fill="#ffffff"/>
 <text x="12.0" y="24.0" font-size="15" fill="#1f2328" text-anchor="start" font-weight="600">Quality against bitrate</text>
 <text x="12.0" y="44.0" font-size="12" fill="#59636e" text-anchor="start" font-weight="400">60 frames · PSNR of the luma plane in dB · higher and further left is better</text>
 <line x1="12.0" y1="68.0" x2="38.0" y2="68.0" stroke="#257de0" stroke-width="2"/>
 <circle cx="25.0" cy="68.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
 <text x="46.0" y="72.0" font-size="12" fill="#1f2328" text-anchor="start" font-weight="400">av1cuda</text>
-<line x1="118.9" y1="68.0" x2="144.9" y2="68.0" stroke="#f47230" stroke-width="2"/>
-<rect x="127.4" y="63.5" width="9" height="9" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
-<text x="152.9" y="72.0" font-size="12" fill="#1f2328" text-anchor="start" font-weight="400">hevc_nvenc p5, no B-frames</text>
-<line x1="353.1" y1="68.0" x2="379.1" y2="68.0" stroke="#00b894" stroke-width="2"/>
-<path d="M366.1,62.0 l6,6 l-6,6 l-6,-6 Z" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
-<text x="387.1" y="72.0" font-size="12" fill="#1f2328" text-anchor="start" font-weight="400">SVT-AV1 preset 10</text>
+<line x1="119.0" y1="68.0" x2="145.0" y2="68.0" stroke="#f47230" stroke-width="2"/>
+<rect x="127.5" y="63.5" width="9" height="9" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="153.0" y="72.0" font-size="12" fill="#1f2328" text-anchor="start" font-weight="400">hevc_nvenc p5, no B-frames</text>
+<line x1="353.8" y1="68.0" x2="379.8" y2="68.0" stroke="#00b894" stroke-width="2"/>
+<path d="M366.8,62.0 l6,6 l-6,6 l-6,-6 Z" fill="#00b894" stroke="#ffffff" stroke-width="2"/>
+<text x="387.8" y="72.0" font-size="12" fill="#1f2328" text-anchor="start" font-weight="400">SVT-AV1 preset 10</text>
 <text x="44.0" y="102.0" font-size="13" fill="#1f2328" text-anchor="start" font-weight="600">crowd_run 1080p50</text>
 <line x1="44.0" y1="340.1" x2="396.0" y2="340.1" stroke="#e7e7e7" stroke-width="1"/>
 <text x="36.0" y="344.1" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">26</text>

@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 404" width="860" height="404" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans','PingFang SC','Microsoft YaHei','Noto Sans CJK SC',Helvetica,Arial,sans-serif">
+<title>av1cuda、hevc_nvenc 和 SVT-AV1 在两个 1080p 片段上的码率与画质曲线</title>
+<rect width="860" height="404" rx="6" fill="#0d1117"/>
+<text x="12.0" y="24.0" font-size="15" fill="#f0f6fc" text-anchor="start" font-weight="600">画质与码率</text>
+<text x="12.0" y="44.0" font-size="12" fill="#9198a1" text-anchor="start" font-weight="400">60 帧 · 亮度 PSNR（dB）· 越靠左上越好</text>
+<line x1="12.0" y1="68.0" x2="38.0" y2="68.0" stroke="#338ced" stroke-width="2"/>
+<circle cx="25.0" cy="68.0" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<text x="46.0" y="72.0" font-size="12" fill="#f0f6fc" text-anchor="start" font-weight="400">av1cuda</text>
+<line x1="119.0" y1="68.0" x2="145.0" y2="68.0" stroke="#e76624" stroke-width="2"/>
+<rect x="127.5" y="63.5" width="9" height="9" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<text x="153.0" y="72.0" font-size="12" fill="#f0f6fc" text-anchor="start" font-weight="400">hevc_nvenc p5，无 B 帧</text>
+<line x1="322.6" y1="68.0" x2="348.6" y2="68.0" stroke="#00a888" stroke-width="2"/>
+<path d="M335.6,62.0 l6,6 l-6,6 l-6,-6 Z" fill="#00a888" stroke="#0d1117" stroke-width="2"/>
+<text x="356.6" y="72.0" font-size="12" fill="#f0f6fc" text-anchor="start" font-weight="400">SVT-AV1 preset 10</text>
+<text x="44.0" y="102.0" font-size="13" fill="#f0f6fc" text-anchor="start" font-weight="600">crowd_run 1080p50</text>
+<line x1="44.0" y1="340.1" x2="396.0" y2="340.1" stroke="#30363d" stroke-width="1"/>
+<text x="36.0" y="344.1" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">26</text>
+<line x1="44.0" y1="284.6" x2="396.0" y2="284.6" stroke="#30363d" stroke-width="1"/>
+<text x="36.0" y="288.6" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">30</text>
+<line x1="44.0" y1="229.1" x2="396.0" y2="229.1" stroke="#30363d" stroke-width="1"/>
+<text x="36.0" y="233.1" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">34</text>
+<line x1="44.0" y1="173.5" x2="396.0" y2="173.5" stroke="#30363d" stroke-width="1"/>
+<text x="36.0" y="177.5" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">38</text>
+<line x1="44.0" y1="118.0" x2="396.0" y2="118.0" stroke="#30363d" stroke-width="1"/>
+<text x="36.0" y="122.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">42</text>
+<line x1="72.9" y1="354.0" x2="72.9" y2="359.0" stroke="#474747" stroke-width="1"/>
+<text x="72.9" y="374.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">5</text>
+<line x1="135.1" y1="354.0" x2="135.1" y2="359.0" stroke="#474747" stroke-width="1"/>
+<text x="135.1" y="374.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">10</text>
+<line x1="197.4" y1="354.0" x2="197.4" y2="359.0" stroke="#474747" stroke-width="1"/>
+<text x="197.4" y="374.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">20</text>
+<line x1="279.8" y1="354.0" x2="279.8" y2="359.0" stroke="#474747" stroke-width="1"/>
+<text x="279.8" y="374.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">50</text>
+<line x1="342.0" y1="354.0" x2="342.0" y2="359.0" stroke="#474747" stroke-width="1"/>
+<text x="342.0" y="374.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">100</text>
+<line x1="44.0" y1="354.0" x2="396.0" y2="354.0" stroke="#474747" stroke-width="1"/>
+<text x="396.0" y="392.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">码率，Mbit/s（对数刻度）</text>
+<path d="M348.2,175.9 L312.4,198.7 L266.4,225.6 L214.0,254.5 L156.9,284.0 L93.9,312.4" fill="none" stroke="#00a888" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M348.2,169.9 l6,6 l-6,6 l-6,-6 Z" fill="#00a888" stroke="#0d1117" stroke-width="2"/>
+<path d="M312.4,192.7 l6,6 l-6,6 l-6,-6 Z" fill="#00a888" stroke="#0d1117" stroke-width="2"/>
+<path d="M266.4,219.6 l6,6 l-6,6 l-6,-6 Z" fill="#00a888" stroke="#0d1117" stroke-width="2"/>
+<path d="M214.0,248.5 l6,6 l-6,6 l-6,-6 Z" fill="#00a888" stroke="#0d1117" stroke-width="2"/>
+<path d="M156.9,278.0 l6,6 l-6,6 l-6,-6 Z" fill="#00a888" stroke="#0d1117" stroke-width="2"/>
+<path d="M93.9,306.4 l6,6 l-6,6 l-6,-6 Z" fill="#00a888" stroke="#0d1117" stroke-width="2"/>
+<path d="M375.9,133.8 L326.9,170.1 L274.5,204.1 L225.4,236.8 L177.5,267.7 L127.9,299.2" fill="none" stroke="#e76624" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="371.4" y="129.3" width="9" height="9" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<rect x="322.4" y="165.6" width="9" height="9" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<rect x="270.0" y="199.6" width="9" height="9" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<rect x="220.9" y="232.3" width="9" height="9" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<rect x="173.0" y="263.2" width="9" height="9" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<rect x="123.4" y="294.7" width="9" height="9" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<path d="M344.9,162.3 L299.1,192.4 L248.8,224.6 L193.7,259.5 L132.4,296.0 L64.1,331.6" fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="344.9" cy="162.3" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<circle cx="299.1" cy="192.4" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<circle cx="248.8" cy="224.6" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<circle cx="193.7" cy="259.5" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<circle cx="132.4" cy="296.0" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<circle cx="64.1" cy="331.6" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<text x="76.1" y="348.6" font-size="12" fill="#f0f6fc" text-anchor="start" font-weight="700">av1cuda</text>
+<text x="476.0" y="102.0" font-size="13" fill="#f0f6fc" text-anchor="start" font-weight="600">pedestrian_area 1080p25</text>
+<line x1="476.0" y1="335.8" x2="828.0" y2="335.8" stroke="#30363d" stroke-width="1"/>
+<text x="468.0" y="339.8" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">32</text>
+<line x1="476.0" y1="263.2" x2="828.0" y2="263.2" stroke="#30363d" stroke-width="1"/>
+<text x="468.0" y="267.2" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">36</text>
+<line x1="476.0" y1="190.6" x2="828.0" y2="190.6" stroke="#30363d" stroke-width="1"/>
+<text x="468.0" y="194.6" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">40</text>
+<line x1="476.0" y1="118.0" x2="828.0" y2="118.0" stroke="#30363d" stroke-width="1"/>
+<text x="468.0" y="122.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">44</text>
+<line x1="530.1" y1="354.0" x2="530.1" y2="359.0" stroke="#474747" stroke-width="1"/>
+<text x="530.1" y="374.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">1</text>
+<line x1="597.5" y1="354.0" x2="597.5" y2="359.0" stroke="#474747" stroke-width="1"/>
+<text x="597.5" y="374.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">2</text>
+<line x1="686.6" y1="354.0" x2="686.6" y2="359.0" stroke="#474747" stroke-width="1"/>
+<text x="686.6" y="374.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">5</text>
+<line x1="754.0" y1="354.0" x2="754.0" y2="359.0" stroke="#474747" stroke-width="1"/>
+<text x="754.0" y="374.0" font-size="11" fill="#9198a1" text-anchor="middle" font-weight="400">10</text>
+<line x1="476.0" y1="354.0" x2="828.0" y2="354.0" stroke="#474747" stroke-width="1"/>
+<text x="828.0" y="392.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">码率，Mbit/s（对数刻度）</text>
+<path d="M739.4,159.4 L687.9,172.8 L639.9,191.7 L593.0,215.3 L546.0,243.3 L497.7,273.0" fill="none" stroke="#00a888" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M739.4,153.4 l6,6 l-6,6 l-6,-6 Z" fill="#00a888" stroke="#0d1117" stroke-width="2"/>
+<path d="M687.9,166.8 l6,6 l-6,6 l-6,-6 Z" fill="#00a888" stroke="#0d1117" stroke-width="2"/>
+<path d="M639.9,185.7 l6,6 l-6,6 l-6,-6 Z" fill="#00a888" stroke="#0d1117" stroke-width="2"/>
+<path d="M593.0,209.3 l6,6 l-6,6 l-6,-6 Z" fill="#00a888" stroke="#0d1117" stroke-width="2"/>
+<path d="M546.0,237.3 l6,6 l-6,6 l-6,-6 Z" fill="#00a888" stroke="#0d1117" stroke-width="2"/>
+<path d="M497.7,267.0 l6,6 l-6,6 l-6,-6 Z" fill="#00a888" stroke="#0d1117" stroke-width="2"/>
+<path d="M806.3,124.0 L726.6,148.3 L665.5,171.2 L615.5,197.2 L572.0,224.9 L531.3,256.5" fill="none" stroke="#e76624" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<rect x="801.8" y="119.5" width="9" height="9" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<rect x="722.1" y="143.8" width="9" height="9" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<rect x="661.0" y="166.7" width="9" height="9" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<rect x="611.0" y="192.7" width="9" height="9" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<rect x="567.5" y="220.4" width="9" height="9" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<rect x="526.8" y="252.0" width="9" height="9" fill="#e76624" stroke="#0d1117" stroke-width="2"/>
+<path d="M783.2,144.1 L723.7,160.3 L671.1,181.5 L617.3,210.9 L561.9,247.6 L506.9,290.3" fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="783.2" cy="144.1" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<circle cx="723.7" cy="160.3" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<circle cx="671.1" cy="181.5" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<circle cx="617.3" cy="210.9" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<circle cx="561.9" cy="247.6" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<circle cx="506.9" cy="290.3" r="5" fill="#338ced" stroke="#0d1117" stroke-width="2"/>
+<text x="518.9" y="307.3" font-size="12" fill="#f0f6fc" text-anchor="start" font-weight="700">av1cuda</text>
+</svg>

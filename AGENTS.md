@@ -30,7 +30,7 @@
 | `tests/` | `conformance.py`（码流一致性），`bdsuite.py`（6 个片段的同画质码率差），`bdrate.py`（单个片段的） |
 | `third_party/` | `av1-spec`（规范的 markdown 源，git 子模块）、`nv-codec-headers`（NVDEC 接口的两个头文件，来自 FFmpeg 的同名仓库，原样拷贝）、`libaom`（参考解码器，不进仓库，由 `build_libaom_trace.ps1` 克隆；`build/libaom/aomdec.exe` 带符号跟踪） |
 | `testdata/` | Xiph 片源：foreman_cif、bus_cif、pedestrian_area_1080p25、crowd_run_1080p50；不进仓库，由 `fetch_testdata.ps1` 下载 |
-| `README.md`、`README.zh-CN.md`、`docs/images/` | 英文和中文的项目介绍，以及它们用的图 |
+| `README.md`、`README.zh-CN.md`、`docs/images/` | 英文和中文的项目介绍，以及它们用的图：前半给普通读者（定位、重点、适合谁），技术细节在后半；`*.svg` 数据图由 `tools/readme_charts.py` 生成，`*.jpg` 插图和横幅由 Codex 生图（不带数字），`compare_crowd_run.png` 是真实编码的截取；图上有文字的都有中文版（文件名带 `zh`），中文 README 只用中文版 |
 | `build/`、`work/` | 构建输出；临时文件（都不进仓库） |
 
 ## 约定

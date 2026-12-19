@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 494" width="860" height="494" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans','PingFang SC','Microsoft YaHei','Noto Sans CJK SC',Helvetica,Arial,sans-serif">
+<title>How big the file is at the same picture quality</title>
+<rect width="860" height="494" rx="6" fill="#ffffff"/>
+<text x="12.0" y="24.0" font-size="15" fill="#1f2328" text-anchor="start" font-weight="600">How big the file is at the same picture quality</text>
+<text x="12.0" y="44.0" font-size="12" fill="#59636e" text-anchor="start" font-weight="400">Same VMAF, H.264 (x264 medium) = 100 · 4 HD clips · shorter is better</text>
+<text x="214.0" y="468.0" font-size="11" fill="#59636e" text-anchor="middle" font-weight="400">0</text>
+<line x1="338.9" y1="74.0" x2="338.9" y2="450.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="338.9" y="468.0" font-size="11" fill="#59636e" text-anchor="middle" font-weight="400">25</text>
+<line x1="463.7" y1="74.0" x2="463.7" y2="450.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="463.7" y="468.0" font-size="11" fill="#59636e" text-anchor="middle" font-weight="400">50</text>
+<line x1="588.6" y1="74.0" x2="588.6" y2="450.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="588.6" y="468.0" font-size="11" fill="#59636e" text-anchor="middle" font-weight="400">75</text>
+<line x1="713.5" y1="74.0" x2="713.5" y2="450.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="713.5" y="468.0" font-size="11" fill="#59636e" text-anchor="middle" font-weight="400">100</text>
+<text x="202.0" y="89.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">h264_nvenc p7</text>
+<text x="202.0" y="104.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">H.264 · hardware encoder</text>
+<path d="M214.0,83.0 h534.5 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-534.5 Z" fill="#f47230"/>
+<text x="760.5" y="97.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="400">108</text>
+<text x="202.0" y="131.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">x264 medium</text>
+<text x="202.0" y="146.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">H.264 · CPU</text>
+<path d="M214.0,125.0 h495.5 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-495.5 Z" fill="#8250df"/>
+<text x="721.5" y="139.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="400">100</text>
+<text x="202.0" y="173.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="700">av1cuda</text>
+<text x="202.0" y="188.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">AV1 · CUDA on the GPU</text>
+<path d="M214.0,167.0 h492.5 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-492.5 Z" fill="#257de0"/>
+<text x="718.5" y="181.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="700">99</text>
+<text x="202.0" y="215.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">hevc_nvenc p5</text>
+<text x="202.0" y="230.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">HEVC · hardware encoder</text>
+<path d="M214.0,209.0 h435.0 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-435.0 Z" fill="#f47230"/>
+<text x="661.0" y="223.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="400">88</text>
+<text x="202.0" y="257.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="700">av1cuda --preset max</text>
+<text x="202.0" y="272.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">AV1 · smallest files</text>
+<path d="M214.0,251.0 h420.0 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-420.0 Z" fill="#257de0"/>
+<text x="646.0" y="265.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="700">85</text>
+<text x="202.0" y="299.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">x265 medium</text>
+<text x="202.0" y="314.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">HEVC · CPU</text>
+<path d="M214.0,293.0 h410.8 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-410.8 Z" fill="#8250df"/>
+<text x="636.8" y="307.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="400">83</text>
+<text x="202.0" y="341.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">SVT-AV1 preset 10</text>
+<text x="202.0" y="356.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">AV1 · CPU</text>
+<path d="M214.0,335.0 h404.9 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-404.9 Z" fill="#00b894"/>
+<text x="630.9" y="349.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="400">82</text>
+<text x="202.0" y="383.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">SVT-AV1 preset 8</text>
+<text x="202.0" y="398.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">AV1 · CPU, slower</text>
+<path d="M214.0,377.0 h337.9 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-337.9 Z" fill="#00b894"/>
+<text x="563.9" y="391.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="400">68</text>
+<text x="202.0" y="425.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">RTX 40/50 AV1 hardware</text>
+<text x="202.0" y="440.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">estimate from public data</text>
+<path d="M214.0,419.0 h374.6 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-374.6 Z" fill="#8c959f" fill-opacity="0.25" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="600.6" y="433.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="400">≈ 68–76</text>
+<line x1="214.0" y1="74.0" x2="214.0" y2="450.0" stroke="#c2c2c2" stroke-width="1"/>
+</svg>
