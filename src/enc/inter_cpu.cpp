@@ -47,7 +47,7 @@ void init_inter_ctx(InterCtx& c, const InterParams& p, const InterGeometry& g, c
   c.min_block_log2 = p.min_block_log2;
   c.max_block_log2 = p.max_block_log2;
   c.tx_select = p.tx_select;
-  c.top_range = TOP_RANGE;
+  c.top_range = av1c_clamp(p.top_range, 1, TOP_RANGE_MAX);
   c.spread_passes = p.spread_passes;
   c.wide_range = g.nlev >= 3 ? av1c_clamp(p.wide_range, 0, WIDE_RANGE_MAX) : 0;
   for (int i = 0; i < 4; i++) c.lf[i] = lf_limits(p.lf_level[i]);
@@ -298,6 +298,7 @@ class InterCpu : public InterStage { public:
     for (auto& f : fref_) f.resize(units);
     psad_.resize(units * IK_CANDS);
     lft_.resize(units);
+    lfc_.resize(units);
     txcost_.resize(units * 4);
     const size_t luma = (size_t)layout_.p[0].stride * layout_.p[0].rows;
     const size_t chroma = (size_t)layout_.p[1].stride * layout_.p[1].rows;
@@ -309,7 +310,7 @@ class InterCpu : public InterStage { public:
       cw_[i].resize(chroma);
       ctmp_[i].resize(chroma);
     }
-    const int top = geo_.nlev - 1, W = 2 * TOP_RANGE + 1;
+    const int top = geo_.nlev - 1, W = 2 * TOP_RANGE_MAX + 1;
     topcost_.resize((size_t)geo_.nbx[top] * geo_.nby[top] * W * W);
     if (geo_.nlev >= 3) {
       widecost_.resize((size_t)geo_.nbx[top - 1] * geo_.nby[top - 1] * (2 * WIDE_RANGE_MAX + 1) * 5);
@@ -337,11 +338,22 @@ class InterCpu : public InterStage { public:
   bool needs_recon() const override { return true; }
 
   void finish(InterData&) override {}
+  void set_lf_levels(const int level[4]) override {
+    for (int i = 0; i < 4; i++) held_.lf[i] = lf_limits(level[i]);
+  }
   void resume(InterData& d, Frame* recon, bool) override {
     const InterCtx& c = held_;
     for (int pl = 0; pl < 3; pl++)
       if (c.rec[pl] != recon->p[pl].data.data())
         memcpy(c.rec[pl], recon->p[pl].data.data(), recon->p[pl].data.size());
+    const size_t units = (size_t)c.w8 * c.h8;
+    memcpy(c.lft, d.lf_tx.data(), units);
+    memcpy(c.lfc, d.lf_ctx.data(), units);
+    memcpy(c.cdef_skip, d.cdef_skip.data(), units);
+    if (c.mf_on) {
+      memcpy(c.mf_save_ref, d.mf_ref.data(), units);
+      memcpy(c.mf_save_mv, d.mf_mv.data(), units * 2 * sizeof(int16_t));
+    }
     CpuRun run{c, held_pool_, held_threads_};
     ik_frame_filters(c, run, true);
     if (c.lr_on)
@@ -391,6 +403,7 @@ class InterCpu : public InterStage { public:
     c.sad = d.sad.data();
     c.psad = psad_.data();
     c.lft = lft_.data();
+    c.lfc = lfc_.data();
     c.txcost = txcost_.data();
     for (int n = 2; n < 7; n++) c.iscan[n] = scan_tables().inv + ScanTables::inv_offset(n);
     // CDEF: the frame is built in a buffer of this stage and filtered into recon.
@@ -522,7 +535,7 @@ class InterCpu : public InterStage { public:
   std::vector<uint8_t> fref_[3];  // refs
   std::vector<uint32_t> widecost_;
   std::vector<uint32_t> psad_;
-  std::vector<uint8_t> lft_;
+  std::vector<uint8_t> lft_, lfc_;
   std::vector<int64_t> txcost_;
   std::vector<int32_t> fw_[4], ftmp_[4], cw_[2], ctmp_[2], topcost_;
   std::vector<uint32_t> colsse_;

@@ -61,11 +61,34 @@ static inline void av1c_transpose8_v(__m256i* m) {
 }
 
 static inline bool av1c_kind_v(int kind, int n) {
-  return n >= 3 && (kind == TX_1D_DCT || (kind == TX_1D_ADST && n <= 4));
+  return n >= 3 && (kind == TX_1D_DCT || ((kind == TX_1D_ADST || kind == TX_1D_FLIPADST) && n <= 4) ||
+                    (kind == TX_1D_IDTX && n <= 5));
 }
 
+// The identity transforms (the forward ones are the same).
+static inline void av1c_identity_v(__m256i* T, int n) {
+  const int N = 1 << n;
+  if (n == 4) {
+    const __m256i mul = _mm256_set1_epi32(11586), rnd = _mm256_set1_epi32(2048);
+    for (int i = 0; i < N; i++) T[i] = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(T[i], mul), rnd), 12);
+  } else {
+    for (int i = 0; i < N; i++) T[i] = _mm256_slli_epi32(T[i], n == 3 ? 1 : 2);
+  }
+}
+
+static inline void av1c_reverse_v(__m256i* T, int N) {
+  for (int i = 0; i < N / 2; i++) {
+    const __m256i t = T[i];
+    T[i] = T[N - 1 - i];
+    T[N - 1 - i] = t;
+  }
+}
+
+// (FLIPADST runs the ADST: the callers flip.)
 static inline void av1c_fwd_1d_v(__m256i* T, int n, int kind) {
-  if (kind == TX_1D_DCT) {
+  if (kind == TX_1D_IDTX) {
+    av1c_identity_v(T, n);
+  } else if (kind == TX_1D_DCT) {
     switch (n) {
       case 3: av1c_fdct8_v(T); break;
       case 4: av1c_fdct16_v(T); break;
@@ -80,7 +103,9 @@ static inline void av1c_fwd_1d_v(__m256i* T, int n, int kind) {
 }
 
 static inline void av1c_inv_1d_v(__m256i* T, int n, int kind, int r) {
-  if (kind == TX_1D_DCT) {
+  if (kind == TX_1D_IDTX) {
+    av1c_identity_v(T, n);
+  } else if (kind == TX_1D_DCT) {
     switch (n) {
       case 3: av1c_idct8_v(T, r); break;
       case 4: av1c_idct16_v(T, r); break;
@@ -113,7 +138,8 @@ inline bool av1c_fwd_txfm2d_avx2(const int16_t* resid, int32_t* coef, int32_t* t
   __m256i T[64];
   for (int j = 0; j < N; j += 8) {
     for (int i = 0; i < N; i++)
-      T[i] = _mm256_slli_epi32(_mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)(resid + i * N + j))), pre);
+      T[i] = _mm256_slli_epi32(
+          _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)(resid + (ckind == TX_1D_FLIPADST ? N - 1 - i : i) * N + j))), pre);
     av1c_fwd_1d_v(T, n, ckind);
     for (int i = 0; i < N; i++) _mm256_storeu_si256((__m256i*)(tmp + i * N + j), av1c_round2_v(T[i], mid));
   }
@@ -122,6 +148,7 @@ inline bool av1c_fwd_txfm2d_avx2(const int16_t* resid, int32_t* coef, int32_t* t
       for (int k = 0; k < 8; k++) T[j + k] = _mm256_loadu_si256((const __m256i*)(tmp + (i + k) * N + j));
       av1c_transpose8_v(T + j);
     }
+    if (rkind == TX_1D_FLIPADST) av1c_reverse_v(T, N);
     av1c_fwd_1d_v(T, n, rkind);
     for (int j = 0; j < tw; j += 8) {
       av1c_transpose8_v(T + j);
@@ -140,6 +167,8 @@ inline bool av1c_inv_txfm2d_add_avx2(const int32_t* dq, int32_t* tmp, int n, int
   const int N = 1 << n;
   const int tw = N > 32 ? 32 : N;
   const int row_shift = av1c_row_shift(n);
+  const bool flip_lr = rkind == TX_1D_FLIPADST;
+  const __m256i rev = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
   const __m256i lo = _mm256_set1_epi32(-(1 << 15)), hi = _mm256_set1_epi32((1 << 15) - 1);
   __m256i T[64];
   for (int i = 0; i < tw; i += 8) {
@@ -161,9 +190,94 @@ inline bool av1c_inv_txfm2d_add_avx2(const int32_t* dq, int32_t* tmp, int n, int
     for (int i = tw; i < N; i++) T[i] = _mm256_setzero_si256();
     av1c_inv_1d_v(T, n, ckind, 16);
     for (int i = 0; i < N; i++) {
-      uint8_t* p = dst + i * stride + j;
-      const __m256i v = _mm256_add_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)p)),
-                                         av1c_round2_v(T[i], 4));
+      // Flipped: the lines from the bottom, the columns from the right.
+      uint8_t* p = dst + (ckind == TX_1D_FLIPADST ? N - 1 - i : i) * stride + (flip_lr ? N - 8 - j : j);
+      __m256i t = av1c_round2_v(T[i], 4);
+      if (flip_lr) t = _mm256_permutevar8x32_epi32(t, rev);
+      const __m256i v = _mm256_add_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)p)), t);
+      const __m128i w = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+      _mm_storel_epi64((__m128i*)p, _mm_packus_epi16(w, w));
+    }
+  }
+  return true;
+}
+
+// av1c_fwd_txfm2d_rect with contiguous buffers (coefficients in rows of
+// min(width, 32), tmp in rows of the width), for sides of 8 samples and more.
+// What the row pass holds times 2896 fits in 32 bits (see above).
+inline bool av1c_fwd_txfm2d_rect_avx2(const int16_t* resid, int32_t* coef, int32_t* tmp, int wl, int hl,
+                                      int tx_type) {
+  const int ckind = tx_type_col(tx_type), rkind = tx_type_row(tx_type);
+  if (!av1c_kind_v(ckind, hl) || !av1c_kind_v(rkind, wl)) return false;
+  const int W = 1 << wl, H = 1 << hl;
+  const int tw = W > 32 ? 32 : W, th = H > 32 ? 32 : H;
+  const int sum = wl + hl;
+  const int mid = sum <= 5 ? 0 : (sum <= 7 ? 1 : (sum <= 9 ? 2 : 3));
+  const int post = sum <= 7 ? 0 : (sum <= 9 ? 1 : 2);
+  const __m256i scale = _mm256_set1_epi32(2896), half = _mm256_set1_epi32(1 << (11 + post));
+  __m256i T[64];
+  for (int j = 0; j < W; j += 8) {
+    for (int i = 0; i < H; i++)
+      T[i] = _mm256_slli_epi32(
+          _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)(resid + (ckind == TX_1D_FLIPADST ? H - 1 - i : i) * W + j))), 2);
+    av1c_fwd_1d_v(T, hl, ckind);
+    for (int i = 0; i < th; i++) _mm256_storeu_si256((__m256i*)(tmp + i * W + j), av1c_round2_v(T[i], mid));
+  }
+  for (int i = 0; i < th; i += 8) {
+    for (int j = 0; j < W; j += 8) {
+      for (int k = 0; k < 8; k++) T[j + k] = _mm256_loadu_si256((const __m256i*)(tmp + (i + k) * W + j));
+      av1c_transpose8_v(T + j);
+    }
+    if (rkind == TX_1D_FLIPADST) av1c_reverse_v(T, W);
+    av1c_fwd_1d_v(T, wl, rkind);
+    for (int j = 0; j < tw; j += 8) {
+      av1c_transpose8_v(T + j);
+      for (int k = 0; k < 8; k++)
+        _mm256_storeu_si256((__m256i*)(coef + (i + k) * tw + j),
+                            _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(T[j + k], scale), half), 12 + post));
+    }
+  }
+  return true;
+}
+
+// av1c_inv_txfm2d_add_rect with contiguous buffers, for the same sizes.
+inline bool av1c_inv_txfm2d_add_rect_avx2(const int32_t* dq, int32_t* tmp, int wl, int hl, int tx_type,
+                                          uint8_t* dst, int stride) {
+  const int ckind = tx_type_col(tx_type), rkind = tx_type_row(tx_type);
+  if (!av1c_kind_v(ckind, hl) || !av1c_kind_v(rkind, wl)) return false;
+  const int W = 1 << wl, H = 1 << hl;
+  const int tw = W > 32 ? 32 : W, th = H > 32 ? 32 : H;
+  const int row_shift = av1c_row_shift_rect(wl, hl);
+  const bool flip_lr = rkind == TX_1D_FLIPADST;
+  const __m256i rev = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+  const __m256i lo = _mm256_set1_epi32(-(1 << 15)), hi = _mm256_set1_epi32((1 << 15) - 1);
+  const __m256i scale = _mm256_set1_epi32(2896), half = _mm256_set1_epi32(1 << 11);
+  __m256i T[64];
+  for (int i = 0; i < th; i += 8) {
+    for (int j = 0; j < tw; j += 8) {
+      for (int k = 0; k < 8; k++)
+        T[j + k] = _mm256_srai_epi32(
+            _mm256_add_epi32(_mm256_mullo_epi32(_mm256_loadu_si256((const __m256i*)(dq + (i + k) * tw + j)), scale), half), 12);
+      av1c_transpose8_v(T + j);
+    }
+    for (int j = tw; j < W; j++) T[j] = _mm256_setzero_si256();
+    av1c_inv_1d_v(T, wl, rkind, 16);
+    for (int j = 0; j < W; j += 8) {
+      for (int k = 0; k < 8; k++)
+        T[j + k] = _mm256_min_epi32(_mm256_max_epi32(av1c_round2_v(T[j + k], row_shift), lo), hi);
+      av1c_transpose8_v(T + j);
+      for (int k = 0; k < 8; k++) _mm256_storeu_si256((__m256i*)(tmp + (i + k) * W + j), T[j + k]);
+    }
+  }
+  for (int j = 0; j < W; j += 8) {
+    for (int i = 0; i < th; i++) T[i] = _mm256_loadu_si256((const __m256i*)(tmp + i * W + j));
+    for (int i = th; i < H; i++) T[i] = _mm256_setzero_si256();
+    av1c_inv_1d_v(T, hl, ckind, 16);
+    for (int i = 0; i < H; i++) {
+      uint8_t* p = dst + (ckind == TX_1D_FLIPADST ? H - 1 - i : i) * stride + (flip_lr ? W - 8 - j : j);
+      __m256i t = av1c_round2_v(T[i], 4);
+      if (flip_lr) t = _mm256_permutevar8x32_epi32(t, rev);
+      const __m256i v = _mm256_add_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)p)), t);
       const __m128i w = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
       _mm_storel_epi64((__m128i*)p, _mm_packus_epi16(w, w));
     }

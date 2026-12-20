@@ -17,6 +17,7 @@
 #include "../av1/cdf.h"
 #include "../av1/entropy.h"
 #include "../av1/intra.h"
+#include "../av1/inter_avx2.h"
 #include "../av1/intra_avx2.h"
 #include "../av1/quant.h"
 #include "../av1/txfm.h"
@@ -103,8 +104,40 @@ float symbol_bits(const uint16_t* icdf, int s) {
 
 struct IntraChoice {
   int mode;
-  int angle;  // AngleDeltaY / AngleDeltaUV
+  int angle;   // AngleDeltaY / AngleDeltaUV
+  int fi = 0;  // luma with DC_PRED: 0, or filter_intra_mode + 1 (use_filter_intra)
 };
+
+// The mode that stands for a luma block where its transform type is concerned
+// (Filter_Intra_Mode_To_Intra_Dir for a block with use_filter_intra).
+static int intra_dir(const IntraChoice& m) {
+  static const uint8_t dir[5] = {DC_PRED, V_PRED, H_PRED, D157_PRED, DC_PRED};
+  return m.fi ? dir[m.fi - 1] : m.mode;
+}
+
+// The recursive intra prediction process (7.11.2.3) for a block of side
+// 1 << n: 4x2 samples at a time, each from the seven around its corner.
+static void filter_intra_predict(int fmode, int n, const uint8_t* above, const uint8_t* left, uint8_t* dst,
+                                 int stride) {
+  const int N = 1 << n;
+  for (int y0 = 0; y0 < N; y0 += 2)
+    for (int x0 = 0; x0 < N; x0 += 4) {
+      int p[7];
+      for (int i = 0; i < 5; i++) {
+        if (y0 == 0) p[i] = above[x0 + i - 1];
+        else if (x0 == 0 && i == 0) p[i] = left[y0 - 1];
+        else p[i] = dst[(y0 - 1) * stride + x0 + i - 1];
+      }
+      for (int i = 5; i < 7; i++) p[i] = x0 == 0 ? left[y0 + i - 5] : dst[(y0 + i - 5) * stride + x0 - 1];
+      for (int i1 = 0; i1 < 2; i1++)
+        for (int j1 = 0; j1 < 4; j1++) {
+          int pr = 0;
+          for (int i = 0; i < 7; i++) pr += spec::Intra_Filter_Taps[fmode][(i1 << 2) + j1][i] * p[i];
+          pr = pr >= 0 ? (pr + 8) >> 4 : -((-pr + 8) >> 4);
+          dst[(y0 + i1) * stride + x0 + j1] = (uint8_t)av1c_clamp(pr, 0, 255);
+        }
+    }
+}
 
 #if defined(__SSE2__) || defined(_M_X64)
 // The 8x8 case of satd_block.
@@ -254,16 +287,25 @@ struct TileEncoder {
   struct KeySnap {
     uint8_t y[64 * 64], u[32 * 32], v[32 * 32];
     uint8_t ctx[3][4][16];
-    uint8_t mi[3][16 * 16];
+    uint8_t mi[5][16 * 16];
     uint8_t decoded[3][18][18];
     bool cdef_pending, dq_pending;
     int cur_q;
     // Inter frames (ird): what else a block leaves for those after it.
-    uint8_t mi8[5][16 * 16];
+    uint8_t mi8[7][16 * 16];
     int16_t mv[2][16 * 16 * 2];
     uint32_t stamp[16 * 16];
+    // inter_rd: what the inter blocks of the square have in InterData, per
+    // 8x8 unit (block and transform sizes, reference, filter, transform
+    // type, OBMC; vectors; ends of blocks; SAD) and its levels, luma then chroma.
+    uint8_t d8[8][64];
+    int16_t dmv[2][128];
+    uint16_t deob[3][64];
+    uint32_t dsad[64];
+    int16_t dcoef[64 * 64 + 2 * 32 * 32];
   };
   KeySnap snap_[2][4];          // before a block, and after it as one block; by block size
+  KeySnap rsnap_[2][4];         // the same for half of a square (ird_rect), by the size of the square
   uint8_t requant_tmp_[2 * 64 * 64];      // tb_pred: the two halves of a residual
   uint8_t requant_pred_[3][64 * 64];      // requant_block: predictions, with stride 64
   int16_t cfl_ac_[32 * 32];    // cfl_luma: the luma of the block at the chroma positions, less its mean
@@ -473,7 +515,7 @@ struct TileEncoder {
     dcq = dc_q(q);
     acq = ac_q(q);
     lambda_sad = acq * 0.0375f;
-    key_lambda_ = (double)(ird ? e.cfg_.intra_rd_lambda : e.cfg_.key_lambda) * acq * acq / 64.0 / 256.0;
+    key_lambda_ = (double)(ird ? e.cfg_.intra_rd_lambda * e.lambda_scale_ : e.cfg_.key_lambda) * acq * acq / 64.0 / 256.0;
   }
 
   // read_delta_qindex, which follows read_cdef: the first block of a
@@ -633,7 +675,7 @@ struct TileEncoder {
     const bool avail_u = is_inside(r - 1, c), avail_l = is_inside(r, c - 1);
     const int bsl = bl - 2;
     const int above = avail_u && (mi(e.mi_bl_, r - 1, c) - 2 < bsl);
-    const int left = avail_l && (mi(e.mi_bl_, r, c - 1) - 2 < bsl);
+    const int left = avail_l && (mi(e.mi_bh_, r, c - 1) - 2 < bsl);
     const int ctx = left * 2 + above;
     *nsym = bsl == 1 ? 4 : 10;
     switch (bsl) {
@@ -653,12 +695,16 @@ struct TileEncoder {
     uint16_t* pc = partition_cdf(r, c, bl, &nsym);
     auto prob = [&](int x) { return (int)pc[x - 1] - (int)pc[x]; };
     bool split;
+    int part = 0;  // the square is two inter blocks: 1 one above the other, 2 side by side
     if (bl == 3) {
       split = false;
       ec.symbol(PARTITION_NONE, pc, nsym);
     } else if (has_rows && has_cols) {
       split = decide_split(r, c, bl);
-      ec.symbol(split ? PARTITION_SPLIT : PARTITION_NONE, pc, nsym);
+      if (!split && e.rect_ && inter && !(ird && sb_kind_[(r & 15) * 16 + (c & 15)]))
+        part = e.inter_->part[(size_t)(r >> 1) * e.inter_->w8 + (c >> 1)];
+      ec.symbol(split ? PARTITION_SPLIT : (part == 1 ? PARTITION_HORZ : (part == 2 ? PARTITION_VERT : PARTITION_NONE)),
+                pc, nsym);
     } else if (has_cols) {
       // split_or_horz: the block must be split because it crosses the bottom edge.
       const int psum = prob(PARTITION_VERT) + prob(PARTITION_SPLIT) + prob(PARTITION_HORZ_A) +
@@ -676,7 +722,13 @@ struct TileEncoder {
     } else {
       split = true;
     }
-    if (!split) {
+    if (part == 1) {
+      encode_inter_block(r, c, bl, bl - 1);
+      encode_inter_block(r + half, c, bl, bl - 1);
+    } else if (part == 2) {
+      encode_inter_block(r, c, bl - 1, bl);
+      encode_inter_block(r, c + half, bl - 1, bl);
+    } else if (!split) {
       if (ird && sb_kind_[(r & 15) * 16 + (c & 15)]) encode_intra_cpu(r, c, bl, sb_choice_[(r & 15) * 16 + (c & 15)]);
       else if (inter) encode_inter_block(r, c, bl);
       else encode_block(r, c, bl, replay_ ? &sb_choice_[(r & 15) * 16 + (c & 15)] : nullptr);
@@ -716,32 +768,176 @@ struct TileEncoder {
     intra_edges(rec.data.data(), rec.stride, x, y, 1 << n, 1 << n, have_left, have_above,
                 decoded(plane, sub_r - 1, sub_c + step), decoded(plane, sub_r + step, sub_c - 1),
                 max_x, max_y, edges[plane].above + 16, edges[plane].left + 16);
+    if (!e.cfg_.intra_edge) return;
+    // What the edge filter needs of the block: how far the frame goes, and
+    // the intra filter type process (a smooth mode above or to the left).
+    EdgeInfo& ei = einfo[plane];
+    ei.room_x = max_x - x + 1;
+    ei.room_y = max_y - y + 1;
+    auto smooth = [&](int rr, int cc) {
+      int mode = mi(e.mi_ymode_, rr, cc);
+      if (plane) {
+        if (inter && mi(e.mi_ref_, rr, cc) > INTRA_FRAME) return false;
+        mode = mi(e.mi_uvmode_, rr, cc);
+      }
+      return mode == SMOOTH_PRED || mode == SMOOTH_V_PRED || mode == SMOOTH_H_PRED;
+    };
+    // (The blocks are 8x8 or larger: their MI position is even.)
+    ei.smooth = (is_inside(r - 1, c) && smooth(r - 1, plane ? c + 1 : c)) ||
+                (is_inside(r, c - 1) && smooth(plane ? r + 1 : r, c - 1));
   }
 
-  // The context of all_zero, as write_coeffs has it.
-  int txb_skip_ctx(int plane, int px, int py, int n, int plane_bl) {
-    const int w4 = (1 << n) >> 2, x4 = px >> 2, y4 = py >> 2, ss = plane > 0;
+  struct EdgeInfo {
+    int room_x, room_y;  // samples from the block's first to the last of the frame
+    bool smooth;
+  } einfo[3];
+
+  // The directional intra prediction process with enable_intra_edge_filter,
+  // for the block of side 1 << n of the plane whose edges build_edges
+  // gathered last: the edges are smoothed, more so for larger blocks and
+  // steeper angles, and for small blocks they get samples in between.
+  void predict_filtered(int plane, int mode, int angle, int n, bool have_left, bool have_above, const uint8_t* above,
+                        const uint8_t* left, uint8_t* dst, int stride) {
+    static const uint8_t mode_to_angle[9] = {0, 90, 180, 45, 135, 113, 157, 203, 67};
+    const int pa = mode_to_angle[mode] + angle * ANGLE_STEP, N = 1 << n;
+    const EdgeInfo& ei = einfo[plane];
+    uint8_t abuf[2 * INTRA_EDGE_MAX + 32], lbuf[2 * INTRA_EDGE_MAX + 32];
+    uint8_t* A = abuf + 16;
+    uint8_t* L = lbuf + 16;
+    memcpy(A - 1, above - 1, 2 * N + 1);
+    memcpy(L - 1, left - 1, 2 * N + 1);
+    auto strength = [&](int delta) {
+      const int d = av1c_abs(delta), wh = 2 * N;
+      int s = 0;
+      if (!ei.smooth) {
+        if (wh <= 8) s = d >= 56;
+        else if (wh <= 16) s = d >= 40;
+        else if (wh <= 24) s = d >= 32 ? 3 : (d >= 16 ? 2 : (d >= 8 ? 1 : 0));
+        else if (wh <= 32) s = d >= 32 ? 3 : (d >= 4 ? 2 : 1);
+        else s = 3;
+      } else {
+        if (wh <= 8) s = d >= 64 ? 2 : (d >= 40 ? 1 : 0);
+        else if (wh <= 16) s = d >= 48 ? 2 : (d >= 20 ? 1 : 0);
+        else if (wh <= 24) s = d >= 4 ? 3 : 0;
+        else s = 3;
+      }
+      return s;
+    };
+    auto filter = [](uint8_t* buf, int sz, int s) {
+      static const uint8_t kernel[3][5] = {{0, 4, 8, 4, 0}, {0, 5, 6, 5, 0}, {2, 4, 4, 4, 2}};
+      if (!s) return;
+      uint8_t edge[2 * INTRA_EDGE_MAX + 2];
+      memcpy(edge, buf - 1, sz);
+      for (int i = 1; i < sz; i++) {
+        int sum = 0;
+        for (int j = 0; j < 5; j++) sum += kernel[s - 1][j] * edge[av1c_clamp(i - 2 + j, 0, sz - 1)];
+        buf[i - 1] = (uint8_t)((sum + 8) >> 4);
+      }
+    };
+    auto upsample = [](uint8_t* buf, int num) {
+      uint8_t dup[2 * INTRA_EDGE_MAX + 4];
+      dup[0] = buf[-1];
+      memcpy(dup + 1, buf - 1, num + 1);
+      dup[num + 2] = buf[num - 1];
+      buf[-2] = dup[0];
+      for (int i = 0; i < num; i++) {
+        const int s = -dup[i] + 9 * dup[i + 1] + 9 * dup[i + 2] - dup[i + 3];
+        buf[2 * i - 1] = (uint8_t)av1c_clamp((s + 8) >> 4, 0, 255);
+        buf[2 * i] = dup[i + 2];
+      }
+    };
+    auto use_upsample = [&](int delta) {
+      const int d = av1c_abs(delta);
+      return d > 0 && d < 40 && 2 * N <= (ei.smooth ? 8 : 16);
+    };
+    if (pa > 90 && pa < 180 && 2 * N >= 24) A[-1] = L[-1] = (uint8_t)((L[0] * 5 + A[-1] * 6 + A[0] * 5 + 8) >> 4);
+    if (have_above) filter(A, av1c_min(N, ei.room_x) + (pa < 90 ? N : 0) + 1, strength(pa - 90));
+    if (have_left) filter(L, av1c_min(N, ei.room_y) + (pa > 180 ? N : 0) + 1, strength(pa - 180));
+    const int ua = use_upsample(pa - 90), ul = use_upsample(pa - 180);
+    if (ua) upsample(A, N + (pa < 90 ? N : 0));
+    if (ul) upsample(L, N + (pa > 180 ? N : 0));
+    if (!ua && !ul) {
+      // The edges as they are now, predicted from as without the filter.
+      predict(mode, angle, n, have_left, have_above, A, L, dst, stride);
+      return;
+    }
+    const auto* drv = spec::hd::Dr_Intra_Derivative();
+    if (pa < 90) {
+      const int dx = drv[pa], max_base = (2 * N - 1) << ua;
+      for (int i = 0; i < N; i++) {
+        const int idx = (i + 1) * dx, shift = ((idx << ua) >> 1) & 0x1F;
+        for (int j = 0; j < N; j++) {
+          const int base = (idx >> (6 - ua)) + (j << ua);
+          dst[i * stride + j] = base < max_base ? (uint8_t)((A[base] * (32 - shift) + A[base + 1] * shift + 16) >> 5) : A[max_base];
+        }
+      }
+    } else if (pa < 180) {
+      const int dx = drv[180 - pa], dy = drv[pa - 90];
+      for (int i = 0; i < N; i++)
+        for (int j = 0; j < N; j++) {
+          int idx = (j << 6) - (i + 1) * dx, base = idx >> (6 - ua);
+          if (base >= -(1 << ua)) {
+            const int shift = ((idx << ua) >> 1) & 0x1F;
+            dst[i * stride + j] = (uint8_t)((A[base] * (32 - shift) + A[base + 1] * shift + 16) >> 5);
+          } else {
+            idx = (i << 6) - (j + 1) * dy;
+            base = idx >> (6 - ul);
+            const int shift = ((idx << ul) >> 1) & 0x1F;
+            dst[i * stride + j] = (uint8_t)((L[base] * (32 - shift) + L[base + 1] * shift + 16) >> 5);
+          }
+        }
+    } else {
+      const int dy = drv[270 - pa];
+      for (int j = 0; j < N; j++) {
+        const int idx = (j + 1) * dy, shift = ((idx << ul) >> 1) & 0x1F;
+        for (int i = 0; i < N; i++) {
+          const int base = (idx >> (6 - ul)) + (i << ul);
+          dst[i * stride + j] = (uint8_t)((L[base] * (32 - shift) + L[base + 1] * shift + 16) >> 5);
+        }
+      }
+    }
+  }
+
+  // The prediction of a block of the plane whose edges build_edges gathered last.
+  void predict_plane(int plane, int mode, int angle, int n, bool have_left, bool have_above, uint8_t* dst, int stride) {
+    const uint8_t* above = edges[plane].above + 16;
+    const uint8_t* left = edges[plane].left + 16;
+    if (e.cfg_.intra_edge && is_directional_mode(mode) && !(angle == 0 && (mode == V_PRED || mode == H_PRED)))
+      predict_filtered(plane, mode, angle, n, have_left, have_above, above, left, dst, stride);
+    else
+      predict(mode, angle, n, have_left, have_above, above, left, dst, stride);
+  }
+
+  // The context of all_zero, as write_coeffs has it, of a transform block
+  // 1 << wl samples wide and 1 << hl high; `whole`: it is all of its block in
+  // the plane.
+  int txb_skip_ctx_wh(int plane, int px, int py, int wl, int hl, bool whole) {
+    const int w4 = (1 << wl) >> 2, h4 = (1 << hl) >> 2, x4 = px >> 2, y4 = py >> 2, ss = plane > 0;
     const int max_x4 = e.mi_cols_ >> ss, max_y4 = e.mi_rows_ >> ss;
     const uint8_t* al = above_level[plane].data();
     const uint8_t* ll = left_level[plane].data();
     if (plane == 0) {
-      if (plane_bl == n) return 0;
+      if (whole) return 0;
       int top = 0, left = 0;
-      for (int k = 0; k < w4; k++) {
+      for (int k = 0; k < w4; k++)
         if (x4 + k < max_x4) top = av1c_max(top, al[x4 + k]);
+      for (int k = 0; k < h4; k++)
         if (y4 + k < max_y4) left = av1c_max(left, ll[y4 + k]);
-      }
       if (top == 0 && left == 0) return 1;
       if (top == 0 || left == 0) return 2 + (av1c_max(top, left) > 3);
       if (av1c_max(top, left) <= 3) return 4;
       return av1c_min(top, left) <= 3 ? 5 : 6;
     }
     int above = 0, left = 0;
-    for (int i = 0; i < w4; i++) {
+    for (int i = 0; i < w4; i++)
       if (x4 + i < max_x4) above |= al[x4 + i] | above_dc[plane][x4 + i];
+    for (int i = 0; i < h4; i++)
       if (y4 + i < max_y4) left |= ll[y4 + i] | left_dc[plane][y4 + i];
-    }
-    return 7 + (above != 0) + (left != 0) + (plane_bl > n ? 3 : 0);
+    return 7 + (above != 0) + (left != 0) + (whole ? 0 : 3);
+  }
+  // Of a square one of side 1 << n in a block of side 1 << plane_bl.
+  int txb_skip_ctx(int plane, int px, int py, int n, int plane_bl) {
+    return txb_skip_ctx_wh(plane, px, py, n, n, plane_bl == n);
   }
 
   // Rate-distortion optimized quantization of the transform block code_tb
@@ -755,18 +951,29 @@ struct TileEncoder {
   // its squared error less that of no levels, plus lambda times its bits.
   int tb_rdoq(int plane, int px, int py, int n, int plane_bl, double lambda, int32_t* lv, int eob,
               double* rd = nullptr) {
+    return tb_rdoq_wh(plane, px, py, n, n, plane_bl == n, lambda, lv, eob, rd);
+  }
+  // The same for a transform block 1 << wl samples wide and 1 << hl high
+  // (`whole`: it is all of its block in the plane); its levels are rows of
+  // min(width, 32).
+  // tx_type: the levels of the one-dimensional transform classes have a
+  // scan and contexts of their own (see write_coeffs_wh).
+  int tb_rdoq_wh(int plane, int px, int py, int wl, int hl, bool whole, double lambda, int32_t* lv, int eob,
+                 double* rd = nullptr, int tx_type = DCT_DCT) {
+    const int cls = av1c_tx_class(tx_type), ectx1 = cls != TX_CLASS_2D;
+    // txSzCtx: the mean of the two sides, rounded up.
+    const int tx_size = av1c_max(wl, hl) - 2, ptype = plane > 0;
     if (eob == 0) {
-      if (rd) *rd = lambda * SymbolEncoder::cost_q8(cdf.txb_skip[n - 2][txb_skip_ctx(plane, px, py, n, plane_bl)], 1);
+      if (rd) *rd = lambda * SymbolEncoder::cost_q8(cdf.txb_skip[tx_size][txb_skip_ctx_wh(plane, px, py, wl, hl, whole)], 1);
       return 0;
     }
-    const int tx_size = n - 2, ptype = plane > 0;
-    const int bwl = av1c_min(n, 5), tw = 1 << bwl;
-    const int shift = dq_shift_for(n);
-    const uint16_t* scan = scan_tables().get(n);
+    const int bwl = av1c_min(wl, 5), tw = 1 << bwl, th = 1 << av1c_min(hl, 5);
+    const int shift = dq_shift_for(wl, hl);
+    const uint16_t* scan = scan_tables().get(wl, hl, tx_type);
     auto& base_cdf = cdf.coeff_base[tx_size][ptype];
     auto& last_cdf = cdf.coeff_base_eob[tx_size][ptype];
     auto& br_cdf = cdf.coeff_br[av1c_min(tx_size, 3)][ptype];
-    const auto& ctx_offset = spec::Coeff_Base_Ctx_Offset[tx_size];
+    const auto& ctx_offset = spec::Coeff_Base_Ctx_Offset[av1c_tx_index(wl, hl)];
     // Squared error of the samples for one of a coefficient.
     const double gain = (double)(1 << (2 * shift)) / 64.0;
     auto m3 = [&](int rr, int cc) { return av1c_min((int)mag[(rr << 6) + cc], 3); };
@@ -776,12 +983,12 @@ struct TileEncoder {
     auto eob_cost = [&](int eb) {
       const int eob_pt = eb <= 2 ? eb : msb((unsigned)(eb - 1)) + 2;
       double c;
-      switch (bwl * 2 - 4) {
-        case 0: c = cost(cdf.eob_pt_16[ptype][0], eob_pt - 1); break;
-        case 1: c = cost(cdf.eob_pt_32[ptype][0], eob_pt - 1); break;
-        case 2: c = cost(cdf.eob_pt_64[ptype][0], eob_pt - 1); break;
-        case 3: c = cost(cdf.eob_pt_128[ptype][0], eob_pt - 1); break;
-        case 4: c = cost(cdf.eob_pt_256[ptype][0], eob_pt - 1); break;
+      switch (bwl + av1c_min(hl, 5) - 4) {
+        case 0: c = cost(cdf.eob_pt_16[ptype][ectx1], eob_pt - 1); break;
+        case 1: c = cost(cdf.eob_pt_32[ptype][ectx1], eob_pt - 1); break;
+        case 2: c = cost(cdf.eob_pt_64[ptype][ectx1], eob_pt - 1); break;
+        case 3: c = cost(cdf.eob_pt_128[ptype][ectx1], eob_pt - 1); break;
+        case 4: c = cost(cdf.eob_pt_256[ptype][ectx1], eob_pt - 1); break;
         case 5: c = cost(cdf.eob_pt_512[ptype], eob_pt - 1); break;
         default: c = cost(cdf.eob_pt_1024[ptype], eob_pt - 1); break;
       }
@@ -795,8 +1002,13 @@ struct TileEncoder {
     auto high_cost = [&](int level, int pos, int row, int col) {
       double c = 256;
       if (level <= NUM_BASE_LEVELS) return c;
-      const int m = av1c_min((m15(row, col + 1) + m15(row + 1, col) + m15(row + 1, col + 1) + 1) >> 1, 6);
-      const uint16_t* bc = br_cdf[pos == 0 ? m : ((row < 2 && col < 2) ? m + 7 : m + 14)];
+      int m = m15(row, col + 1) + m15(row + 1, col);
+      if (cls == TX_CLASS_2D) m += m15(row + 1, col + 1);
+      else m += cls == TX_CLASS_HORIZ ? m15(row, col + 2) : m15(row + 2, col);
+      m = av1c_min((m + 1) >> 1, 6);
+      int rctx = pos == 0 ? m : ((row < 2 && col < 2) ? m + 7 : m + 14);
+      if (cls != TX_CLASS_2D && pos) rctx = (cls == TX_CLASS_HORIZ ? col : row) == 0 ? m + 7 : m + 14;
+      const uint16_t* bc = br_cdf[rctx];
       int rem = level - 1 - NUM_BASE_LEVELS;
       for (int idx = 0; idx < COEFF_BASE_RANGE / (BR_CDF_SIZE - 1); idx++) {
         const int k = av1c_min(rem, BR_CDF_SIZE - 1);
@@ -814,7 +1026,7 @@ struct TileEncoder {
       const double d = (double)(((level * (pos ? acq : dcq)) & 0xFFFFFF) >> shift);
       return ((a - d) * (a - d) - a * a) * gain;
     };
-    auto last_ctx = [&](int ci) { return ci == 0 ? 0 : (ci <= tw * tw / 8 ? 1 : (ci <= tw * tw / 4 ? 2 : 3)); };
+    auto last_ctx = [&](int ci) { return ci == 0 ? 0 : (ci <= tw * th / 8 ? 1 : (ci <= tw * th / 4 ? 2 : 3)); };
 
     // The magnitudes of all levels, as the contexts see them, and which
     // levels lie in the lowest quarter of their interval (`low`).
@@ -823,11 +1035,11 @@ struct TileEncoder {
       uint8_t* m8 = rdoq_low_ + 32 * 32;
 #ifdef AV1C_AVX2
       if (e.avx2_ && tw >= 8) {
-        av1c_rdoq_scan_avx2(coef, lv, tw * tw, acq, shift, m8, low);
+        av1c_rdoq_scan_avx2(coef, lv, tw * th, acq, shift, m8, low);
       } else
 #endif
       {
-        for (int k = 0; k < tw * tw; k++) {
+        for (int k = 0; k < tw * th; k++) {
           const int level = av1c_abs(lv[k]);
           m8[k] = (uint8_t)av1c_min(level, 15);
           low[k] = level && 4 * ((av1c_abs(coef[k]) << shift) - level * acq) < -acq;
@@ -835,10 +1047,10 @@ struct TileEncoder {
       }
       const int l0 = av1c_abs(lv[0]);
       low[0] = l0 && 4 * ((av1c_abs(coef[0]) << shift) - l0 * dcq) < -dcq;
-      for (int i = 0; i < tw; i++) memcpy(mag + (i << 6), m8 + i * tw, tw);
+      for (int i = 0; i < th; i++) memcpy(mag + (i << 6), m8 + i * tw, tw);
     }
     auto clear_mag = [&]() {
-      for (int i = 0; i < tw; i++) memset(mag + (i << 6), 0, tw);
+      for (int i = 0; i < th; i++) memset(mag + (i << 6), 0, tw);
     };
     // First the end of the block, from the last level to the first. acc: of
     // the levels after the current one, the squared error less that of
@@ -861,6 +1073,12 @@ struct TileEncoder {
       }
     };
     auto base_ctx = [&](int ci, int row, int col) {
+      if (cls != TX_CLASS_2D) {
+        int m = 0;
+        for (int k = 0; k < 5; k++)
+          m += m3(row + spec::Sig_Ref_Diff_Offset[cls][k][0], col + spec::Sig_Ref_Diff_Offset[cls][k][1]);
+        return av1c_min((m + 1) >> 1, 4) + (int)spec::Coeff_Base_Pos_Ctx_Offset[av1c_min(cls == TX_CLASS_VERT ? row : col, 2)];
+      }
       if (!ci) return 0;
       const int m = m3(row, col + 1) + m3(row + 1, col) + m3(row + 1, col + 1) + m3(row, col + 2) + m3(row + 2, col);
       return av1c_min((m + 1) >> 1, 4) + ctx_offset[av1c_min(row, 4)][av1c_min(col, 4)];
@@ -872,11 +1090,7 @@ struct TileEncoder {
       const int level = av1c_abs(lv[pos]);
       low[pos] = 0;
       const bool last = ci == cur_eob - 1;
-      int bctx = 0;
-      if (!last && ci) {
-        const int m = m3(row, col + 1) + m3(row + 1, col) + m3(row + 1, col + 1) + m3(row, col + 2) + m3(row + 2, col);
-        bctx = av1c_min((m + 1) >> 1, 4) + ctx_offset[av1c_min(row, 4)][av1c_min(col, 4)];
-      }
+      const int bctx = last ? 0 : base_ctx(ci, row, col);
       if (level == 0) {
         acc += lambda * cost(base_cdf[bctx], 0);
         continue;
@@ -919,7 +1133,7 @@ struct TileEncoder {
       // The low levels of the rest, from the bottom right: what a level
       // sees of its neighbours is to its right and below.
       low[scan[ci + 1]] = 0;
-      for (int base = tw * tw - 8; base >= 0; base -= 8) {
+      for (int base = tw * th - 8; base >= 0; base -= 8) {
         uint64_t any;
         memcpy(&any, low + base, 8);
         if (!any) continue;
@@ -940,7 +1154,7 @@ struct TileEncoder {
     }
     clear_mag();
     // And no level at all.
-    const uint16_t* zc = cdf.txb_skip[tx_size][txb_skip_ctx(plane, px, py, n, plane_bl)];
+    const uint16_t* zc = cdf.txb_skip[tx_size][txb_skip_ctx_wh(plane, px, py, wl, hl, whole)];
     const double with = acc + lambda * (eob_cost(cur_eob) + cost(zc, 0));
     if (with >= lambda * cost(zc, 1)) {
       for (int ci = 0; ci < cur_eob; ci++) lv[scan[ci]] = 0;
@@ -962,11 +1176,23 @@ struct TileEncoder {
   // levels they have. So do those of the one-dimensional transform classes
   // and those without levels.
 
+  // The weight of bits when the levels of inter blocks are chosen (inter_rdoq).
+  double requant_lambda() const {
+    return key_lambda_ * (e.cfg_.inter_rdoq > 0 ? (double)e.cfg_.inter_rdoq : 1.0);
+  }
+
   void inv_add(int n, int tx_type, uint8_t* dst, int stride) {
 #ifdef AV1C_AVX2
     if (n >= 3 && e.avx2_ && av1c_inv_txfm2d_add_avx2(dq, tmp, n, tx_type, dst, stride)) return;
 #endif
     av1c_inv_txfm2d_add(dq, tmp, n, tx_type, dst, stride);
+  }
+
+  void inv_add_rect(int wl, int hl, int tx_type, uint8_t* dst, int stride) {
+#ifdef AV1C_AVX2
+    if (wl >= 3 && hl >= 3 && e.avx2_ && av1c_inv_txfm2d_add_rect_avx2(dq, tmp, wl, hl, tx_type, dst, stride)) return;
+#endif
+    av1c_inv_txfm2d_add_rect(dq, av1c_min(1 << wl, 32), tmp, 1 << wl, wl, hl, tx_type, dst, stride);
   }
 
   // The prediction of a transform block, N x N samples with stride 64 to
@@ -1011,43 +1237,52 @@ struct TileEncoder {
   // Returns the end-of-block position.
   int tb_requant(int plane, int px, int py, int n, int plane_bl, int tx_type, const uint8_t* pr,
                  double* rd = nullptr) {
+    return tb_requant_wh(plane, px, py, n, n, plane_bl == n, tx_type, pr, rd);
+  }
+  // The same for a transform block 1 << wl samples wide and 1 << hl high.
+  int tb_requant_wh(int plane, int px, int py, int wl, int hl, bool whole, int tx_type, const uint8_t* pr,
+                    double* rd = nullptr) {
     InterData& d = *e.inter_;
     Plane& rec = e.recon_.p[plane];
     const Plane& sp = src.p[plane];
-    const int N = 1 << n, tw = N > 32 ? 32 : N, shift = dq_shift_for(n);
-    for (int i = 0; i < N; i++) {
+    const int W = 1 << wl, H = 1 << hl, tw = W > 32 ? 32 : W, th = H > 32 ? 32 : H, shift = dq_shift_for(wl, hl);
+    for (int i = 0; i < H; i++) {
       const uint8_t* sr = sp.row(py + i) + px;
-      for (int j = 0; j < N; j++) resid[i * N + j] = (int16_t)(sr[j] - pr[i * 64 + j]);
+      for (int j = 0; j < W; j++) resid[i * W + j] = (int16_t)(sr[j] - pr[i * 64 + j]);
     }
     int32_t* lv = levels[0];
     bool simd = false;
 #ifdef AV1C_AVX2
-    if (n >= 3 && e.avx2_ && av1c_fwd_txfm2d_avx2(resid, coef, tmp, n, tx_type)) {
-      av1c_quantize_avx2(coef, lv, tw * tw, acq, shift, 128, 128);
+    if (wl >= 3 && hl >= 3 && e.avx2_ &&
+        (wl == hl ? av1c_fwd_txfm2d_avx2(resid, coef, tmp, wl, tx_type)
+                  : av1c_fwd_txfm2d_rect_avx2(resid, coef, tmp, wl, hl, tx_type))) {
+      av1c_quantize_avx2(coef, lv, tw * th, acq, shift, 128, 128);
       lv[0] = av1c_quantize(coef[0], dcq, shift, 128);
       simd = true;
     }
 #endif
     if (!simd) {
-      av1c_fwd_txfm2d(resid, coef, tmp, n, tx_type);
+      if (wl == hl) av1c_fwd_txfm2d(resid, coef, tmp, wl, tx_type);
+      else av1c_fwd_txfm2d_rect(resid, W, coef, tw, tmp, W, wl, hl, tx_type);
       lv[0] = av1c_quantize(coef[0], dcq, shift, 128);
-      for (int k = 1; k < tw * tw; k++) lv[k] = av1c_quantize(coef[k], acq, shift, 128);
+      for (int k = 1; k < tw * th; k++) lv[k] = av1c_quantize(coef[k], acq, shift, 128);
     }
-    const uint16_t* scan = scan_tables().get(n);
-    int eob = tw * tw;
+    const uint16_t* scan = scan_tables().get(wl, hl, tx_type);
+    int eob = tw * th;
     while (eob > 0 && lv[scan[eob - 1]] == 0) eob--;
-    eob = tb_rdoq(plane, px, py, n, plane_bl, key_lambda_ * (double)e.cfg_.inter_rdoq, lv, eob, rd);
+    eob = tb_rdoq_wh(plane, px, py, wl, hl, whole, requant_lambda(), lv, eob, rd, tx_type);
     if (rd) return eob;
     int16_t* out = d.coef[plane].data() + (size_t)py * d.coef_stride[plane] + px;
-    for (int i = 0; i < tw; i++)
+    for (int i = 0; i < th; i++)
       for (int j = 0; j < tw; j++)
         out[(size_t)i * d.coef_stride[plane] + j] = (int16_t)av1c_clamp(lv[i * tw + j], -32767, 32767);
-    for (int i = 0; i < N; i++) memcpy(rec.row(py + i) + px, pr + i * 64, N);
+    for (int i = 0; i < H; i++) memcpy(rec.row(py + i) + px, pr + i * 64, W);
     if (eob > 0) {
-      for (int i = 0; i < tw; i++)
+      for (int i = 0; i < th; i++)
         for (int j = 0; j < tw; j++)
           dq[i * tw + j] = av1c_dequantize(out[(size_t)i * d.coef_stride[plane] + j], (i | j) ? acq : dcq, shift);
-      inv_add(n, tx_type, rec.row(py) + px, rec.stride);
+      if (wl == hl) inv_add(wl, tx_type, rec.row(py) + px, rec.stride);
+      else inv_add_rect(wl, hl, tx_type, rec.row(py) + px, rec.stride);
     }
     return eob;
   }
@@ -1056,24 +1291,40 @@ struct TileEncoder {
   // transform block of an inter block costs least, quantized for real; *rd
   // is that cost (as tb_rdoq gives it, with the bits of the type).
   int tb_best_type(int px, int py, int n, int bl, const uint8_t* pr, int keep, double* rd) {
-    const double lambda = key_lambda_ * (double)e.cfg_.inter_rdoq;
-    if (n > 4) {
-      tb_requant(0, px, py, n, bl, DCT_DCT, pr, rd);
+    return tb_best_type_wh(px, py, n, n, bl == n, pr, keep, rd);
+  }
+  int tb_best_type_wh(int px, int py, int wl, int hl, bool whole, const uint8_t* pr, int keep, double* rd) {
+    const double lambda = requant_lambda();
+    if (av1c_max(wl, hl) > 4 || e.reduced_tx_set() || e.cfg_.inter_tx_rd < 1) {
+      tb_requant_wh(0, px, py, wl, hl, whole, DCT_DCT, pr, rd);
       return DCT_DCT;
     }
-    const int set = av1c_inter_tx_set(n - 2, 0);
-    const uint16_t* tc = set == TX_SET_INTER_1 ? cdf.inter_tx_type_set1[n - 2] : cdf.inter_tx_type_set2;
+    const int set = av1c_inter_tx_set_wh(wl, hl, 0);
+    const uint16_t* tc = set == TX_SET_INTER_1 ? cdf.inter_tx_type_set1[av1c_min(wl, hl) - 2] : cdf.inter_tx_type_set2;
     int best_type = keep;
     *rd = 1e300;
     for (int t = 0; t < TX_TYPES; t++) {
       const int sym = tx_type_tables().inter_symbol[set][t];
-      if (sym < 0 || av1c_tx_class(t) != TX_CLASS_2D) continue;
+      // The one-dimensional classes: with tx_1d (1: the DCTs alone).
+      if (sym < 0) continue;
+      if (av1c_tx_class(t) != TX_CLASS_2D && (e.cfg_.tx_1d < 1 || (e.cfg_.tx_1d < 2 && t != V_DCT && t != H_DCT)))
+        continue;
       double v;
-      const int eb = tb_requant(0, px, py, n, bl, t, pr, &v);
+      const int eb = tb_requant_wh(0, px, py, wl, hl, whole, t, pr, &v);
       if (eb > 0) v += lambda * SymbolEncoder::cost_q8(tc, sym);
       if (v < *rd || (v == *rd && t == keep)) *rd = v, best_type = t;
     }
     return best_type;
+  }
+
+  // What txfm_split costs a block of side 1 << bl whose luma transform blocks
+  // have side 1 << tx, with neighbours whose transforms are no smaller.
+  double tx_flags_cost(int bl, int tx) {
+    auto cost = [](const uint16_t* icdf, int sym) { return (double)SymbolEncoder::cost_q8(icdf, sym); };
+    const uint16_t* top = cdf.txfm_split[(TX_64X64 - (bl - 2)) * 6];
+    if (tx == bl) return cost(top, 0);
+    const uint16_t* next = cdf.txfm_split[3 + (TX_64X64 - (bl - 2)) * 6];
+    return cost(top, 1) + 4 * cost(next, tx == bl - 2);
   }
 
   // The luma of the inter block at MI position (r, c), whose transform
@@ -1104,15 +1355,9 @@ struct TileEncoder {
       for (int i = 0; i < N; i++) memcpy(bp + ((tr - r) * 4 + i) * 64 + (tc - c) * 4, requant_pred_[0] + i * 64, N);
     });
     if (!ok) return false;
-    const double lambda = key_lambda_ * (double)e.cfg_.inter_rdoq;
+    const double lambda = requant_lambda();
     auto cost = [](const uint16_t* icdf, int sym) { return (double)SymbolEncoder::cost_q8(icdf, sym); };
-    // txfm_split, with neighbours whose transforms are no smaller.
-    auto flags = [&](int cand) {
-      const uint16_t* top = cdf.txfm_split[(TX_64X64 - (bl - 2)) * 6];
-      if (cand == bl) return cost(top, 0);
-      const uint16_t* next = cdf.txfm_split[3 + (TX_64X64 - (bl - 2)) * 6];
-      return cost(top, 1) + 4 * cost(next, cand == bl - 2);
-    };
+    auto flags = [&](int cand) { return tx_flags_cost(bl, cand); };
     double best = 1e300;
     int best_tx = tx;
     uint8_t best_types[64], cand_types[64];
@@ -1205,6 +1450,709 @@ struct TileEncoder {
       }
   }
 
+  // ---- inter blocks decided here (inter_rd) --------------------------------------
+  //
+  // The references of the frame are on the host (Encoder::mc_ref_), so a
+  // square can be predicted here with any vector, exactly as the pixel stage
+  // and the decoder do it (ik_predict_piece). ird_node uses that to offer a
+  // square more inter blocks than the one the pixel stage made of it: the
+  // vectors the decoder's list holds for it (which cost the fewest bits),
+  // the zero vector, and those of the blocks inside it or around it. A
+  // candidate is coded like the blocks of requant_block, into InterData and
+  // the picture, where the coder that writes the tile reads it.
+
+  struct InterCand {
+    int16_t mv[2], mv2[2];  // row, col in 1/8 sample; mv2 into reference 1 of a compound block
+    uint8_t ref;            // 0, 1, or 2: the mean of both
+    uint8_t filt;           // its interpolation filter
+    uint8_t obmc;           // blended with the predictions of the vectors above and to the left
+    uint8_t mask;           // a compound block: InterData::mask
+    bool same(const InterCand& o) const {
+      return ref == o.ref && filt == o.filt && obmc == o.obmc && mask == o.mask && mv[0] == o.mv[0] && mv[1] == o.mv[1] &&
+             (ref != 2 || (mv2[0] == o.mv2[0] && mv2[1] == o.mv2[1]));
+    }
+  };
+  enum { IRD_CANDS = 6, IRD_LIST = 24 };
+
+  // What the unit u of InterData predicts with.
+  InterCand unit_cand(size_t u) const {
+    const InterData& d = *e.inter_;
+    const int frame_filt = d.filt[(size_t)d.w8 * d.h8];
+    InterCand k{};
+    k.ref = (uint8_t)(d.comp && d.ref[u] == 2 ? 2 : (d.refs > 1 && d.ref[u] == 1 ? 1 : 0));
+    k.mv[0] = d.mv[u * 2], k.mv[1] = d.mv[u * 2 + 1];
+    if (k.ref == 2) k.mv2[0] = d.mv2[u * 2], k.mv2[1] = d.mv2[u * 2 + 1];
+    k.filt = (uint8_t)(frame_filt == 4 ? d.filt[u] : frame_filt);
+    k.obmc = 0;
+    k.mask = 0;  // (the pixel stage makes no such blocks)
+    return k;
+  }
+
+  // ---- compound blocks that blend with a mask ----
+  //
+  // In place of the mean of its two predictions such a block takes, sample
+  // by sample, m / 64 of the first and the rest of the second: m from a wedge
+  // (a fixed pattern that cuts the block along a line, 16 per block shape and
+  // either side first) or from how far the two predictions are apart
+  // (COMPOUND_DIFFWTD). Chroma takes the mean of the luma weights.
+
+  struct WedgeTables {
+    uint8_t master[6][64][64];
+    struct Wedge {
+      uint8_t dir, xoff, yoff, flip;
+    } w[3][3][16];  // by log2 width - 3, log2 height - 3
+    WedgeTables() {
+      enum { H = 0, V = 1, O27 = 2, O63 = 3, O117 = 4, O153 = 5 };
+      // initialise_wedge_mask_table (7.11.3.11).
+      for (int j = 0; j < 64; j++) {
+        int shift = 16;
+        for (int i = 0; i < 64; i += 2) {
+          master[O63][i][j] = spec::Wedge_Master_Oblique_Even[av1c_clamp(j - shift, 0, 63)];
+          shift -= 1;
+          master[O63][i + 1][j] = spec::Wedge_Master_Oblique_Odd[av1c_clamp(j - shift, 0, 63)];
+          master[V][i][j] = master[V][i + 1][j] = spec::Wedge_Master_Vertical[j];
+        }
+      }
+      for (int i = 0; i < 64; i++)
+        for (int j = 0; j < 64; j++) {
+          const uint8_t msk = master[O63][i][j];
+          master[O27][j][i] = msk;
+          master[O117][i][63 - j] = (uint8_t)(64 - msk);
+          master[O153][63 - j][i] = (uint8_t)(64 - msk);
+          master[H][j][i] = master[V][i][j];
+        }
+      // Wedge_Codebook: blocks higher than wide, wider than high, square.
+      static const uint8_t book[3][16][3] = {
+          {{O27, 4, 4}, {O63, 4, 4}, {O117, 4, 4}, {O153, 4, 4}, {H, 4, 2}, {H, 4, 4}, {H, 4, 6}, {V, 4, 4},
+           {O27, 4, 2}, {O27, 4, 6}, {O153, 4, 2}, {O153, 4, 6}, {O63, 2, 4}, {O63, 6, 4}, {O117, 2, 4}, {O117, 6, 4}},
+          {{O27, 4, 4}, {O63, 4, 4}, {O117, 4, 4}, {O153, 4, 4}, {V, 2, 4}, {V, 4, 4}, {V, 6, 4}, {H, 4, 4},
+           {O27, 4, 2}, {O27, 4, 6}, {O153, 4, 2}, {O153, 4, 6}, {O63, 2, 4}, {O63, 6, 4}, {O117, 2, 4}, {O117, 6, 4}},
+          {{O27, 4, 4}, {O63, 4, 4}, {O117, 4, 4}, {O153, 4, 4}, {H, 4, 2}, {H, 4, 6}, {V, 2, 4}, {V, 6, 4},
+           {O27, 4, 2}, {O27, 4, 6}, {O153, 4, 2}, {O153, 4, 6}, {O63, 2, 4}, {O63, 6, 4}, {O117, 2, 4}, {O117, 6, 4}}};
+      for (int wl = 3; wl <= 5; wl++)
+        for (int hl = 3; hl <= 5; hl++) {
+          const int W = 1 << wl, Hh = 1 << hl, shape = hl > wl ? 0 : (hl < wl ? 1 : 2);
+          for (int k = 0; k < 16; k++) {
+            Wedge& x = w[wl - 3][hl - 3][k];
+            x.dir = book[shape][k][0];
+            x.xoff = (uint8_t)(32 - ((book[shape][k][1] * W) >> 3));
+            x.yoff = (uint8_t)(32 - ((book[shape][k][2] * Hh) >> 3));
+            int sum = 0;
+            for (int i = 0; i < W; i++) sum += master[x.dir][x.yoff][x.xoff + i];
+            for (int i = 1; i < Hh; i++) sum += master[x.dir][x.yoff + i][x.xoff];
+            x.flip = (sum + (W + Hh - 1) / 2) / (W + Hh - 1) < 32;
+          }
+        }
+    }
+  };
+  static const WedgeTables& wedges() {
+    static const WedgeTables t;
+    return t;
+  }
+  // Blocks of this size may blend along a wedge (Wedge_Bits).
+  static bool has_wedge(int wl, int hl) { return wl <= 5 && hl <= 5; }
+
+  alignas(32) int16_t pair_[2][64 * 64];  // the two predictions of a compound block before they are rounded
+  uint8_t cmask_[64 * 64];                // the luma weights of the block being predicted
+
+  // The predictions of the w x h samples at (x, y) of plane pl from the two
+  // references of the compound candidate k, as the mean and the blends take
+  // them (stride 64).
+  void mc_pair(int pl, int x, int y, int w, int h, const InterCand& k, int16_t* qa, int16_t* qb) {
+    const int m = pl ? 1 : 2;
+    const int fx = ik_fidx(k.filt, w <= 4), fy = ik_fidx(k.filt, h <= 4);
+    const Plane& a = e.mc_ref_[0]->p[pl];
+    const Plane& b = e.mc_ref_[1]->p[pl];
+    const int ax = k.mv[1] * m, ay = k.mv[0] * m, bx = k.mv2[1] * m, by = k.mv2[0] * m;
+#ifdef AV1C_AVX2
+    if (e.avx2_) {
+      av1c_mc16_avx2(a.data.data(), a.stride, a.width - 1, a.height - 1, x, y, w, h, ax, ay, ik_subpel(fx, ax & 15),
+                     ik_subpel(fy, ay & 15), qa);
+      av1c_mc16_avx2(b.data.data(), b.stride, b.width - 1, b.height - 1, x, y, w, h, bx, by, ik_subpel(fx, bx & 15),
+                     ik_subpel(fy, by & 15), qb);
+      return;
+    }
+#endif
+    av1c_mc16_scalar(a.data.data(), a.stride, a.width - 1, a.height - 1, x, y, w, h, ax, ay, ik_subpel(fx, ax & 15),
+                     ik_subpel(fy, ay & 15), qa);
+    av1c_mc16_scalar(b.data.data(), b.stride, b.width - 1, b.height - 1, x, y, w, h, bx, by, ik_subpel(fx, bx & 15),
+                     ik_subpel(fy, by & 15), qb);
+  }
+
+  // cmask_ for a luma block w x h with the mask `mask` (the wedge mask and
+  // difference weight mask processes); qa and qb are its two predictions.
+  void mask_build(int w, int h, int mask, const int16_t* qa, const int16_t* qb) {
+    const int flag = (mask >> 4) & 1;
+    if (mask & 0x20) {
+      const WedgeTables& t = wedges();
+      const WedgeTables::Wedge& x = t.w[msb((unsigned)w) - 3][msb((unsigned)h) - 3][mask & 15];
+      for (int i = 0; i < h; i++) {
+        const uint8_t* mm = t.master[x.dir][x.yoff + i] + x.xoff;
+        if (flag == x.flip) memcpy(cmask_ + i * 64, mm, w);
+        else
+          for (int j = 0; j < w; j++) cmask_[i * 64 + j] = (uint8_t)(64 - mm[j]);
+      }
+      return;
+    }
+    for (int i = 0; i < h; i++)
+      for (int j = 0; j < w; j++) {
+        const int diff = (av1c_abs(qa[i * 64 + j] - qb[i * 64 + j]) + 8) >> 4;
+        const int m = av1c_min(38 + diff / 16, 64);
+        cmask_[i * 64 + j] = (uint8_t)(flag ? 64 - m : m);
+      }
+  }
+
+  // The mask blend process for the w x h samples of a plane, with cmask_.
+  void mask_blend(int pl, int w, int h, const int16_t* qa, const int16_t* qb, uint8_t* out) const {
+    for (int i = 0; i < h; i++)
+      for (int j = 0; j < w; j++) {
+        const uint8_t* mk = cmask_ + (pl ? 2 * i * 64 + 2 * j : i * 64 + j);
+        const int m = pl ? (mk[0] + mk[1] + mk[64] + mk[65] + 2) >> 2 : mk[0];
+        out[i * 64 + j] = (uint8_t)av1c_clamp((m * qa[i * 64 + j] + (64 - m) * qb[i * 64 + j] + 512) >> 10, 0, 255);
+      }
+  }
+
+  // Predicts the w x h samples at (x, y) of plane pl (w and h multiples of 4)
+  // with the candidate k, to out with stride 64. A direction in which the
+  // region has at most 4 samples takes the short filters.
+  void mc_rect(int pl, int x, int y, int w, int h, const InterCand& k, uint8_t* out) {
+    const int m = pl ? 1 : 2;  // vectors in 1/16 sample of the plane
+    const int fx = ik_fidx(k.filt, w <= 4), fy = ik_fidx(k.filt, h <= 4);
+    const Plane& a = e.mc_ref_[k.ref == 1 ? 1 : 0]->p[pl];
+    const Plane& b = e.mc_ref_[1]->p[pl];
+    const int ax = k.mv[1] * m, ay = k.mv[0] * m;
+    if (k.ref == 2 && k.mask) {
+      // (Luma first: chroma takes its weights from those of luma.)
+      mc_pair(pl, x, y, w, h, k, pair_[0], pair_[1]);
+      if (pl == 0) mask_build(w, h, k.mask, pair_[0], pair_[1]);
+      return mask_blend(pl, w, h, pair_[0], pair_[1], out);
+    }
+    if (k.ref == 2) {
+      alignas(32) int16_t qa[64 * 64], qb[64 * 64];
+      const int bx = k.mv2[1] * m, by = k.mv2[0] * m;
+#ifdef AV1C_AVX2
+      if (e.avx2_) {
+        av1c_mc16_avx2(a.data.data(), a.stride, a.width - 1, a.height - 1, x, y, w, h, ax, ay,
+                       ik_subpel(fx, ax & 15), ik_subpel(fy, ay & 15), qa);
+        av1c_mc16_avx2(b.data.data(), b.stride, b.width - 1, b.height - 1, x, y, w, h, bx, by,
+                       ik_subpel(fx, bx & 15), ik_subpel(fy, by & 15), qb);
+        av1c_mc_mean_avx2(qa, qb, w, h, out, 64);
+        return;
+      }
+#endif
+      av1c_mc16_scalar(a.data.data(), a.stride, a.width - 1, a.height - 1, x, y, w, h, ax, ay,
+                       ik_subpel(fx, ax & 15), ik_subpel(fy, ay & 15), qa);
+      av1c_mc16_scalar(b.data.data(), b.stride, b.width - 1, b.height - 1, x, y, w, h, bx, by,
+                       ik_subpel(fx, bx & 15), ik_subpel(fy, by & 15), qb);
+      av1c_mc_mean_scalar(qa, qb, w, h, out, 64);
+      return;
+    }
+#ifdef AV1C_AVX2
+    if (e.avx2_)
+      return av1c_mc_avx2(a.data.data(), a.stride, a.width - 1, a.height - 1, x, y, w, h, ax, ay,
+                          ik_subpel(fx, ax & 15), ik_subpel(fy, ay & 15), out, 64);
+#endif
+    av1c_mc_scalar(a.data.data(), a.stride, a.width - 1, a.height - 1, x, y, w, h, ax, ay, ik_subpel(fx, ax & 15),
+                   ik_subpel(fy, ay & 15), out, 64);
+  }
+
+  // ---- overlapped motion compensation ----
+  //
+  // An OBMC block blends its prediction, near its top and left edges, with
+  // what the vectors of the blocks above and to the left predict there. Those
+  // predictions do not depend on the block's own vector, so a block makes
+  // them once (obmc_build) for all its candidates.
+
+  // has_overlappable_candidates: a block above or to the left is an inter
+  // block. The block is 1 << wl samples wide and 1 << hl high.
+  bool obmc_possible(int r, int c, int wl, int hl) {
+    const int w4 = 1 << (wl - 2), h4 = 1 << (hl - 2);
+    if (is_inside(r - 1, c))
+      for (int x4 = c; x4 < av1c_min(e.mi_cols_, c + w4); x4 += 2)
+        if (mi(e.mi_ref_, r - 1, x4 | 1) > INTRA_FRAME) return true;
+    if (is_inside(r, c - 1))
+      for (int y4 = r; y4 < av1c_min(e.mi_rows_, r + h4); y4 += 2)
+        if (mi(e.mi_ref_, y4 | 1, c - 1) > INTRA_FRAME) return true;
+    return false;
+  }
+
+  struct ObmcLayers {
+    // Per plane: what the blocks above predict for the top rows of the
+    // block (ah of them; 0: nothing) and which columns have it; what the
+    // blocks to the left predict for its left columns (lw) and which rows.
+    uint8_t above[3][32 * 64], left[3][64 * 32 + 32];  // stride 64, stride 32
+    uint64_t cols[3], rows[3];
+    uint8_t ah[3], lw[3];
+  };
+  ObmcLayers obmc_[4];    // of the square being decided, by size
+  ObmcLayers obmc_rect_;  // of the half of a square being decided
+
+  // predict_overlap: the pw x ph samples at (x, y) of plane pl as the block
+  // at MI position (nr, nc) predicts, with its first reference.
+  void obmc_pred(int pl, int x, int y, int pw, int ph, int nr, int nc, uint8_t* out, int ostride) {
+    const int m = pl ? 1 : 2, filt = mi(e.mi_filt_, nr, nc);
+    const int dx = mi_mv(nr, nc)[1] * m, dy = mi_mv(nr, nc)[0] * m;
+    const Plane& a = e.mc_ref_[mi(e.mi_ref_, nr, nc) == GOLDEN_FRAME ? 1 : 0]->p[pl];
+    const int16_t* fh = ik_subpel(ik_fidx(filt, pw <= 4), dx & 15);
+    const int16_t* fv = ik_subpel(ik_fidx(filt, ph <= 4), dy & 15);
+#ifdef AV1C_AVX2
+    if (e.avx2_) return av1c_mc_avx2(a.data.data(), a.stride, a.width - 1, a.height - 1, x, y, pw, ph, dx, dy, fh, fv, out, ostride);
+#endif
+    av1c_mc_scalar(a.data.data(), a.stride, a.width - 1, a.height - 1, x, y, pw, ph, dx, dy, fh, fv, out, ostride);
+  }
+
+  void obmc_build(int r, int c, int wl, int hl, ObmcLayers& L) {
+    const int w4 = 1 << (wl - 2), h4 = 1 << (hl - 2);
+    for (int pl = 0; pl < 3; pl++) {
+      const int ss = pl > 0, w = (1 << wl) >> ss, h = (1 << hl) >> ss;
+      L.cols[pl] = L.rows[pl] = 0;
+      L.ah[pl] = L.lw[pl] = 0;
+      // From above: not for a block of the plane smaller than 8x8.
+      if (is_inside(r - 1, c) && w >= 8 && h >= 8) {
+        const int ph = av1c_min(h >> 1, 32 >> ss), limit = av1c_min(4, wl - 2);
+        int count = 0;
+        for (int x4 = c; count < limit && x4 < av1c_min(e.mi_cols_, c + w4);) {
+          const int cc = x4 | 1, step4 = av1c_clamp(1 << (mi(e.mi_bl_, r - 1, cc) - 2), 2, 16);
+          if (mi(e.mi_ref_, r - 1, cc) > INTRA_FRAME) {
+            count++;
+            const int px = ((x4 - c) * 4) >> ss, pw = av1c_min(av1c_min(w, (step4 * 4) >> ss), w - px);
+            obmc_pred(pl, (x4 * 4) >> ss, (r * 4) >> ss, pw, ph, r - 1, cc, L.above[pl] + px, 64);
+            L.cols[pl] |= (pw >= 64 ? ~0ull : ((1ull << pw) - 1)) << px;
+            L.ah[pl] = (uint8_t)ph;
+          }
+          x4 += step4;
+        }
+      }
+      if (is_inside(r, c - 1)) {
+        const int pw = av1c_min(w >> 1, 32 >> ss), limit = av1c_min(4, hl - 2);
+        int count = 0;
+        for (int y4 = r; count < limit && y4 < av1c_min(e.mi_rows_, r + h4);) {
+          const int cr = y4 | 1, step4 = av1c_clamp(1 << (mi(e.mi_bh_, cr, c - 1) - 2), 2, 16);
+          if (mi(e.mi_ref_, cr, c - 1) > INTRA_FRAME) {
+            count++;
+            const int py = ((y4 - r) * 4) >> ss, ph = av1c_min(av1c_min(h, (step4 * 4) >> ss), h - py);
+            obmc_pred(pl, (c * 4) >> ss, (y4 * 4) >> ss, pw, ph, cr, c - 1, L.left[pl] + py * 32, 32);
+            L.rows[pl] |= (ph >= 64 ? ~0ull : ((1ull << ph) - 1)) << py;
+            L.lw[pl] = (uint8_t)pw;
+          }
+          y4 += step4;
+        }
+      }
+    }
+  }
+
+  static const uint8_t* obmc_mask(int length) {
+    return length == 2 ? spec::Obmc_Mask_2
+                       : (length == 4 ? spec::Obmc_Mask_4
+                                      : (length == 8 ? spec::Obmc_Mask_8 : (length == 16 ? spec::Obmc_Mask_16 : spec::Obmc_Mask_32)));
+  }
+
+  // The overlap blending of the predictions of a block (pr, stride 64;
+  // planes that are null are left out): from above, then from the left.
+  void obmc_apply(int wl, int hl, const ObmcLayers& L, uint8_t* const pr[3]) {
+    for (int pl = 0; pl < 3; pl++) {
+      if (!pr[pl]) continue;
+      const int ss = pl > 0, w = (1 << wl) >> ss, h = (1 << hl) >> ss;
+      uint8_t* p = pr[pl];
+      if (L.ah[pl]) {
+        const uint8_t* m = obmc_mask(L.ah[pl]);
+        for (int i = 0; i < L.ah[pl]; i++)
+          for (int j = 0; j < w; j++)
+            if ((L.cols[pl] >> j) & 1)
+              p[i * 64 + j] = (uint8_t)((m[i] * p[i * 64 + j] + (64 - m[i]) * L.above[pl][i * 64 + j] + 32) >> 6);
+      }
+      if (L.lw[pl]) {
+        const uint8_t* m = obmc_mask(L.lw[pl]);
+        for (int i = 0; i < h; i++)
+          if ((L.rows[pl] >> i) & 1)
+            for (int j = 0; j < L.lw[pl]; j++)
+              p[i * 64 + j] = (uint8_t)((m[j] * p[i * 64 + j] + (64 - m[j]) * L.left[pl][i * 32 + j] + 32) >> 6);
+      }
+    }
+  }
+
+  // The prediction of the block 1 << wl samples wide and 1 << hl high at MI
+  // position (r, c) as the block k: luma to out[0], chroma to out[1] and
+  // out[2] (when given). L: the layers of the block, for an OBMC block.
+  void mc_block(int r, int c, int wl, int hl, const InterCand& k, uint8_t* const out[3], const ObmcLayers* L) {
+    mc_rect(0, c * 4, r * 4, 1 << wl, 1 << hl, k, out[0]);
+    for (int pl = 1; pl < 3; pl++)
+      if (out[pl]) mc_rect(pl, c * 2, r * 2, 1 << (wl - 1), 1 << (hl - 1), k, out[pl]);
+    if (k.obmc) obmc_apply(wl, hl, *L, out);
+  }
+
+  // The transformed difference between the source and a luma prediction (in
+  // `pr`, stride 64) over the units of the block that are in the frame.
+  uint32_t inter_satd(int r, int c, int wl, int hl, const uint8_t* pr) const {
+    const InterData& d = *e.inter_;
+    const Plane& sp = src.p[0];
+    const int ux0 = c >> 1, uy0 = r >> 1;
+    uint32_t sum = 0;
+    for (int v = 0; v < av1c_min(1 << (hl - 3), d.h8 - uy0); v++)
+      for (int u = 0; u < av1c_min(1 << (wl - 3), d.w8 - ux0); u++)
+        sum += satd_block(sp.row((uy0 + v) * 8) + (ux0 + u) * 8, sp.stride, pr + v * 8 * 64 + u * 8, 64, 8);
+    return sum;
+  }
+
+  // InterData of the block, to s or back (see KeySnap).
+  void inter_state(KeySnap& s, int r, int c, int wl, int hl, bool save) {
+    InterData& d = *e.inter_;
+    const int ux0 = c >> 1, uy0 = r >> 1;
+    const int w = av1c_min(1 << (wl - 3), d.w8 - ux0), h = av1c_min(1 << (hl - 3), d.h8 - uy0);
+    auto copy = [save](void* snap, void* live, size_t bytes) {
+      if (save) memcpy(snap, live, bytes);
+      else memcpy(live, snap, bytes);
+    };
+    std::vector<uint8_t>* b8[8] = {&d.blk, &d.tx, &d.ref, &d.filt, &d.txt, &d.obmc, &d.part, &d.mask};
+    for (int i = 0; i < h; i++) {
+      const size_t at = (size_t)(uy0 + i) * d.w8 + ux0;
+      for (int k = 0; k < 8; k++) copy(s.d8[k] + i * 8, b8[k]->data() + at, w);
+      copy(s.dmv[0] + i * 16, d.mv.data() + at * 2, (size_t)w * 2 * sizeof(int16_t));
+      copy(s.dmv[1] + i * 16, d.mv2.data() + at * 2, (size_t)w * 2 * sizeof(int16_t));
+      for (int p = 0; p < 3; p++) copy(s.deob[p] + i * 8, d.eob[p].data() + at, (size_t)w * sizeof(uint16_t));
+      copy(s.dsad + i * 8, d.sad.data() + at, (size_t)w * sizeof(uint32_t));
+    }
+    for (int p = 0; p < 3; p++) {
+      const int ss = p > 0, W = (1 << wl) >> ss, H = (1 << hl) >> ss, x = (c * 4) >> ss, y = (r * 4) >> ss;
+      const int stride = d.coef_stride[p], rows = (int)(d.coef[p].size() / (size_t)stride);
+      int16_t* buf = s.dcoef + (p == 0 ? 0 : 64 * 64 + (p - 1) * 32 * 32);
+      const int cw = av1c_min(W, stride - x), ch = av1c_min(H, rows - y);
+      for (int i = 0; i < ch; i++)
+        copy(buf + i * W, d.coef[p].data() + (size_t)(y + i) * stride + x, (size_t)cw * sizeof(int16_t));
+    }
+  }
+
+  // compute_tx_type of the chroma transform blocks of the inter block at
+  // `unit`, which is 1 << wl luma samples wide and 1 << hl high.
+  int uv_tx_type(size_t unit, int wl, int hl) const {
+    const InterData& d = *e.inter_;
+    if (e.reduced_tx_set() || !d.eob[0][unit]) return DCT_DCT;
+    const int set = av1c_inter_tx_set_wh(wl - 1, hl - 1, 0);
+    return av1c_inter_type_in_set(tx_type_tables().inter_mask, set, d.txt[unit]) ? d.txt[unit] : DCT_DCT;
+  }
+
+  // What txfm_split costs a block cut from a square of side 1 << bl (twice as
+  // long as it is wide) with one transform block (two = false) or two square
+  // ones, with neighbours whose transforms are no smaller.
+  double rect_tx_flags_cost(int bl, bool two) {
+    auto cost = [](const uint16_t* icdf, int sym) { return (double)SymbolEncoder::cost_q8(icdf, sym); };
+    const uint16_t* top = cdf.txfm_split[(TX_64X64 - (bl - 2)) * 6];
+    if (!two) return cost(top, 0);
+    return cost(top, 1) + 2 * cost(cdf.txfm_split[3 + (TX_64X64 - (bl - 2)) * 6], 0);
+  }
+
+  // Calls f(row, col, wl, hl) for the luma transform blocks of the inter
+  // block 1 << wl samples wide and 1 << hl high at (r, c) whose InterData
+  // transform size is tx: those of a square as for_each_tb; of the other
+  // blocks the one block (tx is the longer side) or two squares.
+  template <class F>
+  void for_each_luma_tb(int r, int c, int wl, int hl, int tx, F f) {
+    if (wl == hl) return for_each_tb(r, c, wl, tx, [&](int tr, int tc) { f(tr, tc, tx, tx); });
+    if (tx == av1c_max(wl, hl)) return f(r, c, wl, hl);
+    const int s = av1c_min(wl, hl), s4 = 1 << (s - 2);
+    f(r, c, s, s);
+    f(r + (hl > wl ? s4 : 0), c + (wl > hl ? s4 : 0), s, s);
+  }
+
+  // Makes the block 1 << wl samples wide and 1 << hl high at MI position
+  // (r, c) the inter block k (a square, or half of one): predicts it,
+  // chooses its luma transform size and types and its levels by what they
+  // cost, and leaves the block in InterData and the picture. `fast` (1 or
+  // 2): the luma transforms are DCTs (2: and of the largest size only),
+  // which is enough to compare candidates. L: see mc_block.
+  void inter_make(int r, int c, int wl, int hl, const InterCand& k, const ObmcLayers* L, int fast = 0) {
+    InterData& d = *e.inter_;
+    const int bl = av1c_max(wl, hl), W = 1 << wl, H = 1 << hl, ux0 = c >> 1, uy0 = r >> 1;
+    const int part = wl > hl ? 1 : (hl > wl ? 2 : 0);
+    const int uw = av1c_min(1 << (wl - 3), d.w8 - ux0), uh = av1c_min(1 << (hl - 3), d.h8 - uy0);
+    const size_t unit = (size_t)uy0 * d.w8 + ux0;
+    uint8_t* pr[3] = {requant_block_pred_, requant_pred_[1], requant_pred_[2]};
+    mc_block(r, c, wl, hl, k, pr, L);
+    for (int v = 0; v < uh; v++)
+      for (int u = 0; u < uw; u++) {
+        const size_t q = (size_t)(uy0 + v) * d.w8 + ux0 + u;
+        d.blk[q] = (uint8_t)bl;
+        d.part[q] = (uint8_t)part;
+        d.ref[q] = k.ref;
+        d.filt[q] = k.filt;
+        d.obmc[q] = k.obmc;
+        d.mask[q] = k.ref == 2 ? k.mask : (uint8_t)0;
+        d.txt[q] = DCT_DCT;
+        d.mv[q * 2] = k.mv[0], d.mv[q * 2 + 1] = k.mv[1];
+        d.mv2[q * 2] = k.ref == 2 ? k.mv2[0] : (int16_t)0, d.mv2[q * 2 + 1] = k.ref == 2 ? k.mv2[1] : (int16_t)0;
+        for (int p = 0; p < 3; p++) d.eob[p][q] = 0;
+        d.sad[q] = 0;
+      }
+    // The picture starts as the prediction: the transform blocks then add to it.
+    uint32_t sad = 0;
+    for (int p = 0; p < 3; p++) {
+      Plane& rec = e.recon_.p[p];
+      const int ss = p > 0, x = (c * 4) >> ss, y = (r * 4) >> ss;
+      const int w = av1c_min(W >> ss, rec.stride - x), h = av1c_min(H >> ss, rec.rows - y);
+      for (int i = 0; i < h; i++) memcpy(rec.row(y + i) + x, pr[p] + i * 64, w);
+      if (p == 0)
+        for (int i = 0; i < av1c_min(h, src.p[0].height - y); i++) {
+          const uint8_t* sr = src.p[0].row(y + i) + x;
+          for (int j = 0; j < av1c_min(w, src.p[0].width - x); j++) sad += (uint32_t)av1c_abs(sr[j] - pr[0][i * 64 + j]);
+        }
+    }
+    d.sad[unit] = sad;
+    // Luma: the transform size that costs least, each transform block with its best type.
+    const double lambda = requant_lambda();
+    double best = 1e300;
+    int best_tx = bl;
+    uint8_t best_types[64] = {}, cand_types[64] = {};
+    const int smallest = part ? (e.cfg_.inter_tx_rd >= 2 && fast < 2 ? bl - 1 : bl)
+                              : (e.cfg_.inter_tx_rd >= 2 && fast < 2 ? av1c_max(bl - 2, 3) : bl);
+    for (int cand = bl; cand >= smallest; cand--) {
+      double rd = lambda * (part ? rect_tx_flags_cost(bl, cand != bl) : tx_flags_cost(bl, cand));
+      for_each_luma_tb(r, c, wl, hl, cand, [&](int tr, int tc, int twl, int thl) {
+        double v;
+        const uint8_t* tp = pr[0] + (tr - r) * 4 * 64 + (tc - c) * 4;
+        const bool whole = twl == wl && thl == hl;
+        int type = DCT_DCT;
+        if (fast) tb_requant_wh(0, tc * 4, tr * 4, twl, thl, whole, DCT_DCT, tp, &v);
+        else type = tb_best_type_wh(tc * 4, tr * 4, twl, thl, whole, tp, DCT_DCT, &v);
+        cand_types[((tr - r) >> 1) * 8 + ((tc - c) >> 1)] = (uint8_t)type;
+        rd += v;
+      });
+      if (rd < best) {
+        best = rd, best_tx = cand;
+        memcpy(best_types, cand_types, sizeof(best_types));
+      }
+    }
+    for (int v = 0; v < uh; v++) memset(&d.tx[(size_t)(uy0 + v) * d.w8 + ux0], best_tx, uw);
+    for_each_luma_tb(r, c, wl, hl, best_tx, [&](int tr, int tc, int twl, int thl) {
+      const size_t u = (size_t)(tr >> 1) * d.w8 + (tc >> 1);
+      d.txt[u] = best_types[((tr - r) >> 1) * 8 + ((tc - c) >> 1)];
+      d.eob[0][u] = (uint16_t)tb_requant_wh(0, tc * 4, tr * 4, twl, thl, twl == wl && thl == hl, d.txt[u],
+                                            pr[0] + (tr - r) * 4 * 64 + (tc - c) * 4);
+    });
+    const int uv_type = uv_tx_type(unit, wl, hl);
+    for (int p = 1; p <= 2; p++)
+      d.eob[p][unit] = (uint16_t)tb_requant_wh(p, c * 2, r * 2, wl - 1, hl - 1, true, uv_type, pr[p]);
+  }
+
+  // The inter blocks worth coding on trial for the square of side 1 << bl at
+  // (r, c), where the pixel stage made blocks of side 1 << ibl: at most
+  // inter_rd of them, the most promising first, to `out`. Their order comes
+  // from the transformed difference of the luma prediction and a guess of
+  // their bits; one must come within inter_rd_gate of what is there now.
+  // When the square is part of a larger block (ibl > bl) that block's
+  // prediction comes first, whatever the gate. Call with the state the
+  // square is coded from: the vectors of the list depend on it.
+  int inter_cands(int r, int c, int bl, int ibl, InterCand* out) {
+    return inter_cands(r, c, bl, bl, ibl, out, obmc_[bl - 3], av1c_min(e.cfg_.inter_rd, (int)IRD_CANDS - 1));
+  }
+  // The same for a block 1 << wl samples wide and 1 << hl high, at most
+  // `most` of them; L takes the layers of its OBMC candidates. Half of a
+  // square has ibl 0: what is there now are the blocks the pixel stage made
+  // of its units.
+  int inter_cands(int r, int c, int wl, int hl, int ibl, InterCand* out, ObmcLayers& L, int most) {
+    const EncoderConfig& cfg = e.cfg_;
+    const InterData& d = *e.inter_;
+    const int bl = av1c_max(wl, hl), nw8 = 1 << (wl - 3), nh8 = 1 << (hl - 3), ux0 = c >> 1, uy0 = r >> 1;
+    const size_t unit = (size_t)uy0 * d.w8 + ux0;
+    InterCand list[IRD_LIST];
+    int n = 0;
+    auto add = [&](const InterCand& k) {
+      for (int i = 0; i < n; i++)
+        if (list[i].same(k)) return;
+      if (n < IRD_LIST) list[n++] = k;
+    };
+    // What is at the origin: the block itself, the block the square is part
+    // of, or the first of the blocks inside it; then the other quarters.
+    add(unit_cand(unit));
+    int blocks = 1;
+    if (ibl < bl) {
+      for (int oy = 0; oy < nh8; oy += av1c_max(nh8 >> 1, 1))
+        for (int ox = 0; ox < nw8; ox += av1c_max(nw8 >> 1, 1))
+          if (ux0 + ox < d.w8 && uy0 + oy < d.h8) add(unit_cand((size_t)(uy0 + oy) * d.w8 + ux0 + ox));
+      blocks = 0;
+      for (int uy = uy0; uy < av1c_min(uy0 + nh8, d.h8); uy++)
+        for (int ux = ux0; ux < av1c_min(ux0 + nw8, d.w8); ux++) {
+          const int m = (1 << (d.blk[(size_t)uy * d.w8 + ux] - 3)) - 1;
+          blocks += !(ux & m) && !(uy & m);
+        }
+    }
+    // The lists of the decoder, per kind of reference, and the zero vector.
+    MvStack st[3];
+    const int kinds = d.comp ? 3 : (d.refs > 1 ? 2 : 1);
+    for (int t = 0; t < kinds; t++) {
+      stack_ref = t == 1 ? GOLDEN_FRAME : LAST_FRAME;
+      stack_ref2 = t == 2 ? GOLDEN_FRAME : 0;
+      find_mv_stack(r, c, wl, hl, st[t]);
+      InterCand k{};
+      k.ref = (uint8_t)t;
+      k.filt = list[0].filt;
+      for (int i = 0; i < 3 && (i < 2 || i < st[t].num); i++) {
+        memcpy(k.mv, st[t].mv[i], sizeof(k.mv));
+        if (t == 2) memcpy(k.mv2, st[t].mv2[i], sizeof(k.mv2));
+        add(k);
+      }
+      k.mv[0] = k.mv[1] = k.mv2[0] = k.mv2[1] = 0;
+      add(k);
+    }
+    // A guess of the bits of the mode and the vectors.
+    auto bits = [&](const InterCand& k) {
+      const MvStack& s = st[k.ref];
+      const bool comp = k.ref == 2;
+      auto same = [&](int i) {
+        return s.mv[i][0] == k.mv[0] && s.mv[i][1] == k.mv[1] &&
+               (!comp || (s.mv2[i][0] == k.mv2[0] && s.mv2[i][1] == k.mv2[1]));
+      };
+      const float base = k.ref ? 2.0f : 0.5f;
+      if (same(0)) return base + 1;
+      for (int i = 1; i < 4 && (i < 2 || i < s.num); i++)
+        if (same(i)) return base + 2 + i;
+      if (!(k.mv[0] | k.mv[1]) && (!comp || !(k.mv2[0] | k.mv2[1]))) return base + 2;
+      int least = 1 << 30;
+      for (int i = 0; i < av1c_min(av1c_max(s.num, 1), 3); i++) {
+        int b = ik_mv_bits(k.mv[0] - s.mv[i][0]) + ik_mv_bits(k.mv[1] - s.mv[i][1]) + i;
+        if (comp) b += ik_mv_bits(k.mv2[0] - s.mv2[i][0]) + ik_mv_bits(k.mv2[1] - s.mv2[i][1]);
+        least = av1c_min(least, b);
+      }
+      return base + 3 + (float)least;
+    };
+    uint8_t* buf = requant_pred_[0];
+    float est[IRD_LIST];
+    auto measure = [&](const InterCand& k) {
+      mc_rect(0, c * 4, r * 4, 1 << wl, 1 << hl, k, buf);
+      return (float)inter_satd(r, c, wl, hl, buf) + lambda_sad * bits(k);
+    };
+    for (int i = 0; i < n; i++) est[i] = measure(list[i]);
+    // The most promising vector into one reference, moved by fractions of a
+    // sample for as long as that helps: the pixel stage chose it for other
+    // squares, or the decoder's list holds it for other blocks.
+    // The two best single vectors and the best pair, by steps from half a
+    // sample down, at most twice each (more of either gains nothing: measured).
+    const int xstep = 4, xrounds = 2, xtop = 2;
+    const int xcomp = cfg.inter_rd_search >= 2 ? 1 : 0, xcross = xcomp;
+    if (cfg.inter_rd_search >= 1) {
+      bool tried[IRD_LIST] = {};
+      for (int start = 0; start < xtop + xcomp && n < IRD_LIST; start++) {
+        const bool comp = start >= xtop;
+        // Before the compound vectors: the best vector into each reference, together.
+        if (comp && xcross && kinds == 3) {
+          int b0 = -1, b1 = -1;
+          for (int i = 0; i < n; i++) {
+            if (list[i].ref == 0 && (b0 < 0 || est[i] < est[b0])) b0 = i;
+            if (list[i].ref == 1 && (b1 < 0 || est[i] < est[b1])) b1 = i;
+          }
+          if (b0 >= 0 && b1 >= 0) {
+            InterCand k = list[b0];
+            k.ref = 2;
+            memcpy(k.mv2, list[b1].mv, sizeof(k.mv2));
+            bool dup = false;
+            for (int i = 0; i < n; i++) dup |= list[i].same(k);
+            if (!dup) est[n] = measure(k), list[n++] = k;
+          }
+        }
+        const int n0 = n;
+        int from = -1;
+        for (int i = 0; i < n0; i++)
+          if (!tried[i] && (list[i].ref == 2) == comp && (from < 0 || est[i] < est[from])) from = i;
+        if (from < 0) continue;
+        tried[from] = true;
+        InterCand k = list[from];
+        float ke = est[from];
+        for (int step = xstep; step >= (e.hp_ ? 1 : 2); step >>= 1)
+          for (int round = 0; round < xrounds; round++) {
+            InterCand bk = k;
+            float be = ke;
+            for (int dir = 0; dir < (comp ? 8 : 4); dir++) {
+              InterCand t = k;
+              int16_t& v = (dir & 4 ? t.mv2 : t.mv)[(dir >> 1) & 1];
+              v = (int16_t)(v + (dir & 1 ? step : -step));
+              if (av1c_abs(v) > 8000) continue;
+              const float te = measure(t);
+              if (te < be) be = te, bk = t;
+            }
+            if (be >= ke) break;
+            k = bk, ke = be;
+          }
+        if (ke < est[from]) {
+          bool dup = false;
+          for (int i = 0; i < n; i++) dup |= list[i].same(k);
+          if (!dup) est[n] = ke, list[n++] = k;
+        }
+      }
+    }
+    // The most promising pairs with a mask, where that predicts better than their mean.
+    if (e.cfg_.masked_comp > 0 && kinds == 3) {
+      bool tried[IRD_LIST] = {};
+      const int W = 1 << wl, H = 1 << hl;
+      for (int round = 0; round < 2; round++) {
+        int from = -1;
+        for (int i = 0; i < n; i++)
+          if (!tried[i] && list[i].ref == 2 && !list[i].mask && (from < 0 || est[i] < est[from])) from = i;
+        if (from < 0 || n >= IRD_LIST) break;
+        tried[from] = true;
+        InterCand k = list[from];
+        mc_pair(0, c * 4, r * 4, W, H, k, pair_[0], pair_[1]);
+        const float fixed = lambda_sad * bits(k);
+        float be = est[from];
+        int bm = 0;
+        const int options = 2 + (e.cfg_.masked_comp > 1 && has_wedge(wl, hl) ? 32 : 0);
+        for (int o = 0; o < options; o++) {
+          const int mk = o < 2 ? 0x80 | (o << 4) : 0xA0 | (((o - 2) >> 4) << 4) | ((o - 2) & 15);
+          mask_build(W, H, mk, pair_[0], pair_[1]);
+          mask_blend(0, W, H, pair_[0], pair_[1], buf);
+          const float me = (float)inter_satd(r, c, wl, hl, buf) + fixed + lambda_sad * (o < 2 ? 3.0f : 7.5f);
+          if (me < be) be = me, bm = mk;
+        }
+        if (bm) {
+          k.mask = (uint8_t)bm;
+          tried[n] = true;
+          est[n] = be, list[n++] = k;
+        }
+      }
+    }
+    // Each vector into one reference, as an OBMC block where that predicts better.
+    if (e.obmc_ && obmc_possible(r, c, wl, hl)) {
+      obmc_build(r, c, wl, hl, L);
+      uint8_t* const planes[3] = {buf, nullptr, nullptr};
+      const int n0 = n;
+      for (int i = 0; i < n0; i++) {
+        if (list[i].ref == 2) continue;
+        InterCand k = list[i];
+        k.obmc = 1;
+        mc_block(r, c, wl, hl, k, planes, &L);
+        const float oe = (float)inter_satd(r, c, wl, hl, buf) + lambda_sad * (bits(k) + 1.0f);
+        if (oe >= est[i]) continue;
+        if (i == 0 && ibl >= bl) {  // the pixel stage's block stays a candidate
+          if (n < IRD_LIST) est[n] = oe, list[n++] = k;
+        } else {
+          est[i] = oe, list[i] = k;
+        }
+      }
+    }
+    // What is there now: the block, or the blocks inside the square.
+    float now = est[0];
+    if (ibl < bl) {
+      for (int uy = uy0; uy < av1c_min(uy0 + nh8, d.h8); uy++)
+        for (int ux = ux0; ux < av1c_min(ux0 + nw8, d.w8); ux++)
+          mc_rect(0, ux * 8, uy * 8, 8, 8, unit_cand((size_t)uy * d.w8 + ux), buf + (uy - uy0) * 8 * 64 + (ux - ux0) * 8);
+      now = (float)inter_satd(r, c, wl, hl, buf) + lambda_sad * 8.0f * (float)av1c_max(blocks, 1);
+    }
+    const float limit = now * cfg.inter_rd_gate + lambda_sad * 2.0f;
+    int count = 0;
+    bool used[IRD_LIST] = {};
+    if (ibl >= bl) {
+      used[0] = true;  // the block itself is there already; a larger block's part of it comes first
+      if (ibl > bl) out[count++] = list[0];
+    }
+    for (int k = 0; k < most; k++) {
+      int pick = -1;
+      for (int i = 0; i < n; i++)
+        if (!used[i] && est[i] <= limit && (pick < 0 || est[i] < est[pick])) pick = i;
+      if (pick < 0) break;
+      used[pick] = true;
+      out[count++] = list[pick];
+    }
+    return count;
+  }
+
   // intra_predict for a square block.
   void predict(int mode, int angle, int n, bool have_left, bool have_above, const uint8_t* above,
                const uint8_t* left, uint8_t* dst, int stride) {
@@ -1284,8 +2232,10 @@ struct TileEncoder {
     build_edges(plane, r, c, n, have_left, have_above);
     uint8_t* dst = rec.row(y) + x;
     const bool cfl = plane > 0 && m.mode == UV_CFL_PRED;
-    predict(cfl ? DC_PRED : m.mode, m.angle, n, have_left, have_above, edges[plane].above + 16,
-            edges[plane].left + 16, dst, rec.stride);
+    if (plane == 0 && m.fi)
+      filter_intra_predict(m.fi - 1, n, edges[0].above + 16, edges[0].left + 16, dst, rec.stride);
+    else
+      predict_plane(plane, cfl ? DC_PRED : m.mode, m.angle, n, have_left, have_above, dst, rec.stride);
     if (cfl) cfl_add(cfl_alpha_[plane - 1], n, dst, rec.stride);
     {
       const int sub_r = (r & 15) >> ss, sub_c = (c & 15) >> ss, step = N >> 2;
@@ -1356,6 +2306,7 @@ struct TileEncoder {
       const uint32_t h = fuzz(r, c, chroma ? 101 : 100);
       IntraChoice m{(int)(h % 13), 0};
       if (is_directional_mode(m.mode)) m.angle = (int)((h >> 8) % 7) - 3;
+      if (!chroma && cfg.filter_intra && n <= 5 && (h >> 28) % 3 == 0) m = IntraChoice{DC_PRED, 0, 1 + (int)((h >> 24) % 5)};
       if (cfl && (h >> 12) % 4 == 0) {
         cfl_found_[0] = (int)((h >> 16) % 33) - 16;
         cfl_found_[1] = (int)((h >> 22) % 33) - 16;
@@ -1372,10 +2323,13 @@ struct TileEncoder {
     for (int p = p0; p <= p1; p++) build_edges(p, r, c, n, have_left, have_above);
     IntraChoice best{DC_PRED, 0};
     float best_cost = 1e30f;
-    auto eval = [&](int mode, int angle) {
+    const bool with_fi = !chroma && cfg.filter_intra && n <= 5;
+    const uint16_t* fi_icdf = cdf.filter_intra[3 * av1c_min(n, 5) - 6];
+    auto eval = [&](int mode, int angle, int fi = 0) {
       uint32_t sad = 0;
       for (int p = p0; p <= p1; p++) {
-        predict(mode, angle, n, have_left, have_above, edges[p].above + 16, edges[p].left + 16, pred, 64);
+        if (fi) filter_intra_predict(fi - 1, n, edges[p].above + 16, edges[p].left + 16, pred, 64);
+        else predict_plane(p, mode, angle, n, have_left, have_above, pred, 64);
         const Plane& sp = src.p[p];
         if (satd) {
           const int h = N >= 8 ? 8 : 4;
@@ -1392,10 +2346,14 @@ struct TileEncoder {
       }
       float bits = symbol_bits(mode_icdf, mode);
       if (is_directional_mode(mode)) bits += symbol_bits(cdf.angle_delta[mode - V_PRED], angle + MAX_ANGLE_DELTA);
+      if (with_fi && mode == DC_PRED) {
+        bits += symbol_bits(fi_icdf, fi != 0);
+        if (fi) bits += symbol_bits(cdf.filter_intra_mode, fi - 1);
+      }
       const float cost = sad + lambda_sad * bits;
       if (cost < best_cost) {
         best_cost = cost;
-        best = IntraChoice{mode, angle};
+        best = IntraChoice{mode, angle, fi};
       }
       if (top) {
         int at = nfound;
@@ -1406,7 +2364,7 @@ struct TileEncoder {
             top[k] = top[k - 1];
             top_cost[k] = top_cost[k - 1];
           }
-          top[at] = IntraChoice{mode, angle};
+          top[at] = IntraChoice{mode, angle, fi};
           top_cost[at] = cost;
           *found = nfound;
         }
@@ -1415,6 +2373,8 @@ struct TileEncoder {
     };
     static const uint8_t nondir[] = {DC_PRED, PAETH_PRED, SMOOTH_PRED, SMOOTH_V_PRED, SMOOTH_H_PRED};
     for (int mode : nondir) eval(mode, 0);
+    if (with_fi)
+      for (int fi = 1; fi <= 5; fi++) eval(DC_PRED, 0, fi);
     // Chroma from luma: per plane the alpha that fits best, measured as the others.
     float cfl_cost = 1e30f;
     if (cfl) {
@@ -1470,6 +2430,13 @@ struct TileEncoder {
 
   // ---- block ---------------------------------------------------------------
 
+  // filter_intra_mode_info of a block of side 1 << bl whose luma is predicted as m says.
+  void write_filter_intra(int bl, const IntraChoice& m) {
+    if (!e.cfg_.filter_intra || m.mode != DC_PRED || bl > 5) return;
+    ec.symbol(m.fi != 0, cdf.filter_intra[3 * bl - 6], 2);  // by MiSize
+    if (m.fi) ec.symbol(m.fi - 1, cdf.filter_intra_mode, 5);
+  }
+
   // The CDF of the luma mode of the block at (r, c) of a key frame.
   uint16_t* key_ymode_cdf(int r, int c) {
     const bool avail_u = is_inside(r - 1, c), avail_l = is_inside(r, c - 1);
@@ -1487,7 +2454,7 @@ struct TileEncoder {
   }
 
   int key_ytx(int r, int c, int bl, const KeyChoice& ch) {
-    return ch.ytx1 ? ch.ytx1 - 1 : key_ytx(r, c, bl, ch.y.mode);
+    return ch.ytx1 ? ch.ytx1 - 1 : key_ytx(r, c, bl, intra_dir(ch.y));
   }
   // The types a luma block is coded with on trial besides the one of its
   // mode (intra_tx_search): those every set of intra types has.
@@ -1508,8 +2475,8 @@ struct TileEncoder {
     uint16_t* ymode_cdf = key_ymode_cdf(r, c);
 
     const IntraChoice ym = forced ? forced->y : search_mode(false, r, c, bl, avail_l, avail_u, ymode_cdf);
-    const int ymode = ym.mode;
-    const int ytx = forced ? key_ytx(r, c, bl, *forced) : key_ytx(r, c, bl, ymode);
+    const int ymode = ym.mode, ydir = intra_dir(ym);
+    const int ytx = forced ? key_ytx(r, c, bl, *forced) : key_ytx(r, c, bl, intra_dir(ym));
     int eob[3];
     eob[0] = code_tb(0, r, c, bl, ym, ytx, avail_l, avail_u, levels[0]);
 
@@ -1541,18 +2508,21 @@ struct TileEncoder {
     if (uvmode == UV_CFL_PRED) write_cfl(cfl_alpha_);
     if (is_directional_mode(uvmode))
       ec.symbol(uvm.angle + MAX_ANGLE_DELTA, cdf.angle_delta[uvmode - V_PRED], 7);
+    write_filter_intra(bl, ym);
 
     if (skip) {
       reset_block_context(r, c, n4);
     } else {
-      write_coeffs(0, x, y, bl, bl, ytx, ymode, false, levels[0], eob[0]);
+      write_coeffs(0, x, y, bl, bl, ytx, ydir, false, levels[0], eob[0]);
       write_coeffs(1, x >> 1, y >> 1, cn, cn, uvtx, ymode, false, levels[1], eob[1]);
       write_coeffs(2, x >> 1, y >> 1, cn, cn, uvtx, ymode, false, levels[2], eob[2]);
     }
 
     for (int i = 0; i < n4; i++) {
       memset(&mi(e.mi_bl_, r + i, c), bl, n4);
+      memset(&mi(e.mi_bh_, r + i, c), bl, n4);
       memset(&mi(e.mi_ymode_, r + i, c), ymode, n4);
+      memset(&mi(e.mi_uvmode_, r + i, c), uvmode, n4);
       memset(&mi(e.mi_skip_, r + i, c), skip, n4);
     }
   }
@@ -1570,39 +2540,41 @@ struct TileEncoder {
   // (save) or back from it: the reconstruction, the contexts of the
   // coefficients, the block sizes, modes and skip flags, the flags of what is
   // decoded and whether the superblock has named its CDEF strength.
-  void key_state(KeySnap& s, int r, int c, int bl, bool save) {
-    const int n4 = 1 << (bl - 2);
+  void key_state(KeySnap& s, int r, int c, int bl, bool save) { key_state(s, r, c, bl, bl, save); }
+  // The same for a block 1 << wl samples wide and 1 << hl high.
+  void key_state(KeySnap& s, int r, int c, int wl, int hl, bool save) {
+    const int nw = 1 << (wl - 2), nh = 1 << (hl - 2);
     for (int p = 0; p < 3; p++) {
       const int ss = p > 0;
       Plane& rec = e.recon_.p[p];
-      const int N = (4 * n4) >> ss, x = (c * 4) >> ss, y = (r * 4) >> ss;
+      const int W = (4 * nw) >> ss, H = (4 * nh) >> ss, x = (c * 4) >> ss, y = (r * 4) >> ss;
       uint8_t* buf = p == 0 ? s.y : (p == 1 ? s.u : s.v);
-      const int w = av1c_min(N, rec.stride - x), h = av1c_min(N, rec.rows - y);
+      const int w = av1c_min(W, rec.stride - x), h = av1c_min(H, rec.rows - y);
       for (int i = 0; i < h; i++) {
-        if (save) memcpy(buf + i * N, rec.row(y + i) + x, w);
-        else memcpy(rec.row(y + i) + x, buf + i * N, w);
+        if (save) memcpy(buf + i * W, rec.row(y + i) + x, w);
+        else memcpy(rec.row(y + i) + x, buf + i * W, w);
       }
-      const int n = n4 >> ss;
       uint8_t* ctx[4] = {above_level[p].data() + (c >> ss), above_dc[p].data() + (c >> ss),
                          left_level[p].data() + (r >> ss), left_dc[p].data() + (r >> ss)};
       for (int k = 0; k < 4; k++) {
+        const int n = (k < 2 ? nw : nh) >> ss;
         if (save) memcpy(s.ctx[p][k], ctx[k], n);
         else memcpy(ctx[k], s.ctx[p][k], n);
       }
     }
-    std::vector<uint8_t>* mis[3] = {&e.mi_bl_, &e.mi_ymode_, &e.mi_skip_};
-    const int h4 = av1c_min(n4, e.mi_rows_ - r), w4 = av1c_min(n4, e.mi_cols_ - c);
-    for (int k = 0; k < 3; k++)
+    std::vector<uint8_t>* mis[5] = {&e.mi_bl_, &e.mi_bh_, &e.mi_ymode_, &e.mi_skip_, &e.mi_uvmode_};
+    const int h4 = av1c_min(nh, e.mi_rows_ - r), w4 = av1c_min(nw, e.mi_cols_ - c);
+    for (int k = 0; k < 5; k++)
       for (int i = 0; i < h4; i++) {
         if (save) memcpy(s.mi[k] + i * 16, &mi(*mis[k], r + i, c), w4);
         else memcpy(&mi(*mis[k], r + i, c), s.mi[k] + i * 16, w4);
       }
     if (ird) {
-      std::vector<uint8_t>* more[5] = {&e.mi_ref_, &e.mi_ref2_, &e.mi_skip_mode_, &e.mi_tx_, &e.mi_filt_};
+      std::vector<uint8_t>* more[7] = {&e.mi_ref_, &e.mi_ref2_, &e.mi_skip_mode_, &e.mi_tx_, &e.mi_txh_, &e.mi_filt_, &e.mi_cgi_};
       std::vector<int16_t>* mvs[2] = {&e.mi_mv_, &e.mi_mv2_};
       for (int i = 0; i < h4; i++) {
         const size_t at = (size_t)(r + i) * e.mi_stride_ + c;
-        for (int k = 0; k < 5; k++) {
+        for (int k = 0; k < 7; k++) {
           if (save) memcpy(s.mi8[k] + i * 16, more[k]->data() + at, w4);
           else memcpy(more[k]->data() + at, s.mi8[k] + i * 16, w4);
         }
@@ -1613,6 +2585,7 @@ struct TileEncoder {
         if (save) memcpy(s.stamp + i * 16, e.mi_stamp_.data() + at, (size_t)w4 * sizeof(uint32_t));
         else memcpy(e.mi_stamp_.data() + at, s.stamp + i * 16, (size_t)w4 * sizeof(uint32_t));
       }
+      if (e.mc_on_) inter_state(s, r, c, wl, hl, save);
     }
     if (save) {
       memcpy(s.decoded, block_decoded, sizeof(block_decoded));
@@ -1644,6 +2617,22 @@ struct TileEncoder {
     return sse;
   }
 
+  // The same for 1 << wn by 1 << hn samples of the plane.
+  uint64_t key_sse(int p, int r, int c, int wn, int hn) {
+    const int ss = p > 0, x = (c * 4) >> ss, y = (r * 4) >> ss;
+    const Plane& rec = e.recon_.p[p];
+    const Plane& sp = src.p[p];
+    uint64_t sse = 0;
+    for (int i = 0; i < 1 << hn; i++) {
+      const uint8_t* a = sp.row(y + i) + x;
+      const uint8_t* b = rec.row(y + i) + x;
+      uint32_t row = 0;
+      for (int j = 0; j < 1 << wn; j++) row += (uint32_t)((a[j] - b[j]) * (a[j] - b[j]));
+      sse += row;
+    }
+    return sse;
+  }
+
   // Codes the block at (r, c) with the modes that cost least, counting, and
   // returns the cost; `out` are the modes.
   double rd_block(int r, int c, int bl, KeyChoice& out) {
@@ -1666,9 +2655,10 @@ struct TileEncoder {
         const uint64_t b0 = ec.dry_bits();
         ec.symbol(m.mode, ymode_cdf, 13);
         if (is_directional_mode(m.mode)) ec.symbol(m.angle + MAX_ANGLE_DELTA, cdf.angle_delta[m.mode - V_PRED], 7);
+        write_filter_intra(bl, m);
         const int eob = code_tb(0, r, c, bl, m, ytx, avail_l, avail_u, levels[0]);
         if (eob) {
-          write_coeffs(0, x, y, bl, bl, ytx, m.mode, false, levels[0], eob);
+          write_coeffs(0, x, y, bl, bl, ytx, intra_dir(m), false, levels[0], eob);
           for (int k = 0; k < 4; k++) memcpy(ctx[k], keep[k], n4);
         }
         const double cost = (double)key_sse(0, r, c, bl) + key_lambda_ * (double)(ec.dry_bits() - b0);
@@ -1679,10 +2669,10 @@ struct TileEncoder {
         }
       };
       plain_quant_ = e.cfg_.intra_rdoq_trials == 0;
-      for (int i = 0; i < nc; i++) trial(cand[i], key_ytx(r, c, bl, cand[i].mode), 0);
+      for (int i = 0; i < nc; i++) trial(cand[i], key_ytx(r, c, bl, intra_dir(cand[i])), 0);
       // The other transform types, with the mode that won.
       const IntraChoice won = out.y;
-      const int nt = ytx_trials(r, c, bl, won.mode, types);
+      const int nt = ytx_trials(r, c, bl, intra_dir(won), types);
       for (int i = 0; i < nt; i++) trial(won, types[i], types[i] + 1);
       plain_quant_ = false;
     }
@@ -1757,12 +2747,13 @@ struct TileEncoder {
   // which changes the reconstruction, and say so in InterData for the filters.
 
   // The flags the edges of later intra blocks ask for.
-  void mark_decoded(int r, int c, int bl) {
+  void mark_decoded(int r, int c, int bl) { mark_decoded(r, c, bl, bl); }
+  void mark_decoded(int r, int c, int wl, int hl) {
     for (int p = 0; p < 3; p++) {
-      const int ss = p > 0, n = (1 << (bl - 2)) >> ss;
+      const int ss = p > 0, nw = (1 << (wl - 2)) >> ss, nh = (1 << (hl - 2)) >> ss;
       const int sub_r = (r & 15) >> ss, sub_c = (c & 15) >> ss;
-      for (int i = 0; i < n; i++)
-        for (int j = 0; j < n; j++) decoded(p, sub_r + i, sub_c + j) = 1;
+      for (int i = 0; i < nh; i++)
+        for (int j = 0; j < nw; j++) decoded(p, sub_r + i, sub_c + j) = 1;
     }
   }
 
@@ -1775,7 +2766,7 @@ struct TileEncoder {
     const bool avail_u = is_inside(r - 1, c), avail_l = is_inside(r, c - 1);
     const bool above_intra = avail_u && mi(e.mi_ref_, r - 1, c) <= INTRA_FRAME;
     const bool left_intra = avail_l && mi(e.mi_ref_, r, c - 1) <= INTRA_FRAME;
-    const int ymode = ch.y.mode, uvmode = ch.uv.mode;
+    const int ymode = ch.y.mode, uvmode = ch.uv.mode, ydir = intra_dir(ch.y);
     const int ytx = key_ytx(r, c, bl, ch);
     const int uvtx = cn >= 5 ? DCT_DCT : mode_to_txfm(uvmode);
     int eob[3];
@@ -1815,12 +2806,13 @@ struct TileEncoder {
     if (uvmode == UV_CFL_PRED) write_cfl(ch.cfl);
     if (is_directional_mode(uvmode))
       ec.symbol(ch.uv.angle + MAX_ANGLE_DELTA, cdf.angle_delta[uvmode - V_PRED], 7);
+    write_filter_intra(bl, ch.y);
     {
       // read_block_tx_size, as encode_intra_in_inter: the transform of the size of the block.
       const int max_depth = spec::Max_Tx_Depth[mi_size];
       int above_w = 0, left_h = 0;
       if (avail_u) above_w = 1 << (above_intra ? mi(e.mi_tx_, r - 1, c) : mi(e.mi_bl_, r - 1, c));
-      if (avail_l) left_h = 1 << (left_intra ? mi(e.mi_tx_, r, c - 1) : mi(e.mi_bl_, r, c - 1));
+      if (avail_l) left_h = 1 << (left_intra ? mi(e.mi_txh_, r, c - 1) : mi(e.mi_bh_, r, c - 1));
       const int ctx = (above_w >= (1 << bl)) + (left_h >= (1 << bl));
       uint16_t* depth_cdf = max_depth == 4 ? cdf.tx_64x64[ctx]
                             : (max_depth == 3 ? cdf.tx_32x32[ctx]
@@ -1831,17 +2823,20 @@ struct TileEncoder {
     if (skip) {
       reset_block_context(r, c, n4);
     } else {
-      write_coeffs(0, x, y, bl, bl, ytx, ymode, false, levels[0], eob[0]);
+      write_coeffs(0, x, y, bl, bl, ytx, ydir, false, levels[0], eob[0]);
       write_coeffs(1, x >> 1, y >> 1, cn, cn, uvtx, ymode, false, levels[1], eob[1]);
       write_coeffs(2, x >> 1, y >> 1, cn, cn, uvtx, ymode, false, levels[2], eob[2]);
     }
     for (int i = 0; i < n4; i++) {
       memset(&mi(e.mi_bl_, r + i, c), bl, n4);
+      memset(&mi(e.mi_bh_, r + i, c), bl, n4);
       memset(&mi(e.mi_ymode_, r + i, c), ymode, n4);
+      memset(&mi(e.mi_uvmode_, r + i, c), uvmode, n4);
       memset(&mi(e.mi_skip_, r + i, c), skip, n4);
       memset(&mi(e.mi_ref_, r + i, c), INTRA_FRAME, n4);
       memset(&mi(e.mi_ref2_, r + i, c), 0, n4);
       memset(&mi(e.mi_tx_, r + i, c), bl, n4);
+      memset(&mi(e.mi_txh_, r + i, c), bl, n4);
       for (int j = 0; j < n4; j++) {
         mi_mv(r + i, c + j)[0] = mi_mv(r + i, c + j)[1] = 0;
         e.mi_stamp_[(size_t)(r + i) * e.mi_stride_ + c + j] = e.stamp_;
@@ -1911,9 +2906,10 @@ struct TileEncoder {
         const uint64_t b0 = ec.dry_bits();
         ec.symbol(m.mode, ymode_cdf, 13);
         if (is_directional_mode(m.mode)) ec.symbol(m.angle + MAX_ANGLE_DELTA, cdf.angle_delta[m.mode - V_PRED], 7);
+        write_filter_intra(bl, m);
         const int eob = code_tb(0, r, c, bl, m, ytx, avail_l, avail_u, levels[0]);
         if (eob) {
-          write_coeffs(0, x, y, bl, bl, ytx, m.mode, false, levels[0], eob);
+          write_coeffs(0, x, y, bl, bl, ytx, intra_dir(m), false, levels[0], eob);
           for (int k = 0; k < 4; k++) memcpy(ctx[k], keep[k], n4);
         }
         const double cost = (double)key_sse(0, r, c, bl) + key_lambda_ * (double)(ec.dry_bits() - b0);
@@ -1935,7 +2931,7 @@ struct TileEncoder {
       };
       const bool plain = e.cfg_.intra_rdoq > 0 && e.cfg_.intra_rdoq_trials == 0;
       plain_quant_ = plain;
-      for (int i = 0; i < nc; i++) trial(cand[i], key_ytx(r, c, bl, cand[i].mode), 0);
+      for (int i = 0; i < nc; i++) trial(cand[i], key_ytx(r, c, bl, intra_dir(cand[i])), 0);
       if (luma) *luma = best;
       if (best >= limit) {
         plain_quant_ = false;
@@ -1943,7 +2939,7 @@ struct TileEncoder {
       }
       // The other transform types, with the mode that won.
       const IntraChoice won = out.y;
-      const int nt = ytx_trials(r, c, bl, won.mode, types);
+      const int nt = ytx_trials(r, c, bl, intra_dir(won), types);
       for (int i = 0; i < nt; i++) trial(won, types[i], types[i] + 1);
       plain_quant_ = false;
       // The trials quantized the plain way: the block is coded again.
@@ -1964,6 +2960,38 @@ struct TileEncoder {
     *bits = ec.dry_bits() - b0;
     return (double)(key_sse(0, r, c, bl) + key_sse(1, r, c, cn) + key_sse(2, r, c, cn)) +
            key_lambda_ * (double)*bits;
+  }
+
+  // Decides the inter block 1 << wl samples wide and 1 << hl high at (r, c),
+  // half of a square: the candidate that costs least, which it leaves coded
+  // (counting). Returns what that costs.
+  double ird_rect(int r, int c, int wl, int hl) {
+    const int lvl = av1c_max(wl, hl) - 3;
+    KeySnap& before = rsnap_[0][lvl];
+    InterCand cands[IRD_CANDS];
+    ObmcLayers& L = obmc_rect_;
+    const int nc = inter_cands(r, c, wl, hl, 0, cands, L, av1c_min(e.cfg_.rect, (int)IRD_CANDS - 1));
+    if (nc == 0) return 1e300;
+    auto coded = [&]() {
+      const uint64_t b0 = ec.dry_bits();
+      encode_inter_block(r, c, wl, hl);
+      return key_lambda_ * (double)(ec.dry_bits() - b0) +
+             (double)(key_sse(0, r, c, wl, hl) + key_sse(1, r, c, wl - 1, hl - 1) + key_sse(2, r, c, wl - 1, hl - 1));
+    };
+    int won = 0;
+    if (nc > 1) {
+      key_state(before, r, c, wl, hl, true);
+      double best = 1e300;
+      for (int i = 0; i < nc; i++) {
+        if (i) key_state(before, r, c, wl, hl, false);
+        inter_make(r, c, wl, hl, cands[i], &L, 1);
+        const double v = coded();
+        if (v < best) best = v, won = i;
+      }
+      key_state(before, r, c, wl, hl, false);
+    }
+    inter_make(r, c, wl, hl, cands[won], &L);
+    return coded();
   }
 
   void ird_set(int r, int c, int bl, int kind, const KeyChoice& choice) {
@@ -2003,42 +3031,97 @@ struct TileEncoder {
     KeyChoice choice{};
     if (!must_split) {
       const double none = key_lambda_ * SymbolEncoder::cost_q8(pc, PARTITION_NONE);
-      if (ibl == bl) {
+      // The inter blocks coded on trial besides the one that is there (inter_rd).
+      InterCand cands[IRD_CANDS];
+      const int nc = e.mc_on_ ? inter_cands(r, c, bl, ibl, cands) : 0;
+      bool dirty = false;      // the square is not as `before` has it
+      bool no_residual = false;  // the best inter block has none
+      auto coded = [&]() {
         const uint64_t b0 = ec.dry_bits();
         encode_inter_block(r, c, bl);
         const uint64_t bits = ec.dry_bits() - b0;
-        inter_cost = none + key_lambda_ * (double)bits +
-                     (double)(key_sse(0, r, c, bl) + key_sse(1, r, c, bl - 1) + key_sse(2, r, c, bl - 1));
-        best = inter_cost;
-        kind = 0;
+        const double cost = none + key_lambda_ * (double)bits +
+                            (double)(key_sse(0, r, c, bl) + key_sse(1, r, c, bl - 1) + key_sse(2, r, c, bl - 1));
+        dirty = true;
+        if (cost < best) {
+          best = inter_cost = cost;
+          kind = 0;
+          no_residual = mi(e.mi_skip_, r, c) != 0;
+          key_state(kept, r, c, bl, true);
+        }
+      };
+      if (ibl == bl) {
+        coded();
         // A block without a residual is predicted well enough.
-        if (mi(e.mi_skip_, r, c)) {
+        if (no_residual && nc == 0) {
           ird_set(r, c, bl, 0, choice);
           return best;
         }
-        key_state(kept, r, c, bl, true);
+      }
+      const int xfast = 1;  // candidates are compared with DCTs alone
+      int won = -1;
+      for (int i = 0; i < nc; i++) {
+        if (dirty) key_state(before, r, c, bl, false);
+        const double b0 = best;
+        inter_make(r, c, bl, bl, cands[i], &obmc_[bl - 3], xfast);
+        coded();
+        if (best < b0) won = i;
+      }
+      // The winner again, with the transforms chosen as carefully as those of the other blocks.
+      if (won >= 0) {
         key_state(before, r, c, bl, false);
+        inter_make(r, c, bl, bl, cands[won], &obmc_[bl - 3]);
+        coded();
       }
-      KeyChoice ch{};
-      uint64_t ibits = 0;
-      // The luma block alone tells when the intra block has lost: against
-      // the inter block, and by more than smaller blocks could make up.
-      double luma = 0;
-      const double intra =
-          none + ird_block(r, c, bl, ch, &ibits, kind == 0 ? (double)cfg.intra_rd_exit * inter_cost - none : 1e300, &luma);
-      if (intra >= 1e300) {
-        if (none + luma > (double)cfg.intra_rd_prune * inter_cost) smaller = false;
+      // An inter block without a residual is predicted well enough: no intra
+      // block, and nothing smaller unless the pixel stage made that.
+      if (kind == 0 && no_residual) {
+        smaller = false;
+        if (ibl >= bl) {
+          key_state(kept, r, c, bl, false);
+          ird_set(r, c, bl, 0, choice);
+          return best;
+        }
       } else {
-        // Not where it has few bits for its size already.
-        if ((double)ibits < (double)cfg.intra_rd_split * 256.0 * (double)(n4 * n4 / 4)) smaller = false;
-        if (cfg.key_rd_prune && mi(e.mi_skip_, r, c)) smaller = false;
-        if (intra > (double)cfg.intra_rd_prune * inter_cost) smaller = false;
+        if (dirty) key_state(before, r, c, bl, false);
+        KeyChoice ch{};
+        uint64_t ibits = 0;
+        // The luma block alone tells when the intra block has lost: against
+        // the inter block, and by more than smaller blocks could make up.
+        double luma = 0;
+        const double intra = none + ird_block(r, c, bl, ch, &ibits,
+                                              kind == 0 ? (double)cfg.intra_rd_exit * inter_cost - none : 1e300, &luma);
+        if (intra >= 1e300) {
+          if (none + luma > (double)cfg.intra_rd_prune * inter_cost) smaller = false;
+        } else {
+          // Not where it has few bits for its size already.
+          if ((double)ibits < (double)cfg.intra_rd_split * 256.0 * (double)(n4 * n4 / 4)) smaller = false;
+          if (cfg.key_rd_prune && mi(e.mi_skip_, r, c)) smaller = false;
+          if (intra > (double)cfg.intra_rd_prune * inter_cost) smaller = false;
+        }
+        if (intra < best) {
+          best = intra;
+          kind = 1;
+          choice = ch;
+          key_state(kept, r, c, bl, true);
+        }
       }
-      if (intra < best) {
-        best = intra;
-        kind = 1;
-        choice = ch;
-        key_state(kept, r, c, bl, true);
+      // The square as two inter blocks, one above the other or side by
+      // side: each the candidate that costs least.
+      const double xbias = (double)cfg.rect_bias;
+      if (e.rect_ && bl >= 4 && r + n4 <= e.mi_rows_ && c + n4 <= e.mi_cols_ && !(kind == 0 && no_residual)) {
+        for (int part = 1; part <= 2; part++) {
+          key_state(before, r, c, bl, false);
+          double cost = key_lambda_ * SymbolEncoder::cost_q8(pc, part == 1 ? PARTITION_HORZ : PARTITION_VERT);
+          for (int k = 0; k < 2 && cost * xbias < best; k++)
+            cost += ird_rect(r + (part == 1 ? k * half : 0), c + (part == 2 ? k * half : 0), part == 1 ? bl : bl - 1,
+                             part == 1 ? bl - 1 : bl);
+          if (cost * xbias < best) {
+            best = cost * xbias;
+            kind = 0;
+            key_state(kept, r, c, bl, true);
+          }
+        }
       }
       key_state(before, r, c, bl, false);
     }
@@ -2052,11 +3135,21 @@ struct TileEncoder {
     return best;
   }
 
-  void reset_block_context(int r, int c, int n4) {
+  void reset_block_context(int r, int c, int n4) { reset_block_context(r, c, n4, n4); }
+  void reset_block_context(int r, int c, int w4, int h4) {
     for (int p = 0; p < 3; p++) {
       const int ss = p > 0;
-      for (int i = c >> ss; i < ((c + n4) >> ss); i++) above_level[p][i] = above_dc[p][i] = 0;
-      for (int i = r >> ss; i < ((r + n4) >> ss); i++) left_level[p][i] = left_dc[p][i] = 0;
+      for (int i = c >> ss; i < ((c + w4) >> ss); i++) above_level[p][i] = above_dc[p][i] = 0;
+      for (int i = r >> ss; i < ((r + h4) >> ss); i++) left_level[p][i] = left_dc[p][i] = 0;
+    }
+  }
+
+  // What a block w4 by h4 MI units leaves in InterTxSizes: transform blocks
+  // 1 << wl samples wide and 1 << hl high.
+  void set_mi_tx(int r, int c, int w4, int h4, int wl, int hl) {
+    for (int i = 0; i < h4; i++) {
+      memset(&mi(e.mi_tx_, r + i, c), wl, w4);
+      memset(&mi(e.mi_txh_, r + i, c), hl, w4);
     }
   }
 
@@ -2157,7 +3250,7 @@ struct TileEncoder {
     for (int i = 0; i < end4;) {
       const int mr = r + delta_row + i, mc = c + delta_col;
       if (!is_inside(mr, mc)) break;
-      int len = av1c_min(bh4, 1 << (mi(e.mi_bl_, mr, mc) - 2));
+      int len = av1c_min(bh4, 1 << (mi(e.mi_bh_, mr, mc) - 2));
       if (far) len = av1c_max(2, len);
       if (bh4 >= 16) len = av1c_max(4, len);
       add_ref_mv(mr, mc, len * 2, s, found, new_count);
@@ -2222,28 +3315,31 @@ struct TileEncoder {
 
   // Find MV stack process for a block with the references stack_ref and
   // stack_ref2, without global motion and without temporal candidates.
-  void find_mv_stack(int r, int c, int bl, MvStack& s) {
-    const int b4 = 1 << (bl - 2);
+  void find_mv_stack(int r, int c, int bl, MvStack& s) { find_mv_stack(r, c, bl, bl, s); }
+  // The same for a block 1 << wl samples wide and 1 << hl high.
+  void find_mv_stack(int r, int c, int wl, int hl, MvStack& s) {
+    const int bw4 = 1 << (wl - 2), bh4 = 1 << (hl - 2);
     memset(&s, 0, sizeof(s));
     int new_count = 0, found = 0;
-    scan_row(r, c, b4, -1, s, found, new_count);
+    scan_row(r, c, bw4, -1, s, found, new_count);
     int found_above = found;
     found = 0;
-    scan_col(r, c, b4, -1, s, found, new_count);
+    scan_col(r, c, bh4, -1, s, found, new_count);
     int found_left = found;
     found = 0;
-    if (b4 <= 16) scan_point(r, c, -1, b4, s, found, new_count);
+    // (Whether the block has a top right is whether that is coded: see scan_point.)
+    if (av1c_max(bw4, bh4) <= 16) scan_point(r, c, -1, bw4, s, found, new_count);
     if (found) found_above = 1;
     const int close_matches = found_above + found_left;
     const int num_nearest = s.num, num_new = new_count;
     for (int i = 0; i < num_nearest; i++) s.weight[i] += REF_CAT_LEVEL;
     s.zero_ctx = 0;
     if (e.use_mf_) {  // temporal scan process
-      const int step = b4 >= 16 ? 4 : 2;
-      for (int dr = 0; dr < av1c_min(b4, 16); dr += step)
-        for (int dc = 0; dc < av1c_min(b4, 16); dc += step) add_tpl_ref_mv(r, c, dr, dc, s);
-      if (b4 >= 2 && b4 < 16) {
-        const int pos[3][2] = {{b4, -2}, {b4, b4}, {b4 - 2, b4}};
+      const int step_h = bh4 >= 16 ? 4 : 2, step_w = bw4 >= 16 ? 4 : 2;
+      for (int dr = 0; dr < av1c_min(bh4, 16); dr += step_h)
+        for (int dc = 0; dc < av1c_min(bw4, 16); dc += step_w) add_tpl_ref_mv(r, c, dr, dc, s);
+      if (bh4 >= 2 && bh4 < 16 && bw4 >= 2 && bw4 < 16) {
+        const int pos[3][2] = {{bh4, -2}, {bh4, bw4}, {bh4 - 2, bw4}};
         for (int i = 0; i < 3; i++) {
           const int row = (r & 15) + pos[i][0], col = (c & 15) + pos[i][1];
           if (row >= 0 && row < 16 && col >= 0 && col < 16) add_tpl_ref_mv(r, c, pos[i][0], pos[i][1], s);
@@ -2253,24 +3349,24 @@ struct TileEncoder {
     scan_point(r, c, -1, -1, s, found, new_count);
     if (found) found_above = 1;
     found = 0;
-    scan_row(r, c, b4, -3, s, found, new_count);
+    scan_row(r, c, bw4, -3, s, found, new_count);
     if (found) found_above = 1;
     found = 0;
-    scan_col(r, c, b4, -3, s, found, new_count);
+    scan_col(r, c, bh4, -3, s, found, new_count);
     if (found) found_left = 1;
     found = 0;
-    if (b4 > 1) scan_row(r, c, b4, -5, s, found, new_count);
+    if (bh4 > 1) scan_row(r, c, bw4, -5, s, found, new_count);
     if (found) found_above = 1;
     found = 0;
-    if (b4 > 1) scan_col(r, c, b4, -5, s, found, new_count);
+    if (bw4 > 1) scan_col(r, c, bh4, -5, s, found, new_count);
     if (found) found_left = 1;
     const int total_matches = found_above + found_left;
     sort_stack(s, 0, num_nearest);
     sort_stack(s, num_nearest, s.num);
 
     if (s.num < 2) {  // extra search process
-      const int w4 = av1c_min(av1c_min(16, b4), e.mi_cols_ - c);
-      const int h4 = av1c_min(av1c_min(16, b4), e.mi_rows_ - r);
+      const int w4 = av1c_min(av1c_min(16, bw4), e.mi_cols_ - c);
+      const int h4 = av1c_min(av1c_min(16, bh4), e.mi_rows_ - r);
       const int num4 = av1c_min(w4, h4);
       // Compound blocks: vectors of neighbours into the same reference
       // (RefIdMvs) and into another one (RefDiffMvs), per list. A vector into
@@ -2312,7 +3408,7 @@ struct TileEncoder {
               s.num++;
             }
           }
-          idx += 1 << (mi(e.mi_bl_, mr, mc) - 2);
+          idx += 1 << (mi(pass == 0 ? e.mi_bl_ : e.mi_bh_, mr, mc) - 2);
         }
       }
       if (stack_ref2) {
@@ -2347,14 +3443,14 @@ struct TileEncoder {
       }
       s.drl_ctx[i] = (uint8_t)z;
     }
-    const int border = MV_BORDER + (4 * b4) * 8;
-    const int top = -(r * 4 * 8), bottom = (e.mi_rows_ - b4 - r) * 4 * 8;
-    const int left = -(c * 4 * 8), right = (e.mi_cols_ - b4 - c) * 4 * 8;
+    const int border_r = MV_BORDER + (4 * bh4) * 8, border_c = MV_BORDER + (4 * bw4) * 8;
+    const int top = -(r * 4 * 8), bottom = (e.mi_rows_ - bh4 - r) * 4 * 8;
+    const int left = -(c * 4 * 8), right = (e.mi_cols_ - bw4 - c) * 4 * 8;
     for (int i = 0; i < s.num; i++) {
-      s.mv[i][0] = (int16_t)av1c_clamp(s.mv[i][0], top - border, bottom + border);
-      s.mv[i][1] = (int16_t)av1c_clamp(s.mv[i][1], left - border, right + border);
-      s.mv2[i][0] = (int16_t)av1c_clamp(s.mv2[i][0], top - border, bottom + border);
-      s.mv2[i][1] = (int16_t)av1c_clamp(s.mv2[i][1], left - border, right + border);
+      s.mv[i][0] = (int16_t)av1c_clamp(s.mv[i][0], top - border_r, bottom + border_r);
+      s.mv[i][1] = (int16_t)av1c_clamp(s.mv[i][1], left - border_c, right + border_c);
+      s.mv2[i][0] = (int16_t)av1c_clamp(s.mv2[i][0], top - border_r, bottom + border_r);
+      s.mv2[i][1] = (int16_t)av1c_clamp(s.mv2[i][1], left - border_c, right + border_c);
     }
     if (close_matches == 0) {
       s.new_ctx = av1c_min(total_matches, 1);
@@ -2416,7 +3512,7 @@ struct TileEncoder {
       const bool top_edge = (r & ((1 << (bl - 2)) - 1)) == 0;
       const bool left_edge = (c & ((1 << (bl - 2)) - 1)) == 0;
       const int above_w = top_edge && !avail_u ? 64 : 1 << mi(e.mi_tx_, r - 1, c);
-      const int left_h = left_edge && !avail_l ? 64 : 1 << mi(e.mi_tx_, r, c - 1);
+      const int left_h = left_edge && !avail_l ? 64 : 1 << mi(e.mi_txh_, r, c - 1);
       const int ctx = (n != bl) * 3 + (TX_64X64 - (bl - 2)) * 6 + (above_w < (1 << n)) +
                       (left_h < (1 << n));
       ec.symbol(split, cdf.txfm_split[ctx], 2);
@@ -2428,7 +3524,31 @@ struct TileEncoder {
       write_var_tx(r + h, c, n - 1, depth + 1, tx, bl, avail_u, avail_l);
       write_var_tx(r + h, c + h, n - 1, depth + 1, tx, bl, avail_u, avail_l);
     } else {
-      for (int i = 0; i < n4; i++) memset(&mi(e.mi_tx_, r + i, c), n, n4);
+      set_mi_tx(r, c, n4, n4, n, n);
+    }
+  }
+
+  // read_block_tx_size of an inter block twice as long as it is wide
+  // (1 << wl by 1 << hl samples), with residual: one transform block, or
+  // (two) two square ones, which are not split further.
+  void write_rect_tx(int r, int c, int wl, int hl, bool two, bool avail_u, bool avail_l) {
+    const int bl = av1c_max(wl, hl), s = av1c_min(wl, hl), w4 = 1 << (wl - 2), h4 = 1 << (hl - 2);
+    const int base = (TX_64X64 - (bl - 2)) * 6;
+    {
+      const int above_w = !avail_u ? 64 : 1 << mi(e.mi_tx_, r - 1, c);
+      const int left_h = !avail_l ? 64 : 1 << mi(e.mi_txh_, r, c - 1);
+      ec.symbol(two, cdf.txfm_split[base + (above_w < (1 << wl)) + (left_h < (1 << hl))], 2);
+    }
+    if (!two) return set_mi_tx(r, c, w4, h4, wl, hl);
+    const int s4 = 1 << (s - 2);
+    for (int k = 0; k < 2; k++) {
+      const int tr = r + (hl > wl ? k * s4 : 0), tc = c + (wl > hl ? k * s4 : 0);
+      if (tr >= e.mi_rows_ || tc >= e.mi_cols_) continue;
+      // Above and to the left: the block's neighbours, or its first square.
+      const int above_w = tr == r && !avail_u ? 64 : 1 << mi(e.mi_tx_, tr - 1, tc);
+      const int left_h = tc == c && !avail_l ? 64 : 1 << mi(e.mi_txh_, tr, tc - 1);
+      ec.symbol(0, cdf.txfm_split[3 + base + (above_w < (1 << s)) + (left_h < (1 << s))], 2);
+      set_mi_tx(tr, tc, s4, s4, s, s);
     }
   }
 
@@ -2461,17 +3581,23 @@ struct TileEncoder {
   // Writes the mode info and residual of an inter block whose motion vector
   // and quantized coefficients were produced by the pixel stages.
   void encode_inter_block(int r, int c, int bl) {
+    if (e.inter_->intra[(size_t)(r >> 1) * e.inter_->w8 + (c >> 1)]) return encode_intra_in_inter(r, c, bl);
+    encode_inter_block(r, c, bl, bl);
+  }
+  // The same for an inter block 1 << wl samples wide and 1 << hl high: a
+  // square, or half of one (InterData::part).
+  void encode_inter_block(int r, int c, int wl, int hl) {
     const InterData& d = *e.inter_;
     const size_t unit = (size_t)(r >> 1) * d.w8 + (c >> 1);
-    if (d.intra[unit]) return encode_intra_in_inter(r, c, bl);
-    if (ird) mark_decoded(r, c, bl);
-    const int n4 = 1 << (bl - 2);
+    if (ird) mark_decoded(r, c, wl, hl);
+    const int bl = av1c_max(wl, hl), w4 = 1 << (wl - 2), h4 = 1 << (hl - 2);
+    const bool rect = wl != hl;
     const int16_t mv[2] = {d.mv[unit * 2], d.mv[unit * 2 + 1]};
     const bool comp = d.comp && d.ref[unit] == 2;
     const int16_t mv2[2] = {comp ? d.mv2[unit * 2] : (int16_t)0, comp ? d.mv2[unit * 2 + 1] : (int16_t)0};
     const int tx = d.tx[unit];
     int any = d.eob[1][unit] | d.eob[2][unit];
-    for_each_tb(r, c, bl, tx, [&](int tr, int tc) { any |= d.eob[0][(size_t)(tr >> 1) * d.w8 + (tc >> 1)]; });
+    for_each_luma_tb(r, c, wl, hl, tx, [&](int tr, int tc, int, int) { any |= d.eob[0][(size_t)(tr >> 1) * d.w8 + (tc >> 1)]; });
     const int skip = !any;
     const bool avail_u = is_inside(r - 1, c), avail_l = is_inside(r, c - 1);
     const int above_ref = avail_u ? mi(e.mi_ref_, r - 1, c) : INTRA_FRAME;
@@ -2492,17 +3618,19 @@ struct TileEncoder {
       if (comp && skip) {
         stack_ref = LAST_FRAME;
         stack_ref2 = GOLDEN_FRAME;
-        find_mv_stack(r, c, bl, st);
+        find_mv_stack(r, c, wl, hl, st);
         is = st.mv[0][0] == mv[0] && st.mv[0][1] == mv[1] && st.mv2[0][0] == mv2[0] && st.mv2[0][1] == mv2[1];
         // A skip mode block predicts with EIGHTTAP when blocks name their filters.
         if (frame_filt == 4 && d.filt[unit] != 0 && ((mv[0] | mv[1] | mv2[0] | mv2[1]) & 15)) is = false;
+        // And with the mean of its two predictions.
+        if (d.mask[unit]) is = false;
       }
       write_skip_mode(r, c, is);
       if (is) {
         write_cdef(r, c, 1);
-        write_delta_q(bl, 1);
-        for (int i = 0; i < n4; i++) memset(&mi(e.mi_tx_, r + i, c), bl, n4);
-        reset_block_context(r, c, n4);
+        write_delta_q(rect ? 0 : bl, 1);
+        set_mi_tx(r, c, w4, h4, wl, hl);
+        reset_block_context(r, c, w4, h4);
         stats.bits_mode += ec.bits_used() - bits0;
         stats.tx[tx - 3]++;
         stats.blocks[bl - 3]++;
@@ -2510,7 +3638,7 @@ struct TileEncoder {
         stats.modes[0]++;
         stats.comp++;
         stats.skip_modes++;
-        set_inter_mi(r, c, n4, bl, NEAREST_NEARESTMV, 1, LAST_FRAME, GOLDEN_FRAME, mv, mv2, 1,
+        set_inter_mi(r, c, wl, hl, NEAREST_NEARESTMV, 1, LAST_FRAME, GOLDEN_FRAME, mv, mv2, 1,
                      frame_filt == 4 ? 0 : frame_filt);
         return;
       }
@@ -2520,7 +3648,7 @@ struct TileEncoder {
     if (avail_l) skip_ctx += mi(e.mi_skip_, r, c - 1);
     ec.symbol(skip, cdf.skip[skip_ctx], 2);
     write_cdef(r, c, skip);
-    write_delta_q(bl, skip);
+    write_delta_q(rect ? 0 : bl, skip);
 
     int inter_ctx = 0;
     if (avail_u && avail_l) inter_ctx = (left_intra && above_intra) ? 3 : (left_intra || above_intra);
@@ -2598,7 +3726,7 @@ struct TileEncoder {
 
     stack_ref = ref;
     stack_ref2 = comp ? GOLDEN_FRAME : 0;
-    find_mv_stack(r, c, bl, st);
+    find_mv_stack(r, c, wl, hl, st);
     auto same = [&](int i) { return st.mv[i][0] == mv[0] && st.mv[i][1] == mv[1]; };
     auto same2 = [&](int i) { return st.mv2[i][0] == mv2[0] && st.mv2[i][1] == mv2[1]; };
     auto delta_bits = [&](int i) {
@@ -2684,40 +3812,57 @@ struct TileEncoder {
     };
     if (new0) write_mv(mv, st.mv[pos]);
     if (new1) write_mv(mv2, st.mv2[pos]);
+    // read_motion_mode: use_obmc, of a block with one reference that has an inter block next to it.
+    if (e.obmc_ && !comp && obmc_possible(r, c, wl, hl))
+      ec.symbol(d.obmc[unit] != 0, cdf.use_obmc[3 * bl - 6 - (wl > hl ? 1 : (hl > wl ? 2 : 0))], 2);  // by MiSize
+    // read_compound_type: a compound block says whether it blends with a mask, and which.
+    const int cmask = comp ? d.mask[unit] : 0;
+    if (comp && e.cfg_.masked_comp > 0) {
+      int ctx = 0;
+      if (avail_u && mi(e.mi_ref2_, r - 1, c) > INTRA_FRAME) ctx += mi(e.mi_cgi_, r - 1, c);
+      if (avail_l && mi(e.mi_ref2_, r, c - 1) > INTRA_FRAME) ctx += mi(e.mi_cgi_, r, c - 1);
+      ec.symbol(cmask != 0, cdf.comp_group_idx[ctx], 2);
+      if (cmask) {
+        const int size = 3 * bl - 6 - (wl > hl ? 1 : (hl > wl ? 2 : 0));  // MiSize
+        if (has_wedge(wl, hl)) ec.symbol(cmask & 0x20 ? 0 : 1, cdf.compound_type[size], 2);  // COMPOUND_WEDGE, COMPOUND_DIFFWTD
+        if (cmask & 0x20) ec.symbol(cmask & 15, cdf.wedge_index[size], 16);
+        ec.literal((cmask >> 4) & 1, 1);  // wedge_sign or mask_type
+      }
+    }
     const size_t bits2 = ec.bits_used();
     const int filt = write_interp_filter(r, c, unit, mode, ref, comp, avail_u, avail_l, mv, mv2);
 
     // read_block_tx_size: skipped blocks use the largest transform.
     if (skip) {
-      for (int i = 0; i < n4; i++) memset(&mi(e.mi_tx_, r + i, c), bl, n4);
+      set_mi_tx(r, c, w4, h4, wl, hl);
+    } else if (rect) {
+      write_rect_tx(r, c, wl, hl, tx != bl, avail_u, avail_l);
     } else {
       write_var_tx(r, c, bl, 0, tx, bl, avail_u, avail_l);
     }
     const size_t bits3 = ec.bits_used();
 
     if (skip) {
-      reset_block_context(r, c, n4);
+      reset_block_context(r, c, w4, h4);
     } else {
       // One transform block: its levels are in plane layout in d.coef.
-      auto code = [&](int p, int px, int py, int n, int plane_bl, int eob, int type) {
+      auto code = [&](int p, int px, int py, int twl, int thl, bool whole, int eob, int type) {
         const int16_t* in = d.coef[p].data() + (size_t)py * d.coef_stride[p] + px;
         const size_t before = ec.bits_used();
-        stats.nonzero[p] += write_coeffs(p, px, py, n, plane_bl, type, DC_PRED, true, in,
-                                         d.coef_stride[p], eob);
+        stats.nonzero[p] += write_coeffs_wh(p, px, py, twl, thl, whole, type, DC_PRED, true, in,
+                                            d.coef_stride[p], eob);
         stats.bits_plane[p] += ec.bits_used() - before;
       };
       // Transform types: of each luma transform block, and of chroma from the
       // one at the origin of the block (compute_tx_type).
       const bool types = !e.reduced_tx_set();
-      for_each_tb(r, c, bl, tx, [&](int tr, int tc) {
+      for_each_luma_tb(r, c, wl, hl, tx, [&](int tr, int tc, int twl, int thl) {
         const size_t u = (size_t)(tr >> 1) * d.w8 + (tc >> 1);
-        code(0, tc * 4, tr * 4, tx, bl, d.eob[0][u], types ? d.txt[u] : DCT_DCT);
+        code(0, tc * 4, tr * 4, twl, thl, twl == wl && thl == hl, d.eob[0][u], types ? d.txt[u] : DCT_DCT);
       });
-      const int uv_type = types ? av1c_uv_inter_tx_type(d.txt[unit], d.eob[0][unit], bl - 3, 0,
-                                                        tx_type_tables().inter_mask)
-                                : DCT_DCT;
-      code(1, c * 2, r * 2, bl - 1, bl - 1, d.eob[1][unit], uv_type);
-      code(2, c * 2, r * 2, bl - 1, bl - 1, d.eob[2][unit], uv_type);
+      const int uv_type = uv_tx_type(unit, wl, hl);
+      code(1, c * 2, r * 2, wl - 1, hl - 1, true, d.eob[1][unit], uv_type);
+      code(2, c * 2, r * 2, wl - 1, hl - 1, true, d.eob[2][unit], uv_type);
     }
     if (e.dump_ && !ec.dry()) {
       // Luma squared error of the block's visible samples (needs host_recon).
@@ -2725,8 +3870,8 @@ struct TileEncoder {
       int px = 0;
       const Plane& sy = src.p[0];
       const Plane& ry = e.recon_.p[0];
-      for (int y = r * 4; y < av1c_min(r * 4 + (1 << bl), sy.height); y++)
-        for (int x = c * 4; x < av1c_min(c * 4 + (1 << bl), sy.width); x++, px++) {
+      for (int y = r * 4; y < av1c_min(r * 4 + (1 << hl), sy.height); y++)
+        for (int x = c * 4; x < av1c_min(c * 4 + (1 << wl), sy.width); x++, px++) {
           const int dd = sy.row(y)[x] - ry.row(y)[x];
           sse += (uint64_t)(dd * dd);
         }
@@ -2738,28 +3883,33 @@ struct TileEncoder {
     stats.bits_mode += bits1 - bits0 + bits3 - bits2;
     stats.bits_mv += bits2 - bits1;
     stats.bits_coef += ec.bits_used() - bits3;
-    stats.tx[tx - 3]++;
+    stats.tx[av1c_min(tx, bl - (rect ? 1 : 0)) - 3]++;
     stats.blocks[bl - 3]++;
     stats.skips += skip;
     stats.modes[!comp ? mode - NEARESTMV
                       : mode == NEAREST_NEARESTMV ? 0 : mode == NEAR_NEARMV ? 1 : mode == GLOBAL_GLOBALMV ? 2 : 3]++;
     stats.ref2 += ref != LAST_FRAME;
     stats.comp += comp;
-    set_inter_mi(r, c, n4, bl, mode, skip, ref, comp ? GOLDEN_FRAME : 0, mv, mv2, 0, filt);
+    set_inter_mi(r, c, wl, hl, mode, skip, ref, comp ? GOLDEN_FRAME : 0, mv, mv2, 0, filt);
+    if (e.cfg_.masked_comp > 0)
+      for (int i = 0; i < h4; i++) memset(&mi(e.mi_cgi_, r + i, c), cmask != 0, w4);
   }
 
-  // What an inter block leaves for the blocks after it.
-  void set_inter_mi(int r, int c, int n4, int bl, int mode, int skip, int ref, int ref2,
+  // What an inter block 1 << wl samples wide and 1 << hl high leaves for the blocks after it.
+  void set_inter_mi(int r, int c, int wl, int hl, int mode, int skip, int ref, int ref2,
                     const int16_t* mv, const int16_t* mv2, int skip_mode, int filt) {
-    for (int i = 0; i < n4; i++) {
-      memset(&mi(e.mi_bl_, r + i, c), bl, n4);
-      memset(&mi(e.mi_ymode_, r + i, c), mode, n4);
-      memset(&mi(e.mi_skip_, r + i, c), skip, n4);
-      memset(&mi(e.mi_ref_, r + i, c), ref, n4);
-      memset(&mi(e.mi_ref2_, r + i, c), ref2, n4);
-      memset(&mi(e.mi_skip_mode_, r + i, c), skip_mode, n4);
-      memset(&mi(e.mi_filt_, r + i, c), filt, n4);
-      for (int j = 0; j < n4; j++) {
+    const int w4 = 1 << (wl - 2), h4 = 1 << (hl - 2);
+    for (int i = 0; i < h4; i++) {
+      memset(&mi(e.mi_bl_, r + i, c), wl, w4);
+      memset(&mi(e.mi_bh_, r + i, c), hl, w4);
+      memset(&mi(e.mi_ymode_, r + i, c), mode, w4);
+      memset(&mi(e.mi_skip_, r + i, c), skip, w4);
+      memset(&mi(e.mi_ref_, r + i, c), ref, w4);
+      memset(&mi(e.mi_ref2_, r + i, c), ref2, w4);
+      memset(&mi(e.mi_skip_mode_, r + i, c), skip_mode, w4);
+      memset(&mi(e.mi_filt_, r + i, c), filt, w4);
+      memset(&mi(e.mi_cgi_, r + i, c), 0, w4);
+      for (int j = 0; j < w4; j++) {
         mi_mv(r + i, c + j)[0] = mv[0];
         mi_mv(r + i, c + j)[1] = mv[1];
         mi_mv2(r + i, c + j)[0] = mv2[0];
@@ -2818,6 +3968,7 @@ struct TileEncoder {
               bl <= 5 ? 14 : 13);
     if (is_directional_mode(uvmode))
       ec.symbol(MAX_ANGLE_DELTA, cdf.angle_delta[uvmode - V_PRED], 7);
+    write_filter_intra(bl, IntraChoice{ymode, 0});
 
     // read_block_tx_size: an intra block codes tx_depth whether it is skipped
     // or not; 0 is the transform of the size of the block. The context
@@ -2828,7 +3979,7 @@ struct TileEncoder {
       const int max_depth = spec::Max_Tx_Depth[mi_size];
       int above_w = 0, left_h = 0;
       if (avail_u) above_w = 1 << (above_intra ? mi(e.mi_tx_, r - 1, c) : mi(e.mi_bl_, r - 1, c));
-      if (avail_l) left_h = 1 << (left_intra ? mi(e.mi_tx_, r, c - 1) : mi(e.mi_bl_, r, c - 1));
+      if (avail_l) left_h = 1 << (left_intra ? mi(e.mi_txh_, r, c - 1) : mi(e.mi_bh_, r, c - 1));
       const int ctx = (above_w >= (1 << bl)) + (left_h >= (1 << bl));
       uint16_t* depth_cdf = max_depth == 4 ? cdf.tx_64x64[ctx]
                             : (max_depth == 3 ? cdf.tx_32x32[ctx]
@@ -2867,11 +4018,14 @@ struct TileEncoder {
 
     for (int i = 0; i < n4; i++) {
       memset(&mi(e.mi_bl_, r + i, c), bl, n4);
+      memset(&mi(e.mi_bh_, r + i, c), bl, n4);
       memset(&mi(e.mi_ymode_, r + i, c), ymode, n4);
+      memset(&mi(e.mi_uvmode_, r + i, c), uvmode, n4);
       memset(&mi(e.mi_skip_, r + i, c), skip, n4);
       memset(&mi(e.mi_ref_, r + i, c), INTRA_FRAME, n4);
       memset(&mi(e.mi_ref2_, r + i, c), 0, n4);
       memset(&mi(e.mi_tx_, r + i, c), bl, n4);
+      memset(&mi(e.mi_txh_, r + i, c), bl, n4);
       for (int j = 0; j < n4; j++) {
         mi_mv(r + i, c + j)[0] = mi_mv(r + i, c + j)[1] = 0;
         e.mi_stamp_[(size_t)(r + i) * e.mi_stride_ + c + j] = e.stamp_;
@@ -2893,9 +4047,17 @@ struct TileEncoder {
   template <class Level>
   int write_coeffs(int plane, int px, int py, int n, int plane_bl, int tx_type, int ymode,
                    bool is_inter, const Level* lv, int stride, int eob) {
-    const int w4 = (1 << n) >> 2, h4 = w4;
+    return write_coeffs_wh(plane, px, py, n, n, plane_bl == n, tx_type, ymode, is_inter, lv, stride, eob);
+  }
+  // The same for a transform block 1 << wl samples wide and 1 << hl high
+  // (`whole`: it is all of its block in the plane): a square, or the block of
+  // an inter block that is twice as long as it is wide.
+  template <class Level>
+  int write_coeffs_wh(int plane, int px, int py, int wl, int hl, bool whole, int tx_type, int ymode,
+                      bool is_inter, const Level* lv, int stride, int eob) {
+    const int w4 = (1 << wl) >> 2, h4 = (1 << hl) >> 2;
     const int x4 = px >> 2, y4 = py >> 2;
-    const int tx_size = n - 2;
+    const int tx_size = av1c_max(wl, hl) - 2;  // txSzCtx
     const int ptype = plane > 0;
     const int max_x4 = e.mi_cols_ >> ptype, max_y4 = e.mi_rows_ >> ptype;
     uint8_t* al = above_level[plane].data();
@@ -2910,7 +4072,7 @@ struct TileEncoder {
         if (x4 + k < max_x4) top = av1c_max(top, al[x4 + k]);
       for (int k = 0; k < h4; k++)
         if (y4 + k < max_y4) left = av1c_max(left, ll[y4 + k]);
-      if (plane_bl == n) ctx = 0;
+      if (whole) ctx = 0;
       else if (top == 0 && left == 0) ctx = 1;
       else if (top == 0 || left == 0) ctx = 2 + (av1c_max(top, left) > 3);
       else if (av1c_max(top, left) <= 3) ctx = 4;
@@ -2923,7 +4085,7 @@ struct TileEncoder {
       for (int i = 0; i < h4; i++)
         if (y4 + i < max_y4) left |= ll[y4 + i] | ld[y4 + i];
       ctx = 7 + (above != 0) + (left != 0);
-      if (plane_bl > n) ctx += 3;
+      if (!whole) ctx += 3;
     }
     ec.symbol(eob == 0, cdf.txb_skip[tx_size][ctx], 2);
 
@@ -2932,11 +4094,11 @@ struct TileEncoder {
       if (plane == 0 && is_inter) {
         // The sets of transform types (get_tx_set); with reduced_tx_set
         // TX_SET_INTER_3 = { IDTX, DCT_DCT }; 64x64 is DCT only.
-        const int set = av1c_inter_tx_set(tx_size, e.reduced_tx_set());
+        const int set = av1c_inter_tx_set_wh(wl, hl, e.reduced_tx_set()), sqr = av1c_min(wl, hl) - 2;
         const int sym = tx_type_tables().inter_symbol[set][tx_type];
-        if (set == TX_SET_INTER_1) ec.symbol(sym, cdf.inter_tx_type_set1[tx_size], 16);
+        if (set == TX_SET_INTER_1) ec.symbol(sym, cdf.inter_tx_type_set1[sqr], 16);
         else if (set == TX_SET_INTER_2) ec.symbol(sym, cdf.inter_tx_type_set2, 12);
-        else if (set == TX_SET_INTER_3) ec.symbol(sym, cdf.inter_tx_type_set3[tx_size], 2);
+        else if (set == TX_SET_INTER_3) ec.symbol(sym, cdf.inter_tx_type_set3[sqr], 2);
       } else if (plane == 0) {
         const int set = intra_tx_set(tx_size, e.reduced_tx_set());
         if (set == 1) ec.symbol(intra_tx_type_symbol(1, tx_type), cdf.intra_tx_type_set1[tx_size][ymode], 7);
@@ -2946,7 +4108,7 @@ struct TileEncoder {
       const int cls = av1c_tx_class(tx_type), ectx1 = cls != TX_CLASS_2D;
 
       const int eob_pt = eob <= 2 ? eob : msb((unsigned)(eob - 1)) + 2;
-      switch (av1c_min(n, 5) * 2 - 4) {
+      switch (av1c_min(wl, 5) + av1c_min(hl, 5) - 4) {
         case 0: ec.symbol(eob_pt - 1, cdf.eob_pt_16[ptype][ectx1], 5); break;
         case 1: ec.symbol(eob_pt - 1, cdf.eob_pt_32[ptype][ectx1], 6); break;
         case 2: ec.symbol(eob_pt - 1, cdf.eob_pt_64[ptype][ectx1], 7); break;
@@ -2961,9 +4123,9 @@ struct TileEncoder {
         for (int i = 1; i < eob_pt - 2; i++) ec.bit((extra >> (eob_pt - 3 - i)) & 1);
       }
 
-      const int bwl = av1c_min(n, 5);
-      const int tw = 1 << bwl, th = tw;
-      const uint16_t* scan = cls != TX_CLASS_2D ? tx_type_tables().class_scan(n, tx_type) : scan_tables().get(n);
+      const int bwl = av1c_min(wl, 5);
+      const int tw = 1 << bwl, th = 1 << av1c_min(hl, 5);
+      const uint16_t* scan = scan_tables().get(wl, hl, tx_type);
       auto m3 = [&](int rr, int cc) { return av1c_min((int)mag[(rr << 6) + cc], 3); };
       auto m15 = [&](int rr, int cc) { return (int)mag[(rr << 6) + cc]; };
       // The coder's state as a local for the symbols of the block (see
@@ -2971,7 +4133,7 @@ struct TileEncoder {
       SymbolEncoder::State st = ec.state();
       auto& base_cdf = cdf.coeff_base[tx_size][ptype];
       auto& br_cdf = cdf.coeff_br[av1c_min(tx_size, 3)][ptype];
-      const auto& ctx_offset = spec::Coeff_Base_Ctx_Offset[tx_size];
+      const auto& ctx_offset = spec::Coeff_Base_Ctx_Offset[av1c_tx_index(wl, hl)];
       uint16_t nz[32 * 32];  // scan indices of the non-zero levels, last first
       // The symbols of a level above NUM_BASE_LEVELS.
       auto range = [&](int level, int pos, int row, int col) {
@@ -3112,7 +4274,10 @@ Encoder::Encoder(const EncoderConfig& cfg) : cfg_(cfg), pool_(new ThreadPool) {
   cfg_.bframes = av1c_clamp(cfg_.bframes, 0, 15);
   const size_t mi_size = (size_t)mi_stride_ * (mi_rows_ + 16);
   mi_bl_.assign(mi_size, 0);
+  mi_bh_.assign(mi_size, 0);
+  mi_txh_.assign(mi_size, 0);
   mi_ymode_.assign(mi_size, 0);
+  mi_uvmode_.assign(mi_size, 0);
   mi_skip_.assign(mi_size, 0);
   mi_ref_.assign(mi_size, 0);
   mi_tx_.assign(mi_size, 0);
@@ -3122,6 +4287,7 @@ Encoder::Encoder(const EncoderConfig& cfg) : cfg_(cfg), pool_(new ThreadPool) {
   mi_mv2_.assign(mi_size * 2, 0);
   cfg_.order_hint |= cfg_.skip_mode || cfg_.ref_mvs;
   mi_filt_.assign(mi_size, 0);
+  mi_cgi_.assign(mi_size, 0);
   mi_stamp_.assign(mi_size, 0);
   const int stride[3] = {recon_.p[0].stride, recon_.p[1].stride, recon_.p[2].stride};
   const int rows[3] = {recon_.p[0].rows, recon_.p[1].rows, recon_.p[2].rows};
@@ -3262,6 +4428,7 @@ static InterParams inter_params(const EncoderConfig& cfg, ThreadPool* pool, int 
 
   ip.spread_passes = cfg.spread_passes;
   ip.wide_range = cfg.wide_range;
+  ip.top_range = cfg.top_range;
   ip.share_passes = cfg.share_passes;
   ip.tx_select = cfg.tx_select;
   ip.tx_lambda = cfg.tx_lambda;
@@ -3501,27 +4668,119 @@ void Encoder::filter_levels(int q, bool key, int level[4]) const {
   for (int i = 0; i < 4; i++) level[i] = lvl;
 }
 
+// The levels that leave the least squared error against the source, of a few
+// around those given: recon_ is the frame before the filter, tx and ctx its
+// transform blocks (LoopFilter). Luma gets one level for both directions.
+void Encoder::search_filter_levels(const Frame& src, const uint8_t* tx, const uint8_t* ctx, int level[4]) {
+  static const float kTry[] = {0, 0.3f, 0.45f, 0.6f, 0.75f, 0.9f, 1.0f, 1.15f, 1.35f};
+  enum { TRIES = sizeof(kTry) / sizeof(kTry[0]) };
+  if (!level[0]) return;
+  if (lf_try_.p[0].data.empty()) lf_try_.alloc(cfg_.width, cfg_.height);
+  const int guess[3] = {level[0], level[2], level[3]}, chunks = (cfg_.height + 63) / 64;
+  std::vector<uint64_t> part((size_t)chunks * 3);
+  uint64_t err[TRIES][3];
+  int lv[TRIES][3];
+  for (int t = 0; t < TRIES; t++) {
+    for (int pl = 0; pl < 3; pl++) lv[t][pl] = av1c_clamp((int)(guess[pl] * kTry[t] + 0.5f), 0, 63);
+    if (t && lv[t][0] == lv[t - 1][0] && lv[t][1] == lv[t - 1][1] && lv[t][2] == lv[t - 1][2]) {
+      for (int pl = 0; pl < 3; pl++) err[t][pl] = err[t - 1][pl];
+      continue;
+    }
+    const Frame* got = &recon_;
+    if (lv[t][0] | lv[t][1] | lv[t][2]) {
+      LoopFilter f;
+      for (int pl = 0; pl < 3; pl++) {
+        f.plane[pl] = lf_try_.p[pl].data.data();
+        f.stride[pl] = lf_try_.p[pl].stride;
+      }
+      f.lim[0] = f.lim[1] = lf_limits(lv[t][0]);
+      f.lim[2] = lf_limits(lv[t][1]);
+      f.lim[3] = lf_limits(lv[t][2]);
+      f.width = cfg_.width;
+      f.height = cfg_.height;
+      f.w8 = mi_cols_ >> 1;
+      f.h8 = mi_rows_ >> 1;
+      f.tx = tx;
+      f.ctx = ctx;
+      parallel_for(pool_.get(), chunks, cfg_.threads, [&](int i) {
+        for (int pl = 0; pl < 3; pl++) {
+          const Plane& a = recon_.p[pl];
+          const int y0 = i * (pl ? 32 : 64), y1 = av1c_min(y0 + (pl ? 32 : 64), a.height);
+          if (y0 < y1) memcpy(lf_try_.p[pl].row(y0), a.row(y0), (size_t)(y1 - y0) * a.stride);
+        }
+      });
+      for (int pass = 0; pass < 2; pass++)
+        parallel_for(pool_.get(), f.h8, cfg_.threads, [&](int uy) {
+          for (int ux = 0; ux < f.w8; ux++) lf_unit(f, pass, ux, uy);
+        });
+      got = &lf_try_;
+    }
+    parallel_for(pool_.get(), chunks, cfg_.threads, [&](int i) {
+      for (int pl = 0; pl < 3; pl++) {
+        const Plane& a = got->p[pl];
+        const Plane& s = src.p[pl];
+        uint64_t sum = 0;
+        for (int y = i * (pl ? 32 : 64); y < av1c_min((i + 1) * (pl ? 32 : 64), a.height); y++) {
+          const uint8_t* pa = a.row(y);
+          const uint8_t* ps = s.row(y);
+          uint32_t line = 0;
+          for (int x = 0; x < a.width; x++) {
+            const int d = pa[x] - ps[x];
+            line += (uint32_t)(d * d);
+          }
+          sum += line;
+        }
+        part[(size_t)i * 3 + pl] = sum;
+      }
+    });
+    for (int pl = 0; pl < 3; pl++) {
+      err[t][pl] = 0;
+      for (int i = 0; i < chunks; i++) err[t][pl] += part[(size_t)i * 3 + pl];
+    }
+  }
+  int pick[3] = {0, 0, 0};
+  for (int pl = 0; pl < 3; pl++)
+    for (int t = 1; t < TRIES; t++)
+      if (err[t][pl] < err[pick[pl]][pl]) pick[pl] = t;
+  // Chroma is filtered only in a frame whose luma is: the lowest level for
+  // luma then, where that is worth it.
+  if (!lv[pick[0]][0] && (lv[pick[1]][1] | lv[pick[2]][2])) {
+    int low = 1;
+    while (low < TRIES - 1 && !lv[low][0]) low++;
+    if (lv[low][0] && err[low][0] + err[pick[1]][1] + err[pick[2]][2] < err[0][0] + err[0][1] + err[0][2]) pick[0] = low;
+    else pick[1] = pick[2] = 0;
+  }
+  level[0] = level[1] = lv[pick[0]][0];
+  level[2] = lv[pick[1]][1];
+  level[3] = lv[pick[2]][2];
+}
+
 // A key frame is all intra blocks with one luma transform each.
-void Encoder::deblock_key_frame(int q) {
-  int level[4];
-  filter_levels(q, true, level);
+void Encoder::deblock_key_frame(const Frame& src) {
+  int* level = lf_level_;
   if (!level[0]) return;
   LoopFilter f;
+  f.width = cfg_.width;
+  f.height = cfg_.height;
+  f.w8 = mi_cols_ >> 1;
+  f.h8 = mi_rows_ >> 1;
+  std::vector<uint8_t> tx((size_t)f.w8 * f.h8), ctx(tx.size());
+  for (int uy = 0; uy < f.h8; uy++)
+    for (int ux = 0; ux < f.w8; ux++) {
+      const int bl = mi_bl_[(size_t)(uy * 2) * mi_stride_ + ux * 2], cl = av1c_min(bl - 1, 5);
+      tx[(size_t)uy * f.w8 + ux] = lf_sizes(bl, bl);
+      ctx[(size_t)uy * f.w8 + ux] = lf_sizes(cl, cl);
+    }
+  f.tx = tx.data();
+  f.ctx = ctx.data();
+  if (cfg_.lf_search) search_filter_levels(src, f.tx, f.ctx, level);
+  if (!level[0]) return;
   for (int pl = 0; pl < 3; pl++) {
     f.plane[pl] = recon_.p[pl].data.data();
     f.stride[pl] = recon_.p[pl].stride;
     f.lim[pl] = lf_limits(level[pl]);
   }
   f.lim[3] = lf_limits(level[3]);
-  f.width = cfg_.width;
-  f.height = cfg_.height;
-  f.w8 = mi_cols_ >> 1;
-  f.h8 = mi_rows_ >> 1;
-  std::vector<uint8_t> blk((size_t)f.w8 * f.h8);
-  for (int uy = 0; uy < f.h8; uy++)
-    for (int ux = 0; ux < f.w8; ux++)
-      blk[(size_t)uy * f.w8 + ux] = mi_bl_[(size_t)(uy * 2) * mi_stride_ + ux * 2];
-  f.blk = f.tx = blk.data();
   for (int pass = 0; pass < 2; pass++)
     parallel_for(pool_.get(), f.h8, cfg_.threads, [&](int uy) {
       for (int ux = 0; ux < f.w8; ux++) lf_unit(f, pass, ux, uy);
@@ -3726,16 +4985,18 @@ bool apply_preset(EncoderConfig& cfg, const char* name) {
   if (p != "fastest" && p != "fast" && p != "balanced" && p != "quality" && p != "max") return false;
   const bool fastest = p == "fastest";
   // max: the smallest files. Decisions by what they cost to code, a search
-  // in both references, a pyramid of B frames, key frames decided by rate and
-  // distortion, quantizers per superblock from a lookahead, vectors predicted
-  // from the motion field, transform types, interpolation filters, 1/8-sample
-  // vectors, loop restoration, and one tile, which the entropy coder works
-  // through alone.
+  // in both references, a pyramid of seven B frames, key frames decided by
+  // rate and distortion, quantizers per superblock from a lookahead, vectors
+  // predicted from the motion field, transform types, interpolation filters,
+  // 1/8-sample vectors, loop restoration, and one tile, which the entropy
+  // coder works through alone: it decides the inter blocks too, by the bits
+  // it writes, predicting them itself - with blocks cut in two, overlapped
+  // and masked prediction - and picks the deblocking levels by trial.
   const bool max = p == "max";
   cfg.cdef = !fastest;
   cfg.cdef_bits = max ? 2 : d.cdef_bits;
   cfg.refs = fastest ? 1 : 2;
-  cfg.bframes = fastest ? 0 : (max ? 3 : 1);
+  cfg.bframes = fastest ? 0 : (max ? 7 : 1);
   cfg.intra_in_inter = p == "balanced" || p == "quality" || max;
   cfg.intra_rounds = max ? 3 : (p == "quality" ? 2 : 1);
   cfg.intra_waves = p == "quality" || max ? 15 : 2;
@@ -3747,6 +5008,14 @@ bool apply_preset(EncoderConfig& cfg, const char* name) {
   cfg.b_scene_max = max ? 1e9f : d.b_scene_max;
   cfg.key_rd = max ? 8 : 0;
   cfg.intra_rd = max ? 3 : 0;
+  cfg.intra_rd_lambda = max ? 0.10f : d.intra_rd_lambda;
+  cfg.inter_rd = max ? 2 : 0;
+  cfg.obmc = max;
+  cfg.rect = max ? 2 : 0;
+  cfg.masked_comp = max ? 2 : 0;
+  cfg.filter_intra = max ? 1 : 0;
+  cfg.lf_search = max ? 1 : 0;
+  cfg.top_range = max ? 16 : d.top_range;
   cfg.intra_rdoq = 1.0f;
   cfg.intra_tx_search = max ? 1 : 0;
   cfg.cfl = max;
@@ -3759,6 +5028,7 @@ bool apply_preset(EncoderConfig& cfg, const char* name) {
   cfg.restoration = max ? 1 : 0;
   cfg.tx_types = max ? 5 : 0;
   cfg.inter_tx_rd = max ? 2 : 0;
+  cfg.tx_1d = max ? 2 : 0;
   cfg.interp = max ? 4 : 0;
   cfg.interp_search = max ? 2 : 0;
   cfg.interp_bias = max ? 8.0f : d.interp_bias;
@@ -4480,6 +5750,8 @@ void Encoder::run_job(Job& j) {
     ip.intra = 0;
     ip.hold = 1;
   }
+  // (The stage predicts its intra blocks from unfiltered edges.)
+  if (cfg_.intra_edge) ip.intra = 0;
   if (sb_quantizers(index, q, j.boost, data->sb_q)) ip.sb_q = c.sb_q = data->sb_q.data();
   filter_levels(q, false, ip.lf_level);
   ip.cdef = cdef_params(q, false);
@@ -4509,6 +5781,8 @@ void Encoder::run_job(Job& j) {
   }
   if (cfg_.ref_mvs) {
     plan_motion_field(c.fp, c.slot_hint, ip);
+    data->mf_save_name[0] = ip.mf_save_name[0];
+    data->mf_save_name[1] = ip.mf_save_name[1];
     SlotMotion m;
     m.inter = true;
     m.pic = out;
@@ -4517,7 +5791,9 @@ void Encoder::run_job(Job& j) {
       if (c.fp.refresh_frame_flags >> i & 1) slot_motion_[i] = m;
   }
   data->refs = ip.refs;
-  data->comp = ip.refs > 1 && ip.comp;
+  // With inter_rd the entropy coder makes compound blocks of its own, also
+  // in frames whose pixel stage makes none (both references are in the past).
+  data->comp = ip.refs > 1 && (ip.comp || (ird && cfg_.inter_rd > 0 && cfg_.p_compound));
   ip.lr = lr_params(index);
   if (ip.lr.enable) {
     ip.lr_types = lr_types(cfg_);
@@ -4533,24 +5809,31 @@ void Encoder::run_job(Job& j) {
   ip.hp_mv = c.fp.high_precision_mv = cfg_.hp_mv > 0 && q < cfg_.hp_mv;
   std::swap(recon_, hpic_[out]);
   if (ird && recon_.p[0].data.empty()) recon_.alloc(cfg_.width, cfg_.height);
+  // inter_rd: the references as the host has them (every frame an ird frame
+  // refers to is a key frame or an ird frame, whose picture came back).
+  mc_ref_[0] = &hpic_[r0];
+  mc_ref_[1] = &hpic_[r1];
+  mc_on_ = ird && cfg_.inter_rd > 0 && !hpic_[r0].p[0].data.empty() && !hpic_[r1].p[0].data.empty();
+  c.fp.motion_switchable = mc_on_ && cfg_.obmc;
+  // (A stage that makes no intra blocks leaves what the frame before had there.)
+  if (!ip.intra) std::fill(data->intra.begin(), data->intra.end(), (uint8_t)0);
   stage_->begin(src, hpic_[r0], stage_valid_[r0], ip, *data, cfg_.host_recon || ird ? &recon_ : nullptr);
   // A frame that is decided while it is coded is coded now, after the one before it.
   if (ird && pipelined_) settle();
   if (!pipelined_ || ird) stage_->finish(*data);
-  if (ird) std::fill(data->intra.begin(), data->intra.end(), (uint8_t)0);
   stage_valid_[r0] = stage_valid_[out] = true;
   if (check_stage_) {
     InterData& a = *data;
     InterData& b = *check_data_;
+    if (!ip.intra) std::fill(b.intra.begin(), b.intra.end(), (uint8_t)0);
     check_stage_->run(src, hpic_[r0], false, ip, b, &check_recon_);
-    if (ird) std::fill(b.intra.begin(), b.intra.end(), (uint8_t)0);
     const char* what = nullptr;
     if (a.blk != b.blk) what = "block sizes";
     else if (a.mv != b.mv) what = "motion vectors";
     else if (a.intra != b.intra) what = "intra blocks";
     else if (ip.mf && a.mf != b.mf) what = "motion fields";
     else if (ip.refs > 1 && a.ref != b.ref) what = "references";
-    else if (a.comp && a.mv2 != b.mv2) what = "vectors of compound blocks";
+    else if (ip.refs > 1 && ip.comp && a.mv2 != b.mv2) what = "vectors of compound blocks";  // (the stage's)
     else if (a.filt[a.filt.size() - 1] != b.filt[b.filt.size() - 1] ||
              (inter_filt_chosen(ip) && a.filt != b.filt))
       what = "interpolation filters";
@@ -4601,6 +5884,7 @@ FrameStats Encoder::write_frame(const Frame& src, const Coded& c, bool delimiter
   const bool key = c.kind == JOB_KEY;
   const uint64_t index = c.index;
   const int q = c.q;
+  filter_levels(q, key, lf_level_);
   const size_t start = out.size();
   const auto t_entropy = std::chrono::steady_clock::now();
   frame_index_ = index;
@@ -4608,6 +5892,13 @@ FrameStats Encoder::write_frame(const Frame& src, const Coded& c, bool delimiter
   q_ = q;
   sbq_ = c.sb_q;
   hp_ = !key && c.fp.high_precision_mv;
+  obmc_ = !key && c.fp.motion_switchable;
+  rect_ = !key && mc_on_ && cfg_.rect > 0;
+  lambda_scale_ = c.kind != JOB_B ? cfg_.p_lambda : (c.slot != SLOT_B ? cfg_.bref_lambda : cfg_.b_lambda);
+  // (Whatever the host made of the frame that had this InterData before.)
+  if (!key) std::fill(inter_->part.begin(), inter_->part.end(), (uint8_t)0);
+  if (!key) std::fill(inter_->mask.begin(), inter_->mask.end(), (uint8_t)0);
+  if (obmc_) std::fill(inter_->obmc.begin(), inter_->obmc.end(), (uint8_t)0);
   if (key) have_saved_cdfs_ = false;
   FrameParams fp = c.fp;
   fp.key = key;
@@ -4753,16 +6044,50 @@ FrameStats Encoder::write_frame(const Frame& src, const Coded& c, bool delimiter
   parallel_for(pool_.get(), num_tiles, cfg_.trace ? 1 : cfg_.threads, [&](int i) { tiles[i]->run(); });
   if (probe.coef_begin) probe.report((int)index);
   if (c.ird) {
-    // The blocks are final: the loop filters, then the tiles with what those decided.
+    // The blocks are final: the loop filters, then the tiles with what those
+    // decided. The filters get the blocks as the tiles have coded them.
+    {
+      InterData& d = *inter_;
+      parallel_for(pool_.get(), d.h8, cfg_.threads, [&](int uy) {
+        for (int ux = 0; ux < d.w8; ux++) {
+          const size_t u = (size_t)uy * d.w8 + ux, m = (size_t)(uy * 2) * mi_stride_ + ux * 2;
+          d.lf_tx[u] = lf_sizes(mi_tx_[m], mi_txh_[m]);
+          d.lf_ctx[u] = lf_sizes(av1c_min(mi_bl_[m] - 1, 5), av1c_min(mi_bh_[m] - 1, 5));
+          d.cdef_skip[u] = mi_skip_[m] != 0;
+          // Motion field motion vector storage process: the vector into a
+          // frame shown before this one, that into the second reference
+          // first, when no component is beyond REFMVS_LIMIT.
+          int name = 0, row = 0, col = 0;
+          if (mi_ref_[m] > INTRA_FRAME) {
+            const bool pair = mi_ref2_[m] > INTRA_FRAME;
+            for (int list = 0; list < (pair ? 2 : 1); list++) {
+              const int idx = pair ? list : (mi_ref_[m] == GOLDEN_FRAME ? 1 : 0);
+              const int16_t* v = (list ? mi_mv2_.data() : mi_mv_.data()) + m * 2;
+              if (d.mf_save_name[idx] && av1c_abs(v[0]) <= 4095 && av1c_abs(v[1]) <= 4095)
+                name = d.mf_save_name[idx], row = v[0], col = v[1];
+            }
+          }
+          d.mf_ref[u] = (uint8_t)name;
+          d.mf_mv[u * 2] = (int16_t)row;
+          d.mf_mv[u * 2 + 1] = (int16_t)col;
+        }
+      });
+    }
+    if (cfg_.lf_search) {
+      search_filter_levels(src, inter_->lf_tx.data(), inter_->lf_ctx.data(), lf_level_);
+      stage_->set_lf_levels(lf_level_);
+      if (check_stage_) check_stage_->set_lf_levels(lf_level_);
+    }
     if (check_stage_) check_recon_ = recon_;
-    stage_->resume(*inter_, &recon_, cfg_.host_recon);
+    stage_->resume(*inter_, &recon_, cfg_.host_recon || cfg_.inter_rd > 0);
     if (check_stage_) {
       InterData& a = *inter_;
       InterData& b = *check_data_;
-      b.blk = a.blk;
-      b.tx = a.tx;
-      b.intra = a.intra;
-      for (int p = 0; p < 3; p++) b.eob[p] = a.eob[p];
+      b.lf_tx = a.lf_tx;
+      b.lf_ctx = a.lf_ctx;
+      b.cdef_skip = a.cdef_skip;
+      b.mf_ref = a.mf_ref;
+      b.mf_mv = a.mf_mv;
       check_stage_->resume(b, &check_recon_, true);
       const CdefParams cp = cdef_params(q, false);
       const char* what = nullptr;
@@ -4774,7 +6099,7 @@ FrameStats Encoder::write_frame(const Frame& src, const Coded& c, bool delimiter
     }
     parallel_for(pool_.get(), num_tiles, cfg_.trace ? 1 : cfg_.threads, [&](int i) { tiles[i]->ird_replay(); });
   }
-  if (key) deblock_key_frame(q);
+  if (key) deblock_key_frame(src);
   if (key) cdef_key_frame(cdef_params(q, true));
   if (key && lr_on) {
     lr_key_frame(src, q, index, cdef_params(q, true).filters());
@@ -4793,6 +6118,9 @@ FrameStats Encoder::write_frame(const Frame& src, const Coded& c, bool delimiter
     sp.order_hint_bits = cfg_.order_hint ? kOrderHintBits : 0;
     sp.enable_ref_frame_mvs = cfg_.ref_mvs;
     sp.enable_restoration = lr_on;
+    sp.enable_masked_compound = cfg_.masked_comp > 0;
+    sp.enable_filter_intra = cfg_.filter_intra > 0;
+    sp.enable_intra_edge_filter = cfg_.intra_edge > 0;
     const std::vector<uint8_t> seq = write_sequence_header(sp);
     append_obu(out, OBU_SEQUENCE_HEADER, seq.data(), seq.size());
   }
@@ -4803,7 +6131,7 @@ FrameStats Encoder::write_frame(const Frame& src, const Coded& c, bool delimiter
   fp.base_q_idx = q;
   fp.reduced_tx_set = reduced_tx_set();
   fp.delta_q_res_log2 = c.sb_q ? cfg_.sb_q_res_log2 : -1;
-  filter_levels(q, key, fp.lf_level);
+  for (int i = 0; i < 4; i++) fp.lf_level[i] = lf_level_[i];
   fp.cdef = cdef_params(q, key);
   if (lr_on) fp.lr = key ? key_lr_.p : inter_->lr.p;
   if (cfg_.cdf_update) {

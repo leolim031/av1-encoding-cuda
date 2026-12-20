@@ -35,6 +35,12 @@ WANTED = [
     r"Tx_Type_In_Set_Inter", r"Tx_Type_In_Set_Intra",
     r"Tx_Type_Inter_Inv_Set\d", r"Tx_Type_Intra_Inv_Set\d",
     r"Coeff_Base_Pos_Ctx_Offset",
+    # Overlapped motion compensation.
+    r"Obmc_Mask_\d+",
+    # Masked compound prediction.
+    r"Wedge_Master_\w+",
+    # Recursive intra prediction (filter-intra).
+    r"Intra_Filter_Taps",
 ]
 # Tables emitted as constexpr: device code may only read a table of the host
 # through a constexpr function that is evaluated at compile time.

@@ -1,17 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 494" width="860" height="494" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans','PingFang SC','Microsoft YaHei','Noto Sans CJK SC',Helvetica,Arial,sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 578" width="860" height="578" role="img" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans','PingFang SC','Microsoft YaHei','Noto Sans CJK SC',Helvetica,Arial,sans-serif">
 <title>同样画质，文件有多大</title>
-<rect width="860" height="494" rx="6" fill="#ffffff"/>
+<rect width="860" height="578" rx="6" fill="#ffffff"/>
 <text x="12.0" y="24.0" font-size="15" fill="#1f2328" text-anchor="start" font-weight="600">同样画质，文件有多大</text>
 <text x="12.0" y="44.0" font-size="12" fill="#59636e" text-anchor="start" font-weight="400">同 VMAF，H.264（x264 medium）= 100 · 4 个高清片段 · 越短越好</text>
-<text x="214.0" y="468.0" font-size="11" fill="#59636e" text-anchor="middle" font-weight="400">0</text>
-<line x1="338.7" y1="74.0" x2="338.7" y2="450.0" stroke="#e7e7e7" stroke-width="1"/>
-<text x="338.7" y="468.0" font-size="11" fill="#59636e" text-anchor="middle" font-weight="400">25</text>
-<line x1="463.4" y1="74.0" x2="463.4" y2="450.0" stroke="#e7e7e7" stroke-width="1"/>
-<text x="463.4" y="468.0" font-size="11" fill="#59636e" text-anchor="middle" font-weight="400">50</text>
-<line x1="588.1" y1="74.0" x2="588.1" y2="450.0" stroke="#e7e7e7" stroke-width="1"/>
-<text x="588.1" y="468.0" font-size="11" fill="#59636e" text-anchor="middle" font-weight="400">75</text>
-<line x1="712.9" y1="74.0" x2="712.9" y2="450.0" stroke="#e7e7e7" stroke-width="1"/>
-<text x="712.9" y="468.0" font-size="11" fill="#59636e" text-anchor="middle" font-weight="400">100</text>
+<text x="214.0" y="552.0" font-size="11" fill="#59636e" text-anchor="middle" font-weight="400">0</text>
+<line x1="338.7" y1="74.0" x2="338.7" y2="534.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="338.7" y="552.0" font-size="11" fill="#59636e" text-anchor="middle" font-weight="400">25</text>
+<line x1="463.4" y1="74.0" x2="463.4" y2="534.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="463.4" y="552.0" font-size="11" fill="#59636e" text-anchor="middle" font-weight="400">50</text>
+<line x1="588.1" y1="74.0" x2="588.1" y2="534.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="588.1" y="552.0" font-size="11" fill="#59636e" text-anchor="middle" font-weight="400">75</text>
+<line x1="712.9" y1="74.0" x2="712.9" y2="534.0" stroke="#e7e7e7" stroke-width="1"/>
+<text x="712.9" y="552.0" font-size="11" fill="#59636e" text-anchor="middle" font-weight="400">100</text>
 <text x="202.0" y="89.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">h264_nvenc p7</text>
 <text x="202.0" y="104.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">H.264 · 显卡硬件编码</text>
 <path d="M214.0,83.0 h534.5 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-534.5 Z" fill="#f47230"/>
@@ -36,17 +36,25 @@
 <text x="202.0" y="314.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">AV1 · CPU</text>
 <path d="M214.0,293.0 h404.3 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-404.3 Z" fill="#00b894"/>
 <text x="630.3" y="307.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="400">82</text>
-<text x="202.0" y="341.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">SVT-AV1 preset 8</text>
-<text x="202.0" y="356.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">AV1 · CPU，更慢的档</text>
-<path d="M214.0,335.0 h356.0 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-356.0 Z" fill="#00b894"/>
-<text x="582.0" y="349.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="400">72</text>
-<text x="202.0" y="383.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">RTX 40/50 硬件 AV1</text>
-<text x="202.0" y="398.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">按公开数据推算</text>
-<path d="M214.0,377.0 h380.9 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-380.9 Z" fill="#8c959f" fill-opacity="0.25" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="4 3"/>
-<text x="606.9" y="391.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="400">≈ 70–77</text>
-<text x="202.0" y="425.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="700">av1cuda --preset max</text>
-<text x="202.0" y="440.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">AV1 · 文件最小的档</text>
-<path d="M214.0,419.0 h334.7 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-334.7 Z" fill="#257de0"/>
-<text x="560.7" y="433.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="700">68</text>
-<line x1="214.0" y1="74.0" x2="214.0" y2="450.0" stroke="#c2c2c2" stroke-width="1"/>
+<text x="202.0" y="341.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">RTX 40/50 硬件 AV1</text>
+<text x="202.0" y="356.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">按公开数据推算</text>
+<path d="M214.0,335.0 h376.5 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-376.5 Z" fill="#8c959f" fill-opacity="0.25" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="602.5" y="349.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="400">≈ 70–76</text>
+<text x="202.0" y="383.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">SVT-AV1 preset 8</text>
+<text x="202.0" y="398.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">AV1 · CPU，更慢的档</text>
+<path d="M214.0,377.0 h352.7 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-352.7 Z" fill="#00b894"/>
+<text x="578.7" y="391.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="400">72</text>
+<text x="202.0" y="425.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">SVT-AV1 preset 6</text>
+<text x="202.0" y="440.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">AV1 · CPU，再慢一档</text>
+<path d="M214.0,419.0 h304.2 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-304.2 Z" fill="#00b894"/>
+<text x="530.2" y="433.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="400">62</text>
+<text x="202.0" y="467.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="700">av1cuda --preset max</text>
+<text x="202.0" y="482.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">AV1 · 文件最小的档</text>
+<path d="M214.0,461.0 h281.3 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-281.3 Z" fill="#257de0"/>
+<text x="507.3" y="475.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="700">57</text>
+<text x="202.0" y="509.0" font-size="12.5" fill="#1f2328" text-anchor="end" font-weight="400">SVT-AV1 preset 4</text>
+<text x="202.0" y="524.0" font-size="11" fill="#59636e" text-anchor="end" font-weight="400">AV1 · CPU，这里最慢的档</text>
+<path d="M214.0,503.0 h268.5 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-268.5 Z" fill="#00b894"/>
+<text x="494.5" y="517.0" font-size="12.5" fill="#1f2328" text-anchor="start" font-weight="400">55</text>
+<line x1="214.0" y1="74.0" x2="214.0" y2="534.0" stroke="#c2c2c2" stroke-width="1"/>
 </svg>

@@ -473,6 +473,88 @@ def main():
     cases.append(("bus", ["--preset", "max", "--q", 110, "--simd", 0], 10, "preset max without simd"))
     cases.append(("bus", ["--preset", "max", "--q", 110, "--intra-rdoq-trials", 0, "--intra-rd-near", 1.2,
                           "--intra-rd-exit", 2], 10, "preset max trial limits"))
+    # Inter blocks the entropy coder decides by the bits it writes: it predicts
+    # them on the CPU. With blocks that blend with their neighbours' vectors,
+    # blocks cut in two (--rect-bias makes more of them), one-dimensional
+    # transform types, and pairs of references blended by a mask.
+    ird = ["--preset", "max", "--inter-rd", 2, "--obmc", 0, "--rect", 0, "--tx-1d", 0, "--masked-comp", 0]
+    full = ["--preset", "max", "--inter-rd", 2, "--obmc", 1, "--rect", 2, "--tx-1d", 2, "--masked-comp", 2]
+    for q in (40, 110, 190):
+        cases.append(("bus", ird + ["--q", q], 10, f"inter rd q{q}"))
+        cases.append(("bus", ird + ["--obmc", 1, "--q", q], 10, f"inter rd obmc q{q}"))
+        cases.append(("bus", ird + ["--rect", 2, "--rect-bias", 0.6, "--q", q], 10, f"inter rd rect q{q}"))
+        cases.append(("bus", ird + ["--rect", 1, "--tx-1d", 2, "--rect-bias", 0.7, "--q", q], 10,
+                      f"inter rd rect 1d types q{q}"))
+        cases.append(("bus", ird + ["--masked-comp", 2, "--bframes", 7, "--q", q], 12, f"inter rd masks q{q}"))
+        cases.append(("cif", full + ["--q", q], 10, f"inter rd all q{q}"))
+        cases.append(("bus", full + ["--bframes", 7, "--rect-bias", 0.8, "--q", q], 12, f"inter rd all b7 q{q}"))
+    cases.append(("bus", ird + ["--inter-rd", 1, "--q", 120], 10, "inter rd anchors only"))
+    for n in (0, 1):
+        cases.append(("bus", ird + ["--inter-rd-search", n, "--obmc", 1, "--q", 120], 10, f"inter rd search {n}"))
+    cases.append(("bus", ird + ["--inter-rd-gate", 4, "--q", 150], 10, "inter rd gate 4"))
+    cases.append(("bus", ird + ["--p-compound", 1, "--masked-comp", 2, "--obmc", 1, "--q", 100], 10,
+                  "inter rd pairs in anchors"))
+    cases.append(("bus", ird + ["--tx-1d", 1, "--q", 90], 10, "inter rd 1d dct"))
+    cases.append(("bus", ird + ["--masked-comp", 1, "--rect", 2, "--rect-bias", 0.6, "--q", 130], 10,
+                  "inter rd masks by difference"))
+    cases.append(("bus", full + ["--p-lambda", 0.7, "--bref-lambda", 1.5, "--b-lambda", 2, "--q", 120], 10,
+                  "inter rd lambdas"))
+    cases.append(("bus", full + ["--rect-bias", 0.6, "--simd", 0, "--q", 110], 8, "inter rd all without simd"))
+    cases.append(("bus", full + ["--rect-bias", 0.6, "--threads", 1, "--q", 140], 8, "inter rd all one thread"))
+    cases.append(("bus", full + ["--rect-bias", 0.6, "--tile-cols-log2", 1, "--tile-rows-log2", 1, "--threads", 4,
+                                 "--q", 100], 8, "inter rd all 2x2 tiles"))
+    cases.append(("bus", full + ["--rect-bias", 0.6, "--tile-cols-log2", 0, "--tile-rows-log2", 0, "--q", 100], 8,
+                  "inter rd all one tile"))
+    cases.append(("cif", full + ["--bitrate", 300], 12, "inter rd all bitrate"))
+    cases.append(("cut", full + ["--q", 140, "--bframes", 7], 16, "inter rd all scene change"))
+    cases.append(("cif", full + ["--cdef", 0, "--deblock", 0, "--restoration", 0], 8, "inter rd all no filters"))
+    cases.append(("cif", full + ["--min-block", 16, "--max-block", 32, "--rect-bias", 0.6], 8, "inter rd all 16 to 32"))
+    cases.append(("cif", full + ["--skip-mode", 1, "--bframes", 7, "--q", 170], 16, "inter rd all skip mode"))
+    cases.append(("cif", full + ["--sb-q-fuzz", 40, "--rect-bias", 0.7, "--q", 120], 8, "inter rd all q per superblock"))
+    cases.append(("bus", full + ["--tx-type-fuzz", 77, "--rect-bias", 0.7, "--q", 100], 8, "inter rd all fuzzed types"))
+    for seed in (201, 202, 203):
+        cases.append(("bus", full + ["--q", 20 + (seed - 200) * 55, "--fuzz", seed, "--rect-bias", 0.6], 8,
+                      f"inter rd all fuzz seed {seed}"))
+    for name in ("odd351x287", "tiny72x40", "w8x8", "w130x66"):
+        cases.append((name, full + ["--rect-bias", 0.6, "--q", 80], 8, f"inter rd all {name}"))
+    # Intra blocks the CPU makes with the recursive filters and with filtered
+    # edges; deblocking levels chosen by trial; a wider search of the top level.
+    it = ["--filter-intra", 1, "--intra-edge", 1]
+    for q in (40, 110, 190):
+        cases.append(("cif", ["--keyint", 1, "--q", q, "--filter-intra", 1], 3, f"filter intra key frames q{q}"))
+        cases.append(("cif", ["--keyint", 1, "--q", q, "--intra-edge", 1], 3, f"intra edge key frames q{q}"))
+        cases.append(("bus", ["--keyint", 1, "--key-rd", 4, "--q", q] + rd + it, 3, f"intra tools key rd q{q}"))
+        cases.append(("bus", full + it + ["--lf-search", 1, "--top-range", 16, "--q", q], 10, f"intra tools all q{q}"))
+        cases.append(("cif", ["--preset", "max", "--lf-search", 1, "--q", q, "--keyint", 6], 10, f"lf search q{q}"))
+    for seed in (301, 302, 303):
+        cases.append(("bus", ["--keyint", 2, "--q", 30 + (seed - 300) * 50, "--fuzz", seed] + it, 4,
+                      f"intra tools fuzz seed {seed}"))
+        cases.append(("bus", full + it + ["--q", 50 + (seed - 300) * 40, "--fuzz", seed], 8,
+                      f"intra tools all fuzz seed {seed}"))
+    for name in ("odd351x287", "tiny72x40", "w8x8", "w130x66"):
+        cases.append((name, ["--keyint", 3, "--key-rd", 3, "--q", 80, "--lf-search", 1] + rd + it, 6,
+                      f"intra tools {name}"))
+        cases.append((name, full + it + ["--lf-search", 1, "--top-range", 24, "--q", 100], 8, f"intra tools all {name}"))
+    for n in (1, 2):
+        cases.append(("bus", ["--preset", "max", "--intra-rd", n, "--q", 140] + it, 10, f"intra tools intra rd {n}"))
+        cases.append(("bus", ["--preset", "max", "--intra-rd", n, "--intra-in-inter", 0, "--q", 140], 10,
+                      f"intra rd {n} without gpu intra"))
+    cases.append(("bus", ["--q", 120] + it, 8, "intra tools default preset"))
+    cases.append(("bus", ["--q", 120, "--top-range", 24, "--wide-range", 24], 8, "top range 24"))
+    cases.append(("cif", ["--q", 120, "--top-range", 1], 6, "top range 1"))
+    cases.append(("bus", full + it + ["--lf-search", 1, "--tile-cols-log2", 1, "--tile-rows-log2", 1, "--threads", 4,
+                                      "--q", 100], 8, "intra tools all 2x2 tiles"))
+    cases.append(("bus", full + it + ["--lf-search", 1, "--deblock", 0, "--q", 100], 8, "lf search without deblocking"))
+    cases.append(("bus", full + it + ["--lf-search", 1, "--deblock", 3, "--q", 220], 8, "lf search strong deblocking"))
+    cases.append(("cut", full + it + ["--lf-search", 1, "--bitrate", 250], 16, "intra tools all bitrate"))
+    if not args.quick:
+        cases.append(("1080p", full + it + ["--lf-search", 1, "--top-range", 16, "--q", 130, "--bframes", 7], 9,
+                      "intra tools all 1080p"))
+        cases.append(("crowd", ["--keyint", 1, "--key-rd", 8, "--q", 90] + rd + it, 2, "intra tools crowd key frames"))
+    if not args.quick:
+        cases.append(("1080p", full + ["--rect-bias", 0.7, "--q", 130, "--bframes", 7], 9, "inter rd all 1080p"))
+        cases.append(("crowd", full + ["--rect-bias", 0.7, "--q", 60], 5, "inter rd all crowd q60"))
+        cases.append(("crowd", full + ["--q", 200, "--simd", 0], 5, "inter rd all crowd q200 without simd"))
     if not args.quick:
         cases.append(("1080p", ["--preset", "max", "--q", 130, "--simd", 0], 5, "preset max 1080p without simd"))
         cases.append(("crowd", ["--preset", "max", "--q", 60, "--keyint", 2], 4, "preset max crowd q60 keyint 2"))

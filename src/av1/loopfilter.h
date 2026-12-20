@@ -30,12 +30,17 @@ struct LoopFilter {
   int stride[3];
   int width, height;   // FrameWidth, FrameHeight
   int w8, h8;          // the frame in units of 8x8 luma samples
-  const uint8_t* blk;  // per unit: log2 of the side of its block
-  const uint8_t* tx;   // per unit: log2 of the side of its luma transform block
-                       // (LoopfilterTxSizes: that of the block when it is an
-                       // inter block without residual)
+  // Per unit, the transform blocks the filter sees there (LoopfilterTxSizes:
+  // those of the block when it is an inter block without residual): log2 of
+  // their width in the low four bits and of their height in the high four,
+  // of luma (4 to 64 samples) and of chroma (4 to 32). See lf_sizes().
+  const uint8_t* tx;
+  const uint8_t* ctx;
   LfLimits lim[4];     // luma vertical edges, luma horizontal edges, U, V
 };
+
+// An entry of LoopFilter::tx or ctx for transform blocks of 1 << wl by 1 << hl samples.
+AV1C_HD uint8_t lf_sizes(int wl, int hl) { return (uint8_t)(wl | (hl << 4)); }
 
 AV1C_HD int lf_clamp8(int v) { return av1c_clamp(v, -128, 127); }
 
@@ -114,9 +119,11 @@ AV1C_HD void lf_unit(const LoopFilter& f, int pass, int ux, int uy) {
   if (px < 0 || py < 0 || ux * 8 >= f.width || uy * 8 >= f.height) return;
   const size_t u = (size_t)uy * f.w8 + ux, pu = (size_t)py * f.w8 + px;
   const int pos = pass ? uy : ux;
-  // Luma: two edges of four samples.
-  const int t = f.tx[u], pt = f.tx[pu];
-  if (f.lim[pass].level && !(pos & ((1 << (t - 3)) - 1))) {
+  // Luma: two edges of four samples; with transform blocks 4 samples wide
+  // (high, in pass 1) two more, between them in the middle of the unit.
+  const int sh = pass ? 4 : 0;
+  const int t = (f.tx[u] >> sh) & 15, pt = (f.tx[pu] >> sh) & 15;
+  if (f.lim[pass].level && (t < 3 || !(pos & ((1 << (t - 3)) - 1)))) {
     const int size = av1c_min(16, 1 << av1c_min(t, pt));
     const ptrdiff_t stride = f.stride[0];
     const ptrdiff_t across = pass ? stride : 1, along = pass ? 1 : stride;
@@ -126,11 +133,17 @@ AV1C_HD void lf_unit(const LoopFilter& f, int pass, int ux, int uy) {
       for (int i = seg * 4; i < seg * 4 + 4; i++)
         lf_filter_sample(at + i * along, across, false, size, f.lim[pass]);
     }
+    if (t < 3 && (pass ? uy * 8 + 4 < f.height : ux * 8 + 4 < f.width))
+      for (int seg = 0; seg < 2; seg++) {
+        if ((pass ? ux * 8 + seg * 4 >= f.width : uy * 8 + seg * 4 >= f.height)) break;
+        for (int i = seg * 4; i < seg * 4 + 4; i++)
+          lf_filter_sample(at + 4 * across + i * along, across, false, 4, f.lim[pass]);
+      }
   }
   // Chroma: one edge of four samples in each plane.
-  const int bl = f.blk[u], pbl = f.blk[pu];
-  if (!(pos & ((1 << (bl - 3)) - 1))) {
-    const int size = av1c_min(8, 1 << (av1c_min(bl, pbl) - 1));
+  const int ct = (f.ctx[u] >> sh) & 15, pct = (f.ctx[pu] >> sh) & 15;
+  if (!(pos & ((1 << (ct - 2)) - 1))) {
+    const int size = av1c_min(8, 1 << av1c_min(ct, pct));
     for (int pl = 1; pl < 3; pl++) {
       if (!f.lim[pl + 1].level) continue;
       const ptrdiff_t stride = f.stride[pl];

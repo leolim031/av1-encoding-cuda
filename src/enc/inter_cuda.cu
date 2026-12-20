@@ -123,7 +123,7 @@ class InterGpu : public InterStage {
       cw_[i] = alloc<int32_t>(plane_bytes_[1]);
       ctmp_[i] = alloc<int32_t>(plane_bytes_[1]);
     }
-    const int top = geo_.nlev - 1, W = 2 * TOP_RANGE + 1;
+    const int top = geo_.nlev - 1, W = 2 * TOP_RANGE_MAX + 1;
     topcost_ = alloc<int32_t>((size_t)geo_.nbx[top] * geo_.nby[top] * W * W);
     if (geo_.nlev >= 3) {
       widecost_ = alloc<uint32_t>((size_t)geo_.nbx[top - 1] * geo_.nby[top - 1] * (2 * WIDE_RANGE_MAX + 1) * 5);
@@ -158,6 +158,7 @@ class InterGpu : public InterStage {
     for (auto& f : fref_) f = alloc<uint8_t>(units);
     psad_ = alloc<uint32_t>(units * IK_CANDS);
     lft_ = alloc<uint8_t>(units);
+    lfc_ = alloc<uint8_t>(units);
     txcost_ = alloc<int64_t>(units * 4);
     scan_ = alloc<uint16_t>(ScanTables::INV_SIZE);
     // CDEF
@@ -264,6 +265,7 @@ class InterGpu : public InterStage {
     c.sad = o.sad;
     c.psad = psad_;
     c.lft = lft_;
+    c.lfc = lfc_;
     c.txcost = txcost_;
     for (int n = 2; n < 7; n++) c.iscan[n] = scan_ + ScanTables::inv_offset(n);
     // CDEF: the frame is built in a buffer of its own and filtered into the
@@ -459,18 +461,22 @@ class InterGpu : public InterStage {
     }
   }
 
+  void set_lf_levels(const int level[4]) override {
+    for (int i = 0; i < 4; i++) held_.lf[i] = lf_limits(level[i]);
+  }
   void resume(InterData& d, Frame* recon, bool keep) override {
     const InterCtx& c = held_;
     Out& o = *held_out_;
     const size_t units = (size_t)c.w8 * c.h8;
-    // What the caller may have changed.
-    up(o.blk, d.blk.data(), units);
-    up(o.tx, d.tx.data(), units);
-    up(o.intra, d.intra.data(), units);
-    for (int pl = 0; pl < 3; pl++) {
-      up(o.eob[pl], d.eob[pl].data(), units * sizeof(uint16_t));
-      up(c.rec[pl], recon->p[pl].data.data(), plane_bytes_[pl]);
+    // The picture as the caller left it, and what the filters need of its blocks.
+    up(c.lft, d.lf_tx.data(), units);
+    up(c.lfc, d.lf_ctx.data(), units);
+    up(c.cdef_skip, d.cdef_skip.data(), units);
+    if (c.mf_on) {
+      up(c.mf_save_ref, d.mf_ref.data(), units);
+      up(c.mf_save_mv, d.mf_mv.data(), units * 2 * sizeof(int16_t));
     }
+    for (int pl = 0; pl < 3; pl++) up(c.rec[pl], recon->p[pl].data.data(), plane_bytes_[pl]);
     ctx_ = &c;
     group_phase_ = IK_PHASE_RESIDUAL + 1;
     ik_frame_filters(c, *this, true);
@@ -654,6 +660,7 @@ class InterGpu : public InterStage {
   uint8_t* fref_[3] = {};  // refs
   uint32_t* psad_ = nullptr;
   uint8_t* lft_ = nullptr;
+  uint8_t* lfc_ = nullptr;
   int64_t* txcost_ = nullptr;
   int32_t* fw_[4] = {};
   int32_t* ftmp_[4] = {};

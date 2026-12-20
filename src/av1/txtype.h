@@ -27,6 +27,21 @@ AV1C_HD int av1c_inter_tx_set(int tx_size, int reduced_tx_set) {
   return tx_size == TX_16X16 ? TX_SET_INTER_2 : TX_SET_INTER_1;
 }
 
+// The same for a transform 1 << wl samples wide and 1 << hl high.
+AV1C_HD int av1c_inter_tx_set_wh(int wl, int hl, int reduced_tx_set) {
+  const int up = (wl > hl ? wl : hl) - 2, sqr = (wl < hl ? wl : hl) - 2;
+  if (up > TX_32X32) return TX_SET_DCTONLY;
+  if (reduced_tx_set || up == TX_32X32) return TX_SET_INTER_3;
+  return sqr == TX_16X16 ? TX_SET_INTER_2 : TX_SET_INTER_1;
+}
+
+// The number the specification gives the size of such a transform (TX_4X4 to
+// TX_64X64, then TX_4X8, TX_8X4, ... TX_64X32): squares and 2:1 sizes.
+AV1C_HD int av1c_tx_index(int wl, int hl) {
+  if (wl == hl) return wl - 2;
+  return 5 + ((wl < hl ? wl : hl) - 2) * 2 + (wl > hl);
+}
+
 // Whether a type is in an inter set: bit t of mask[set] (Tx_Type_In_Set_Inter,
 // see TxTypeTables::inter_mask).
 AV1C_HD bool av1c_inter_type_in_set(const uint16_t* mask, int set, int tx_type) {

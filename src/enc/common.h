@@ -12,6 +12,7 @@
 
 #include "av1c_spec_tables.h"
 #include "../av1/restoration.h"
+#include "../av1/txtype.h"
 
 namespace av1c {
 
@@ -21,19 +22,46 @@ enum : int { QUANT_ROUND_INTRA = 96, QUANT_ROUND_INTER = 70, QUANT_ROUND_INTER_H
 // Default (zig-zag) scans of the square transform sizes as one integer type.
 struct ScanTables {
   uint16_t s4[16], s8[64], s16[256], s32[1024];
+  uint16_t r4x8[32], r8x4[32], r8x16[128], r16x8[128], r16x32[512], r32x16[512];  // width x height
   // The inverse: inv[offset(n) + position] is the scan index of a position.
   enum { INV_SIZE = 16 + 64 + 256 + 1024 };
   uint16_t inv[INV_SIZE];
+  // Of the one-dimensional transform classes (sides to 16): by lines
+  // (Mrow_Scan, the same for every size) and by columns (Mcol_Scan).
+  uint16_t by_lines[256], by_columns[3][3][256];
   ScanTables() {
+    for (int i = 0; i < 256; i++) by_lines[i] = (uint16_t)i;
+    for (int wl = 2; wl <= 4; wl++)
+      for (int hl = 2; hl <= 4; hl++)
+        for (int col = 0; col < 1 << wl; col++)
+          for (int row = 0; row < 1 << hl; row++)
+            by_columns[wl - 2][hl - 2][(col << hl) + row] = (uint16_t)((row << wl) + col);
     for (int i = 0; i < 16; i++) s4[i] = spec::Default_Scan_4x4[i];
     for (int i = 0; i < 64; i++) s8[i] = spec::Default_Scan_8x8[i];
     for (int i = 0; i < 256; i++) s16[i] = spec::Default_Scan_16x16[i];
     for (int i = 0; i < 1024; i++) s32[i] = spec::Default_Scan_32x32[i];
+    for (int i = 0; i < 32; i++) r4x8[i] = spec::Default_Scan_4x8[i], r8x4[i] = spec::Default_Scan_8x4[i];
+    for (int i = 0; i < 128; i++) r8x16[i] = spec::Default_Scan_8x16[i], r16x8[i] = spec::Default_Scan_16x8[i];
+    for (int i = 0; i < 512; i++) r16x32[i] = spec::Default_Scan_16x32[i], r32x16[i] = spec::Default_Scan_32x16[i];
     for (int n = 2; n <= 5; n++)
       for (int i = 0; i < 1 << (2 * n); i++) inv[inv_offset(n) + get(n)[i]] = (uint16_t)i;
   }
   // n = log2 of the transform side; 64x64 uses the 32x32 scan.
   const uint16_t* get(int n) const { return n == 2 ? s4 : (n == 3 ? s8 : (n == 4 ? s16 : s32)); }
+  // Of a transform 1 << wl samples wide and 1 << hl high: a square, or one
+  // twice as long as it is wide (those with a side of 64 use the 32x32 scan).
+  const uint16_t* get(int wl, int hl) const {
+    if (wl == hl || wl + hl > 9) return get(wl > hl ? wl : hl);
+    const int lo = wl < hl ? wl : hl;
+    return lo == 2 ? (wl < hl ? r4x8 : r8x4) : (lo == 3 ? (wl < hl ? r8x16 : r16x8) : (wl < hl ? r16x32 : r32x16));
+  }
+  // get_scan of a transform block with the type tx_type: the lines first for
+  // the vertical class (prefer_row), the columns first for the horizontal one.
+  const uint16_t* get(int wl, int hl, int tx_type) const {
+    const int cls = av1c_tx_class(tx_type);
+    if (cls == TX_CLASS_2D || wl > 4 || hl > 4) return get(wl, hl);
+    return cls == TX_CLASS_VERT ? by_lines : by_columns[wl - 2][hl - 2];
+  }
   static int inv_offset(int n) { return n == 2 ? 0 : (n == 3 ? 16 : (n == 4 ? 80 : 336)); }
 };
 inline const ScanTables& scan_tables() {
@@ -88,6 +116,30 @@ struct InterData {
   // units (filt[w8 * h8]) the interpolation_filter of the frame, 4 for
   // SWITCHABLE; the units only count then.
   std::vector<uint8_t> filt;
+  // Per unit: its block blends its prediction with those of the vectors of
+  // the blocks above and to the left (OBMC). Only blocks the entropy coder
+  // makes itself (inter_rd) are; the pixel stage neither writes nor reads it.
+  std::vector<uint8_t> obmc;
+  // Per unit, of compound blocks the entropy coder made: 0 (the mean of the
+  // two predictions), or 0x80 with what the blend takes its weights from:
+  // 0x20 a wedge (its index in the low four bits, its sign in 0x10), else
+  // the difference of the predictions (mask_type in 0x10).
+  std::vector<uint8_t> mask;
+  // Per unit, of blocks the entropy coder decided: 0, or how the square of
+  // side 1 << blk that holds the unit is cut in two blocks (1: one above the
+  // other, PARTITION_HORZ; 2: side by side, PARTITION_VERT). Such a block has
+  // one luma transform block (tx is blk then) or two square ones.
+  std::vector<uint8_t> part;
+  // A frame whose pixel stage was held for the entropy coder's decisions:
+  // what its loop filters get of the blocks (see ik_frame_filters). Per unit:
+  // the transform blocks the deblocking filter sees, of luma and of chroma
+  // (lf_sizes()); whether the block is coded as skipped; and what the frame
+  // keeps for the motion fields of later frames, the name of a reference
+  // (mf_save_name is that of each of the two when a vector into it is kept,
+  // else 0) and the vector.
+  std::vector<uint8_t> lf_tx, lf_ctx, cdef_skip, mf_ref;
+  std::vector<int16_t> mf_mv;
+  int mf_save_name[2] = {0, 0};
 
   void alloc(int mi_cols, int mi_rows, const int stride[3], const int rows[3]) {
     sbw = (mi_cols + 15) >> 4;
@@ -104,6 +156,14 @@ struct InterData {
     mf.assign((size_t)w8 * h8 * 4, 0);
     txt.assign((size_t)w8 * h8, 0);
     filt.assign((size_t)w8 * h8 + 1, 0);
+    obmc.assign((size_t)w8 * h8, 0);
+    mask.assign((size_t)w8 * h8, 0);
+    part.assign((size_t)w8 * h8, 0);
+    lf_tx.assign((size_t)w8 * h8, 0);
+    lf_ctx.assign((size_t)w8 * h8, 0);
+    cdef_skip.assign((size_t)w8 * h8, 0);
+    mf_ref.assign((size_t)w8 * h8, 0);
+    mf_mv.assign((size_t)w8 * h8 * 2, 0);
     for (int p = 0; p < 3; p++) {
       coef_stride[p] = stride[p];
       coef[p].assign((size_t)stride[p] * rows[p], 0);

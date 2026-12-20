@@ -32,6 +32,8 @@ struct InterParams {
   int lf_level[4] = {0, 0, 0, 0};    // deblocking: luma vertical and horizontal edges, U, V
 
   int spread_passes = 1;      // passes that spread whole-sample vectors after the pyramid search
+  int top_range = 8;          // range of the search of the top pyramid level, in its samples (at most
+                              // TOP_RANGE_MAX)
   int wide_range = 16;        // range of the wide search, in samples of its level (at most
                               // WIDE_RANGE_MAX); 0: none
   int share_passes = 3;       // passes of motion vector sharing between neighbours
@@ -144,8 +146,12 @@ class InterStage {
   virtual void finish(InterData& d) = 0;
   // The rest of a frame begun with InterParams::hold, after finish(): the
   // loop filters. recon is the frame begin() got, with what the caller
-  // changed; it receives the filtered frame when keep is set.
+  // changed; it receives the filtered frame when keep is set. What the
+  // filters need of the blocks is in d (lf_tx, lf_ctx, cdef_skip, mf_ref,
+  // mf_mv).
   virtual void resume(InterData& d, Frame* recon, bool keep) = 0;
+  // Before resume(): other levels for the deblocking filter than InterParams gave.
+  virtual void set_lf_levels(const int level[4]) = 0;
   void run(const Frame& src, const Frame& ref, bool ref_is_last_output, const InterParams& p,
            InterData& d, Frame* recon) {
     begin(src, ref, ref_is_last_output, p, d, recon);
@@ -168,7 +174,7 @@ std::unique_ptr<InterStage> make_inter_gpu(int width, int height, std::string* e
 
 // ---- shared by the drivers -------------------------------------------------------
 
-enum { TOP_RANGE = 8 };  // search range of the top pyramid level, in its samples
+enum { TOP_RANGE_MAX = 24 };  // the largest search range of the top pyramid level, in its samples
 enum { WIDE_RANGE_MAX = 24 };
 
 // Sizes of the pyramid levels and merge levels of a frame.

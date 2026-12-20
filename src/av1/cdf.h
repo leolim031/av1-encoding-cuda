@@ -51,6 +51,14 @@ struct TileCdfs {
   uint16_t interp_filter[16][4];
   uint16_t mv_class0_hp[2][3];
   uint16_t mv_hp[2][3];
+  uint16_t use_obmc[22][3];  // by block size
+  // Compound blocks that blend with a mask.
+  uint16_t comp_group_idx[6][3];
+  uint16_t compound_type[22][3];  // by block size
+  uint16_t wedge_index[22][17];
+  // Luma blocks predicted by a recursive filter (filter-intra).
+  uint16_t filter_intra[22][3];  // by block size
+  uint16_t filter_intra_mode[6];
 
   uint16_t txb_skip[5][13][3];
   uint16_t eob_pt_16[2][2][6];
@@ -129,6 +137,12 @@ struct TileCdfs {
       AV1C_COPY(mv_hp[comp], spec::Default_Mv_Hp_Cdf);
     }
     AV1C_COPY(interp_filter, spec::Default_Interp_Filter_Cdf);
+    AV1C_COPY(use_obmc, spec::Default_Use_Obmc_Cdf);
+    AV1C_COPY(comp_group_idx, spec::Default_Comp_Group_Idx_Cdf);
+    AV1C_COPY(compound_type, spec::Default_Compound_Type_Cdf);
+    AV1C_COPY(wedge_index, spec::Default_Wedge_Index_Cdf);
+    AV1C_COPY(filter_intra, spec::Default_Filter_Intra_Cdf);
+    AV1C_COPY(filter_intra_mode, spec::Default_Filter_Intra_Mode_Cdf);
     const int q = coeff_q_ctx(base_q_idx);
     AV1C_COPY(txb_skip, spec::Default_Txb_Skip_Cdf[q]);
     AV1C_COPY(eob_pt_16, spec::Default_Eob_Pt_16_Cdf[q]);
@@ -177,7 +191,9 @@ struct TileCdfs {
     AV1C_Z(single_ref); AV1C_Z(new_mv); AV1C_Z(zero_mv); AV1C_Z(ref_mv); AV1C_Z(drl_mode);
     AV1C_Z(inter_tx_type_set3); AV1C_Z(txfm_split); AV1C_Z(mv_joint); AV1C_Z(mv_sign);
     AV1C_Z(mv_class); AV1C_Z(mv_class0_bit); AV1C_Z(mv_class0_fr); AV1C_Z(mv_fr); AV1C_Z(mv_bit);
-    AV1C_Z(interp_filter); AV1C_Z(mv_class0_hp); AV1C_Z(mv_hp);
+    AV1C_Z(interp_filter); AV1C_Z(mv_class0_hp); AV1C_Z(mv_hp); AV1C_Z(use_obmc);
+    AV1C_Z(comp_group_idx); AV1C_Z(compound_type); AV1C_Z(wedge_index);
+    AV1C_Z(filter_intra); AV1C_Z(filter_intra_mode);
     AV1C_Z(txb_skip); AV1C_Z(eob_pt_16); AV1C_Z(eob_pt_32); AV1C_Z(eob_pt_64); AV1C_Z(eob_pt_128);
     AV1C_Z(eob_pt_256); AV1C_Z(eob_pt_512); AV1C_Z(eob_pt_1024); AV1C_Z(eob_extra); AV1C_Z(dc_sign);
     AV1C_Z(coeff_base_eob); AV1C_Z(coeff_base); AV1C_Z(coeff_br);

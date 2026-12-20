@@ -181,7 +181,11 @@ def main():
     ap.add_argument("--vmaf", action="store_true", help="measure VMAF too")
     ap.add_argument("--anchor", default="", help="print every encoder against these references")
     ap.add_argument("--points", action="store_true", help="print the rate points")
+    ap.add_argument("--enc", default="", help="the av1cuda executable to measure (default: the build)")
     args = ap.parse_args()
+    if args.enc:
+        global ENC
+        ENC = Path(args.enc).resolve()
     WORK.mkdir(parents=True, exist_ok=True)
     cache_file = WORK / "curves.json"
     cache = json.loads(cache_file.read_text()) if cache_file.exists() else {}

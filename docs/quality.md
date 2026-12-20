@@ -7,7 +7,7 @@
 - 6 个片段各 60 帧：`ped`（pedestrian_area 1080p25）、`crowd`（crowd_run 1080p50）、`foreman`、`bus`（CIF）、`ped720`、`crowd720`（前两个缩到 720p）。每个编码器 6 个质量点，解码后算亮度 PSNR，输出 BD-rate：同样 PSNR 下 av1cuda 比参考多用多少码率，越低越好。
 - 用系统 Python（`.venv` 没有 numpy），在没执行过 `scripts\env.ps1` 的 shell 里跑。
 - 调参用的参考：`hevc_nvenc_p`（本卡 hevc_nvenc p5 constqp，`-bf 0`，只有 P 帧）、`hevc_nvenc`（同上，预设默认的 3 个 B 帧）、`svt10`（SVT-AV1 preset 10，随机访问结构）。其余参考（`svt4`–`svt12`、`x264_medium`、`x265_medium`、`hevc_nvenc_p7b5`、`hevc_nvenc_uhq`、`h264_nvenc_p7` 等）见脚本里的 `REFS`，用来做 [comparison.md](comparison.md) 的横向对比。
-- 调参：`"--ours=--wide-range 24"` 传额外选项，`--label NAME` 把结果存下来，`--base NAME` 和存下的结果比，`--clips ped,foreman` 只跑一部分，`--points` 打印各质量点的码率和 PSNR。参考编码器的曲线缓存在 `work/bdsuite/curves.json`，删掉会重跑。
+- 调参：`"--ours=--wide-range 24"` 传额外选项，`--label NAME` 把结果存下来，`--base NAME` 和存下的结果比，`--clips ped,foreman` 只跑一部分，`--points` 打印各质量点的码率和 PSNR，`--enc 路径` 测另一份可执行文件（边改边测时用拷贝）。参考编码器的曲线缓存在 `work/bdsuite/curves.json`，删掉会重跑。
 - `--vmaf` 再量一遍 VMAF（默认模型）并多打一张表；VMAF 在 99 以上的点不参与，CIF 片段大多落在这个区间，看 VMAF 时用 `--clips ped,crowd,ped720,crowd720`。`--anchor REF[,REF]` 把表改成所有编码器对指定参考。
 - 60 帧的结果偏乐观：pedestrian_area 编 240 帧（`--frames 240`）时对 SVT-AV1 p10 从 +17% 变成 +28%，crowd_run 不变。改帧间工具时两种长度都看。
 - PSNR 和 VMAF 的结论可能相反（见「PSNR 和 VMAF」一节）。动滤波、量化和 B 帧的 q 时两个都量。
@@ -32,19 +32,19 @@
 
 全关键帧（foreman CIF，30 帧）：对 SVT-AV1 p10 +1.1%，p8 +14.1%，libaom cpu-used 6 +45.3%。用 `max` 的关键帧工具（两个 1080p 片段各 8 帧）和 SVT-AV1 p4 持平（±1%），libaom cpu-used 4 还少 7–11%。
 
-`--preset max`（压缩优先），同样的口径；后两列是 VMAF（CIF 片段的 VMAF 大多在 99 以上，bus 对 p8 能比的区间太窄，不列）：
+`--preset max`（压缩优先），同样的口径；后三列是 VMAF（CIF 片段的 VMAF 大多在 99 以上，bus 能比的区间太窄，不列；VMAF 的平均只算 4 个高清片段）：
 
-| 片源 | 对 hevc_nvenc p5 无 B 帧 | 带 B 帧 | 对 SVT-AV1 p10 | 对 SVT-AV1 p8 | VMAF：对 p10 | VMAF：对 p8 |
-|---|---|---|---|---|---|---|
-| pedestrian_area 1080p25 | −25.9% | −23.3% | −33.1% | −9.1% | −16.6% | −3.9% |
-| crowd_run 1080p50 | −16.2% | −16.4% | −31.5% | −12.9% | −20.5% | −4.1% |
-| foreman CIF | −15.0% | −5.2% | −28.9% | −2.9% | −23.2% | 0.0% |
-| bus CIF | −15.2% | −9.1% | −29.4% | +1.3% | −20.5% | — |
-| pedestrian_area 720p | −22.0% | −11.2% | −31.2% | −7.8% | −23.2% | −8.2% |
-| crowd_run 720p | −16.1% | −14.6% | −34.3% | −17.5% | −24.1% | −7.3% |
-| 平均 | −18.4% | −13.3% | −31.4% | −8.1% | — | — |
+| 片源 | 对 hevc_nvenc p5 带 B 帧 | 对 SVT-AV1 p10 | 对 p8 | 对 p6 | 对 p4 | VMAF：对 p8 | VMAF：对 p6 | VMAF：对 p4 |
+|---|---|---|---|---|---|---|---|---|
+| pedestrian_area 1080p25 | −36.0% | −44.0% | −23.5% | −8.3% | +5.0% | −17.0% | −1.8% | +11.2% |
+| crowd_run 1080p50 | −28.8% | −41.7% | −26.0% | −19.0% | −8.1% | −20.1% | −9.7% | +3.0% |
+| foreman CIF | −24.9% | −43.5% | −23.8% | −12.6% | −4.0% | −21.3% | −6.7% | +2.3% |
+| bus CIF | −28.4% | −44.6% | −20.6% | −15.0% | −2.8% | — | — | — |
+| pedestrian_area 720p | −26.5% | −42.7% | −23.2% | −7.6% | +5.5% | −20.8% | −4.6% | +6.2% |
+| crowd_run 720p | −27.2% | −44.0% | −30.0% | −24.1% | −13.4% | −22.1% | −13.3% | −1.6% |
+| 平均 | −28.6% | −43.4% | −24.5% | −14.4% | −3.0% | −20.0% | −7.4% | +4.7% |
 
-`max` 比默认预设少用 28.7% 码率（PSNR）。对 SVT-AV1 p12 是 −36.9%，对 p6 是 +4.2%，对 p4 是 +18.1%，对 x265 medium 是 −17.0%，对 x264 medium 是 −28.9%。只算 4 个高清片段时 VMAF 对 p10 是 −21.1%，对 p8 是 −5.9%，对 p6 是 +8.9%，对 p4 是 +23.2%，对带 B 帧的 hevc_nvenc 是 −26.8%，对 x265 medium 是 −22.2%。240 帧的两个 1080p 片段：对 p8 是 PSNR −6.9%、VMAF −2.2%（pedestrian_area 两个口径都持平），对 p6 是 +10.6% 和 +16.0%。
+`max` 比默认预设少用 41.1% 码率（PSNR；VMAF 口径 42.7%）。对 SVT-AV1 p12 是 −47.9%，对无 B 帧的 hevc_nvenc p5 是 −33.0%，对 x265 medium 是 −31.3%，对 x264 medium 是 −41.3%。只算 4 个高清片段时 VMAF 对 p12 是 −40.1%，对 p10 是 −32.9%，对带 B 帧的 hevc_nvenc 是 −37.6%，对 x265 medium 是 −33.7%。240 帧的两个 1080p 片段：对 p8 是 PSNR −22.9%、VMAF −18.6%，对 p6 是 −8.5% 和 −3.5%，对 p4 是 +5.2% 和 +8.8%（crowd_run 对 p4 是 −10.2% 和 +0.8%，pedestrian_area 是 +20.5% 和 +16.8%）。
 
 默认预设下，高纹理、码率主要花在残差上的内容（crowd_run、bus）比 SVT-AV1 p10 省 11–18%；大物体快速运动、纹理少的内容（pedestrian_area）差得最多，而且片段越长差得越多。更多参考编码器和 VMAF 口径的数字在 [comparison.md](comparison.md)。
 
@@ -58,15 +58,15 @@
 | `fast` | `--intra-in-inter 0` | +17.2% / +24.6% | −0.6% / −9.0% | 292–313 fps |
 | `balanced`（默认） | 帧内块 1 轮 2 波 | +15.8% / +23.2% | −1.8% / −10.1% | 267–295 fps |
 | `quality` | `--intra-rounds 2 --intra-waves 15` | +13.3% / +20.6% | −3.9% / −12.0% | 226–290 fps |
-| `max` | 见下面一节 | −18.4% / −13.3% | −31.4% / −36.9% | 5–9 fps |
+| `max` | 见下面一节 | −33.0% / −28.6% | −43.4% / −47.9% | 0.8–1.6 fps |
 
-前四档按速度排，`max` 是压缩优先的一档：比默认预设少用 28.7% 码率，速度是它的三十到五十分之一。
+前四档按速度排，`max` 是压缩优先的一档：比默认预设少用 41% 码率，速度是它的一百五十到三百分之一。
 
 `quality` 在 240 帧的 pedestrian_area 上对 SVT-AV1 p10 是 +20.7%（默认 +28.0%）。像素阶段的按率失真量化在所有预设里都开着（没有速度代价）；CPU 上编的关键帧的按率失真量化（`intra_rdoq`）也是：6 片段 60 帧省 0.5%（VMAF 1.8%），全关键帧时省约 6%，速度不变。
 
 ### `max` 预设里各工具值多少
 
-`max` = `quality` 加上 `--intra-rd 3 --cdef-bits 2 --bframes 3 --b-pyramid 1 --intra-rounds 3 --rd-decide 15 --ref2-search 1 --share-passes 4 --b-share-passes 2 --b-scene-max 1e9 --key-rd 8 --intra-tx-search 1 --cfl 1 --inter-rdoq 1 --inter-tx-rd 2 --sb-q 1 --sb-q-analysis 1 --lookahead 16 --ref-mvs 1 --restoration 1 --tx-types 5 --interp 4 --interp-search 2 --interp-bias 8 --hp-mv 128 --hp-bias 1`，帧间帧不分 tile，关键帧分少量 tile。
+`max` = `quality` 加上 `--intra-rd 3 --intra-rd-lambda 0.10 --inter-rd 2 --obmc 1 --rect 2 --masked-comp 2 --tx-1d 2 --filter-intra 1 --lf-search 1 --top-range 16 --cdef-bits 2 --bframes 7 --b-pyramid 1 --intra-rounds 3 --rd-decide 15 --ref2-search 1 --share-passes 4 --b-share-passes 2 --b-scene-max 1e9 --key-rd 8 --intra-tx-search 1 --cfl 1 --inter-rdoq 1 --inter-tx-rd 2 --sb-q 1 --sb-q-analysis 1 --lookahead 16 --ref-mvs 1 --restoration 1 --tx-types 5 --interp 4 --interp-search 2 --interp-bias 8 --hp-mv 128 --hp-bias 1`，帧间帧不分 tile，关键帧分少量 tile。
 
 CPU 上的量化和变换工具（做法见 [architecture.md](architecture.md)），加到有 `intra_rd` 和其余全部工具的 `max` 上省的码率：
 
@@ -85,6 +85,27 @@ CPU 上的量化和变换工具（做法见 [architecture.md](architecture.md)�
 - 量过、不采用的：像素阶段置零的变换块在 CPU 上重新给系数（亏）；把整块置零交给 CPU（`--rd-zero 0` / 0.05，亏 1.2%）；像素阶段的舍入改回 96（亏 1%）；整块置零时额外奖励 4 / 10 比特、不被参考的 B 帧用 0.6 / 1.5 / 2.5 倍的权重、换变换尺寸时加偏置（都没有收益）；DCT 剩不到 2 / 4 个系数就不试别的类型（亏 0.17%）；别的变换尺寸先只用 DCT 试（少赚 0.1%）；`key_lambda` 0.06 / 0.10。
 - `--intra-rdoq-trials 0`（选模式的试编用固定舍入，只在定稿时按率失真量化）快不到一成，亏 0.15%。
 
+主机重决策的工具（`inter_rd` 一组，做法见 [architecture.md](architecture.md)），按表里的顺序逐项加到有上面全部工具的 `max` 上省的码率（4 个片段 60 帧；有两个数的是 PSNR / VMAF，VMAF 不算 bus）：
+
+| 工具 | 选项 | 省 | 备注 |
+|---|---|---|---|
+| 帧间块按真实代价重选 | `--inter-rd 2 --inter-rd-search 0` | 7.4% | 分开量：同尺寸换向量或参考 3.4%，合并成大块 1.0%，大块里再分小方块 1.8%；试编 3 个候选只再多 0.2% |
+| 候选向量的亚像素细搜 | `--inter-rd-search 1` | 1.6% | |
+| OBMC，成对向量的细搜和交叉配对 | `--obmc 1 --inter-rd-search 2` | 4.0% | 细搜再多做几轮、多带一个候选只多 0.03–0.3% |
+| 矩形块 | `--rect 2` | 2.6% | 决策时间多四成；每半块 1 个候选是 2.2%，3 个不再多 |
+| 一维类变换类型的量化和选择 | `--tx-1d 2` | 1.1% | 几乎不花时间 |
+| 7 个 B 帧的金字塔 | `--bframes 7` | 0.7% | 时间不变；5 个亏 0.3%，15 个亏 0.5%（VMAF 省 0.9%） |
+| 带遮罩的 compound | `--masked-comp 2` | 0.5% / 0.2% | 只开 DIFFWTD 是 0.3% / 0.1% |
+| 去块强度逐帧试 | `--lf-search 1` | 1.2% / 0.1% | 固定倍率 0.5 / 0.7 / 0.85 是 1.2% / 1.0% / 0.6%，但 0.5 的 VMAF 亏 0.3% |
+| 顶层搜索范围 | `--top-range 16` | 0.5% / 0.4% | 24 是 0.5% / 0.3% |
+| 比特的权重 | `--intra-rd-lambda 0.10` | 0.1% / 1.5% | 0.12 是 −0.4% / 1.9%，0.14 是 −0.9% / 2.8%：λ 越大 VMAF 越好、PSNR 越差 |
+| filter-intra | `--filter-intra 1` | 0.2% / 0.4% | 全关键帧时省约 1.2% |
+| 以上全部，6 片段 | | 17.5% / 16.5% | 各片段 PSNR：bus 21.3%，foreman 20.5%，ped720 17.3%，ped 16.4%，crowd720 14.9%，crowd 14.8% |
+
+- 量过、不采用的：帧内边缘滤波（`--intra-edge 1`，全关键帧省 0.5%，帧间内容上多 0.2%）；P 帧里主机造的 compound 块（`--p-compound 1`，0.1%）；矩形块先按 SATD 筛（丢掉大半收益，不省时间）；大块里的小方块先筛（省 13% 时间，丢 0.4%）；主机再试别的插值滤波、双向不同的滤波（没有收益）；`--inter-rd-gate 1.3`；被参考的 B 帧的 λ 乘 1.2（亏 0.1%），叶子 B 帧的乘 1.3（PSNR 不变，VMAF 省 0.35%）；`--intra-rd-modes 6`（0.1% / 0.3%，更慢）；`--cdef-strength 0.7 / 1.3`；`--inter-rdoq 1.15`；`--wide-range 48 / 96`；`--tf 2`（PSNR 亏 0.05%）。
+- 帧间帧里帧内块占的码率比以前估的大得多（q130，33 帧）：ped 41%，crowd 21%，bus 16%，foreman 12%；加上关键帧，帧内编码占总码率的 25–47%。ped 隔 8 帧的 anchor 有 58–66% 的面积是帧内块（中间的 B 帧 38%，叶子 6%），crowd 的 anchor 是 28%。
+- 环路恢复的参数只占码率的 0.06–0.56%，再压它没有空间。
+
 熵编码器按真实比特定帧内块（`--intra-rd`），加到有其余全部工具、没有上面这些 CPU 工具的 `max` 上省的码率（6 片段 60 帧）：
 
 | | PSNR | VMAF | 各片段（PSNR） |
@@ -94,7 +115,7 @@ CPU 上的量化和变换工具（做法见 [architecture.md](architecture.md)�
 - 收益集中在纹理少、大物体运动的内容：新露出来的区域没有好的参考，帧内块的质量决定码率。ped 1080p 在 36.93 dB 的码率（60 帧）：不开 1039 kbps，只开 anchor（1）902，加上被参考的 B 帧（2）880，全部帧（3）866；同样工具集、同样 4 帧一组的 libaom（cpu-used 4）是 827。
 - 像素阶段自己的帧内块（7 种模式、沿用帧间块的尺寸、用源图猜模式、跨超级块的候选要等下一轮）只拿到其中一小部分：把它的轮数加到 40、门槛放到 2（`--intra-rounds 40 --intra-gate 2`）是 954 kbps。
 - 量过、不值得动的：试编的模式数 5（861）、λ 0.06 / 0.12（868 / 865）、帧间块比特少就不试帧内（每 8x8 少于 1 / 2 比特：869 / 877）、最小帧内块 16（868）、帧内块每 8x8 少于 4 比特就不再四分（870，决策时间少四分之一）。这些帧分 tile 来并行是亏的：8 个 tile 897，32 个 951，所以改成按超级块并行决策、一个 tile 编码。决策必须按真实的依赖顺序：让超级块先于右上邻居决策亏 0.7%，四色棋盘并行亏 1.5%（再加一到四轮重新决策仍亏 0.6–1%）。
-- 有了它深金字塔仍然不赚（没有 CPU 量化工具时量的）：`--bframes 7` 对 SVT-AV1 p8 的 PSNR 平均是 −4.9%（3 个 B 帧 −4.6%），VMAF 差 1 个点；`--bframes 15` 是 −4.7%，VMAF 差 2 个点。ped 上深金字塔省 2–3%，bus 和 crowd 上亏。
+- 只有它、没有 `inter_rd` 时深金字塔不赚（`--bframes 7` 的 PSNR 持平，VMAF 差 1 个点）；帧间块能在主机上重决策之后 7 个 B 帧才赚（见上表）。
 
 决策类的工具，关掉一项后多用的码率（6 片段 60 帧，PSNR；在没有 `intra_rd` 和下一张表那些工具的 `max` 上量的）：
 
@@ -120,16 +141,15 @@ CPU 上的量化和变换工具（做法见 [architecture.md](architecture.md)�
 | 插值滤波 + 1/8 像素 | `--interp 4 --interp-search 2 --interp-bias 8 --hp-mv 128 --hp-bias 1` | 0.7% / 3.3% | SHARP 滤波同 VMAF 省约 4%，同 PSNR 亏 0.8%；1/8 像素只在 q < 128 的帧有收益（省 0.3%），全开亏 1.4% |
 | 以上全部 | | 6.7% / 8.9% | 每个片段都省：ped 4.0% / 5.2%，bus 9.0% / 9.5% |
 
-在全部工具之上再加，量过不值得放进 `max` 的（ped、crowd、ped720，PSNR / VMAF）：
+在全部工具之上再加，量过不值得放进 `max` 的（PSNR / VMAF）：
 
 | 加上 | 结果 |
 |---|---|
-| `--bframes 7`（三层金字塔） | 多 0.5% / 1.6% |
-| `--bframes 15` | 更差（没有其他工具时多 1.6% / 4.3%） |
+| `--bframes 15`（四层金字塔；`max` 是 7 个、三层） | PSNR 多 0.5%，VMAF 省 0.9% |
 | `--skip-mode 1` | 0.0% / 0.1% |
-| `--tf 2`（关键帧和 anchor 的时域滤波，强度 0.35） | 省 0.7% / 0.3%，速度减半；强度 1（libaom 的默认）多用 2.3% |
+| `--tf 2`（关键帧和 anchor 的时域滤波，强度 0.35） | 多 0.05% / 省 0.3%，速度减半；强度 1（libaom 的默认）多用 2.3% |
 
-`max` 的速度（1080p 5–9 fps）主要花在 CPU 上的决策（帧间块的重新量化和变换重选、按真实比特定帧内块，每帧 90–170 ms）：`--intra-rd 0`（这些都不做）是 31–40 fps，这时主要花在环路恢复的搜索上，再关掉它是 44–59 fps。中间的档位（pedestrian_area / crowd_run，fps）：`--inter-tx-rd 1` 是 11.0 / 5.2（码率多 0.3%），`--inter-tx-rd 0` 是 11.8 / 6.1（多 0.8%），再关掉按率失真量化、变换类型试编和 CfL 是 14.6 / 7.8（多 3.6%）。只在 anchor 上做（`--intra-rd 1`）码率多 4%。各工具的速度代价见 [gpu-performance.md](gpu-performance.md)。
+`max` 的速度（1080p 0.8–1.6 fps）几乎全花在 CPU 上的决策：每帧 600–1300 ms，像素阶段只有 30–56 ms。逐项关掉主机重决策的工具（pedestrian_area 1080p，fps；括号里是上表里它值的码率）：全开 1.5；`--rect 0` 是 2.3（2.6%）；再 `--masked-comp 0` 是 2.6（0.5%）；再 `--obmc 0 --inter-rd-search 0` 是 3.3（5.6%）；`--inter-rd 0`（帧间块不重决策，其余照旧）是 6.9（共 16%）。`--intra-rd 0`（CPU 上的决策都不做）是 26–34 fps，这时主要花在环路恢复的搜索上。只在 anchor 上做（`--intra-rd 1`）码率多 4%。各工具的速度代价见 [gpu-performance.md](gpu-performance.md)。
 
 ### 按超级块定 q
 
@@ -223,9 +243,16 @@ CPU 上的量化和变换工具（做法见 [architecture.md](architecture.md)�
 | `intra_lambda`、`intra_bias` | 0.06，12 | 帧内块代价里比特的权重，和它的模式信息按多少个半比特算 |
 | `intra_gate` | 1.0 | 帧内 SAD（用源图当邻居估的）低于帧间 SAD 的这个倍数才成为候选 |
 | `intra_rd` | 0（`max`：3） | 熵编码器按真实比特定帧内块：1 anchor，2 加上被参考的 B 帧，3 全部帧间帧；这些帧像素阶段不做帧内块 |
-| `intra_rd_modes`、`intra_rd_lambda` | 3，0.08 | 它试编几个亮度模式，比特的权重（乘量化步长的平方） |
+| `intra_rd_modes`、`intra_rd_lambda` | 3，0.08（`max`：0.10） | 它试编几个亮度模式，比特的权重（乘量化步长的平方） |
+| `inter_rd`、`inter_rd_search`、`inter_rd_gate` | 0（`max`：2），2，1.1 | 有 `intra_rd` 的帧里帧间块也由熵编码器按真实比特重选：每个方块试编几个候选；候选向量的亚像素细搜（1 单参考，2 加成对的）；候选的估计代价要在现有块的这个倍数以内 |
+| `obmc`、`rect`、`masked_comp`、`p_compound` | 关（`max`：开，2，2，关） | 重选时可用的块种类：OBMC；方块切成两个 2:1 的块（每半块试编几个候选）；compound 的遮罩（1 DIFFWTD，2 加楔形）；P 帧的 compound |
+| `tx_1d` | 0（`max`：2） | `inter_tx_rd` 也试一维类的变换类型：1 只有 V_DCT、H_DCT，2 全部 |
+| `p_lambda`、`bref_lambda`、`b_lambda` | 1.0 | anchor、被参考的 B 帧、叶子 B 帧的 `intra_rd_lambda` 再乘这个数 |
+| `filter_intra`、`intra_edge` | 关（`max`：开，关） | CPU 编的帧内块用 filter-intra；方向模式从滤波后的边预测（开它时像素阶段不出帧内块） |
+| `lf_search` | 0（`max`：1） | 关键帧和 `intra_rd` 的帧：去块强度在默认值的 9 个倍率里取误差最小的 |
+| `top_range` | 8（`max`：16） | 运动搜索顶层（1080p 是 1/8 分辨率）的范围，最大 24 |
 | `intra_rd_prune`、`intra_rd_split`、`intra_rd_min` | 2.0，0，8 | 不再试更小的帧内块：整块帧内的代价超过帧间块的这个倍数、帧内块每 8x8 的比特少于这个数、或已经是这个尺寸 |
-| `bframes` | 1 | 连续的 B 帧数，0–3 |
+| `bframes` | 1（`max`：7） | 连续的 B 帧数，0–15；3 个以上要 `b_pyramid` 才排成金字塔 |
 | `b_q_offset` | 30 | B 帧的 q 相对它所在组的偏移 |
 | `b_scene_max` | 0.29 | 与前一帧的差别（场景切换检测的那个量）超过它的帧不带 B 帧 |
 | `b_compound`、`b_comp_bias` | 开，2.0 | B 帧的块可以用两个参考的平均，至少要省这么多比特 |
@@ -259,7 +286,7 @@ CPU 上的量化和变换工具（做法见 [architecture.md](architecture.md)�
 
 - anchor 是关键帧和 P 帧，每个 P 帧参考前一个 anchor 和长期参考。长期参考起初是关键帧，之后每 `gold_interval` 帧由一个低 q 的 P 帧替换：静止的背景从它预测，不再逐帧变差。
 - B 帧夹在两个 anchor 之间，不被任何帧参考。它的块在前一个 anchor、后一个 anchor 和两者的平均里选；后一个 anchor 的向量不单独搜索，取前一个的向量按时间距离缩放取反的那个（`ref2_search` 时也单独搜）。
-- 金字塔（`b_pyramid`，一组正好 3 个 B 帧）：中间的 B 帧先编，参考两个 anchor，q 是组的 q 加 `b_mid_q_offset`；另外两个 B 帧各参考它和离自己近的那个 anchor，q 加 `b_q_offset`。这样每个 B 帧的参考都只隔 1–2 帧。
+- 金字塔（`b_pyramid`，一组 3 个以上 B 帧）：两个 anchor 之间的一段递归对半，中间那帧先编，参考这一段两头的帧，q 是组的 q 加 `b_mid_q_offset`；最底层的 B 帧各参考紧挨着自己的两帧，q 加 `b_q_offset`。3 个 B 帧是两层，7 个是三层。
 - 分组在 `Encoder::plan`：与前一帧差别大（`scene > b_scene_max`）的帧不带 B 帧，因为那里 anchor 间距翻倍的代价超过 B 帧省下的。
 
 调 B 帧时量到的：
@@ -285,28 +312,25 @@ CPU 上的量化和变换工具（做法见 [architecture.md](architecture.md)�
 
 ## 差距在哪
 
-`max` 对 SVT-AV1 preset 8 按 PSNR 少用 8.1%，按 VMAF 少用 5.9%（4 个高清片段）；对 preset 6 是 +4.2% 和 +8.9%，对 preset 4 是 +18.1% 和 +23.2%。
+`max` 对 SVT-AV1 preset 6 按 PSNR 少用 14.4%，按 VMAF 少用 7.4%（4 个高清片段）；对 preset 4 是 −3.0% 和 +4.7%。240 帧的两个 1080p 片段上对 preset 6 是 −8.5% 和 −3.5%，对 preset 4 是 +5.2% 和 +8.8%。
 
-- 各片段对 p8（PSNR）：crowd_run 领先最多（1080p −12.9%，720p −17.5%），pedestrian_area 也领先（−9.1%、−7.8%），两个 CIF 片段持平（foreman −2.9%，bus +1.3%）。对 p6：crowd_run 领先（−4.7%、−10.4%），其余落后 8–12%。
-- VMAF 的差距比 PSNR 大 2–4 个点（没有 CPU 上的按率失真量化时是 7–10 个点）。SHARP 滤波、恢复滤波各拉回约 3%，按率失真量化拉回约 5%。
-- 追 p6、p4 剩下的差距在码流工具上：这里没有矩形块和 4x4 块、OBMC、全局和仿射运动、compound 的其他形式（加权、楔形、帧内帧间混合）、两个以上的参考、双向不同的插值滤波、帧内的边缘滤波和 filter-intra、帧内块的变换再分。
+- 各片段对 p4（PSNR）：crowd_run 领先（1080p −8.1%，720p −13.4%），两个 CIF 片段略领先（foreman −4.0%，bus −2.8%），pedestrian_area 落后（+5.0%、+5.5%，240 帧时 +20.5%）。
+- pedestrian_area 是剩下的弱项，而且片段越长差得越多：它的 anchor 有六成面积是帧内块（新露出来的区域没有好的参考），推测差在参考结构上：SVT-AV1 的金字塔更深、参考更多，这里 15 个 B 帧不赚，参考只有两个。
+- VMAF 比 PSNR 差 7–8 个点（对 p6、p4）。`intra_rd_lambda` 加大能换：0.14 时 VMAF 再省 2.8%，PSNR 亏 0.9%。
+- 追 p4 剩下的差距在码流工具上：这里没有 4x4 块、4:1 的块和三分的划分（`PARTITION_HORZ_A` 等）、全局和仿射运动、按距离加权的 compound、帧内帧间混合、两个以上的参考、双向不同的插值滤波、帧内块的变换再分、调色板。
 - 帧内部分：用 `max` 的工具全关键帧时和 SVT-AV1 p4 持平，libaom cpu-used 4 还少 7–11%。
-- 帧间向量的决策已经接近最优：对 ped 的两个 anchor 离线核对，把每个 NEW 块的向量换成预测向量或在预测向量周围重搜，按真实比特算的代价只能再降 1.2%。按真实比特重做向量决策没有空间。
-- 帧间块只能整块保留或整块换成帧内块：帧间块自己的尺寸、参考、是否 compound 仍由像素阶段按估计的比特定。同样工具集、同样 4 帧一组的 libaom（cpu-used 4）在 ped 上比这里少 4–5%（827 对 866 kbps）。
-- 帧结构不是差距：SVT-AV1 p8 把组长从 16 改成 4（`hierarchical-levels=2`）码率几乎不变；这里加深金字塔也不赚（见上）。libaom 从 4 帧一组加到 16 帧一组省 13%，这里省 3%：隔 16 帧的 anchor 即使有 `intra_rd` 也比 libaom 的贵（改之前 21.3 kB 对 14.0 kB，同画质全帧内是 17 kB）。
-- 默认预设的运动决策看 SAD 加固定的比特偏置（`rd_decide` 0），这一项在 `max` 里值 10.7%，代价是速度。
+- 帧间向量的决策已经接近最优：对 ped 的两个 anchor 离线核对，把每个 NEW 块的向量换成预测向量或在预测向量周围重搜，按真实比特算的代价只能再降 1.2%；顶层搜索范围翻倍只省 0.5%。
+- 默认预设的运动决策看 SAD 加固定的比特偏置（`rd_decide` 0），这一项在 `max` 里值 10.7%，代价是速度；`max` 的其余收益（主机重决策 17.5%，CPU 上的量化和变换 3.6%，按真实比特定帧内块 4.6%）都在 CPU 上，默认预设用不了。
 
-量过、没有收益、不用再试的：`me_lambda` 0.7 / 1.4，`share_passes` 和 `spread_passes` 加大，`wide_range` 加大，`tx_lambda`，`rd_zero` 加大，块内再做局部搜索，`b_comp_bias` 4，`b_q_offset` 15 / 20 / 45 / 50 / 70，`gold_interval` 8 / 32，长期参考帧和关键帧的 q 偏移，`key_rd` 6，金字塔各层的 q 偏移，2 个 B 帧，B 帧的 λ 乘 2 / 4，anchor 里的 compound（LAST + 长期参考），叶子 B 帧关去块或 CDEF，7 / 15 个 B 帧的深金字塔，skip mode，像素阶段帧内块的 `intra_bias` 0 / −12 / 40、`intra_lambda` 0.03、色度模式跟亮度，按真实比特重选帧间向量。
+量过、没有收益、不用再试的：`me_lambda` 0.7 / 1.4，`share_passes` 和 `spread_passes` 加大，`wide_range` 加大，`tx_lambda`，`rd_zero` 加大，块内再做局部搜索，`b_comp_bias` 4，`b_q_offset` 15 / 20 / 45 / 50 / 70，`gold_interval` 8 / 32，长期参考帧和关键帧的 q 偏移，`key_rd` 6，金字塔各层的 q 偏移，2 个 B 帧，B 帧的 λ 乘 2 / 4，anchor 里的 compound（LAST + 长期参考），叶子 B 帧关去块或 CDEF，15 个 B 帧的深金字塔，skip mode，像素阶段帧内块的 `intra_bias` 0 / −12 / 40、`intra_lambda` 0.03、色度模式跟亮度，按真实比特重选帧间向量。
 
 ## 改进清单
 
 按预期收益排序，括号里是依据：
 
-1. 主机上的运动补偿：CPU 能按任意块和向量从参考帧生成预测（要把参考帧连同边框留在主机、亮度 8 抽头和小块色度 4 抽头的滤波、compound 的平均）。它是下面几项的前提：帧间块在 `ird_node` 里合并成更大的块、换成 NEAREST / 跳过、换参考（现在帧间块只能整块保留，同样工具集的 libaom 在 ped 上少 4–5%）；矩形块（分析过：合并两个方块时色度的滤波抽头数会变，预测必须重算；还要矩形的色度变换、向量预测栈按矩形块推广、去块滤波认矩形的边）；4x4 块；OBMC。
-2. `max` 的速度：瓶颈是 CPU 上的决策（按超级块并行，受依赖的关键路径限制，约 4 倍封顶），其中帧间块的变换类型和尺寸重选（`inter_tx_rd 2`，每个变换块真量化 9 种类型乘 3 种尺寸）和按率失真量化最重；可以先用便宜的代价筛掉候选。其次是环路恢复的搜索（16 组自导参数全试，`InterCtx::lr_sgr_mask` 可以减）、SHARP 的 8 抽头快路径。
-3. 一维类变换类型的按率失真量化：`tb_rdoq` 只做二维类，一维类型的变换块保持像素阶段的系数，`inter_tx_rd` 也只在二维类型里选。
-4. 帧内工具：帧内块的变换再分（现在一个块一个变换；8x8 块用 4x4 变换要去块滤波认 4 像素的亮度边）、边缘滤波和上采样（`enable_intra_edge_filter`，像素阶段的帧内块要一起改）、filter-intra。全关键帧时 libaom cpu-used 4 少 7–11%，这几项在帧间内容上的份额小。
-5. 环路恢复的参数比特：单元越大越好说明参数太贵，缺「沿用前一个单元的参数」的选择和系数的细调。
-6. 同 PSNR 时 VMAF 仍偏低 2–4 个点：候选是量化矩阵、按感知调的 λ 和 q 分配、去块和 CDEF 的强度选择按 VMAF 口径重调。
-7. 双向不同的插值滤波；两个以上的参考；compound 的其他形式。
-8. 深金字塔：现在不赚，要等远距离 anchor 的成本降下来（第 1 项）。
+1. `max` 的速度：瓶颈是 CPU 上的决策，主机重决策之后又慢了一截（见 [gpu-performance.md](gpu-performance.md)）。大块里再分小方块占决策时间的六成、只值 1.8%；矩形块多四成时间、值 2.6%。试过按 SATD 预筛，丢的收益比省的时间多，要找更准的预筛（比如先用 DCT 的估计比特）。其次是环路恢复的搜索、SHARP 的 8 抽头快路径。
+2. 更多的块形状：4x4 块、4:1 的块、三分的划分；帧边缘上只有一半在画面里的方块现在只能四分（规范允许切成两半）。1080p 上 4x4 的收益小、改动大（色度要跟 8x8 的块共用预测，去块要认 4 像素的边），先做三分的划分。
+3. 更多参考和运动模型：两个以上的参考（pedestrian_area 在长片段上差在这里）、全局运动、仿射运动、按距离加权的 compound、帧内帧间混合。参考数要像素阶段多搜一遍，其余可以只在主机上做。
+4. 帧内工具：帧内块的变换再分（现在一个块一个变换）、调色板。帧内编码占码率的 25–47%，全关键帧时 libaom cpu-used 4 少 7–11%。边缘滤波做了但不赚（见「`max` 预设里各工具值多少」），filter-intra 已经在用。
+5. 同 PSNR 时 VMAF 仍偏低 7–8 个点（对 p6、p4）：候选是量化矩阵、按感知调的 λ 和 q 分配。去块和 CDEF 的强度按 VMAF 调过，没有空间（去块强度现在逐帧按误差选）。
+6. 更深的金字塔：15 个 B 帧现在 PSNR 亏 0.5%、VMAF 省 0.9%，要等远距离 anchor 的成本降下来（第 3 项）。

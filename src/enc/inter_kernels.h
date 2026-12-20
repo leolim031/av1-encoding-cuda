@@ -93,8 +93,11 @@ struct InterCtx {
   // Decisions per 8x8 unit.
   uint8_t* blk;     // log2 size of the block covering the unit
   uint8_t* tx;      // log2 size of its luma transform blocks
-  uint8_t* lft;     // the same for the deblocking filter: the size of the block
-                    // when it has no residual
+  // What the deblocking filter sees per unit (LoopFilter::tx and ctx): the
+  // transform blocks of luma, those of the block when it has no residual,
+  // and those of chroma.
+  uint8_t* lft;
+  uint8_t* lfc;
   LfLimits lf[4];   // strength of the deblocking filter: luma vertical edges,
                     // luma horizontal edges, U, V
   int16_t* mv;      // row, col in 1/8 sample
@@ -2348,8 +2351,12 @@ AV1C_HD void ik_lf_map(const InterCtx& c, int ux, int uy) {
   int any = c.eob[1][u] | c.eob[2][u];
   for (int v = uy; v < ey; v += s)
     for (int x = ux; x < ex; x += s) any |= c.eob[0][(size_t)v * c.w8 + x];
+  const uint8_t luma = lf_sizes(any ? t : bl, any ? t : bl), chroma = lf_sizes(av1c_min(bl - 1, 5), av1c_min(bl - 1, 5));
   for (int v = uy; v < ey; v++)
-    for (int x = ux; x < ex; x++) c.lft[(size_t)v * c.w8 + x] = (uint8_t)(any ? t : bl);
+    for (int x = ux; x < ex; x++) {
+      c.lft[(size_t)v * c.w8 + x] = luma;
+      c.lfc[(size_t)v * c.w8 + x] = chroma;
+    }
 }
 
 // Filters the edges on the left (pass 0) or top (pass 1) side of a unit.
@@ -2363,8 +2370,8 @@ AV1C_HD void ik_lf_edge(const InterCtx& c, int pass, int ux, int uy) {
   f.height = c.height;
   f.w8 = c.w8;
   f.h8 = c.h8;
-  f.blk = c.blk;
   f.tx = c.lft;
+  f.ctx = c.lfc;
   for (int i = 0; i < 4; i++) f.lim[i] = c.lf[i];
   lf_unit(f, pass, ux, uy);
 }
@@ -2542,14 +2549,16 @@ namespace av1c {
 // The frame is in two halves. The first leaves the blocks, their levels and
 // the reconstruction before the loop filters; ik_frame_filters is the rest.
 // With `hold` ik_frame stops between them, so that the caller can change
-// blocks (the encoder's intra decisions by rate and distortion) before it
-// runs the filters itself, with `changed` set.
+// blocks (the encoder's decisions by rate and distortion) before it runs the
+// filters itself, with `given` set: the blocks are then the caller's own, of
+// kinds the steps before know nothing of, and all the filters get of them is
+// what the caller has put in c.lft, c.lfc, c.cdef_skip, c.mf_save_ref and
+// c.mf_save_mv.
 template <class Run>
-void ik_frame_filters(const InterCtx& c, Run& run, bool changed) {
+void ik_frame_filters(const InterCtx& c, Run& run, bool given) {
   const int sx = c.pw8 >> 3, sy = c.ph8 >> 3;  // superblocks
   const int w8 = c.w8, h8 = c.h8;
-  if (changed && (c.lf[0].level | c.lf[1].level)) run(IkLfMap{}, w8, h8);
-  if (c.mf_on) run(IkMfSave{}, w8, h8);  // the blocks and their vectors are final
+  if (c.mf_on && !given) run(IkMfSave{}, w8, h8);  // the blocks and their vectors are final
   if (c.lf[0].level | c.lf[1].level) {
     // All vertical edges, then all horizontal ones: an edge changes samples
     // of the units on both sides of it.
@@ -2561,7 +2570,7 @@ void ik_frame_filters(const InterCtx& c, Run& run, bool changed) {
     // The filter of a unit reads the deblocked samples around it and writes
     // another frame. With several strength sets every superblock first takes
     // the one that leaves the smallest error.
-    run(IkCdefMap{}, w8, h8);
+    if (!given) run(IkCdefMap{}, w8, h8);
     if (c.cdef_bits) {
       run(IkCdefMeasure{}, (w8 + 1) / 2, h8);
       run(IkCdefPick{}, sx, sy);

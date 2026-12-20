@@ -58,6 +58,9 @@ struct SequenceParams {
   int order_hint_bits = 0;
   int enable_ref_frame_mvs = 0;  // with order hints: frames may use the motion field
   int enable_restoration = 0;  // frame headers carry lr_params()
+  int enable_intra_edge_filter = 0;  // directional prediction filters the edges it predicts from
+  int enable_filter_intra = 0;     // luma blocks with DC_PRED say whether a recursive filter predicts them
+  int enable_masked_compound = 0;  // compound blocks say whether they blend with a mask
 };
 
 struct TileLayout {
@@ -111,6 +114,7 @@ struct FrameParams {
   // blocks name theirs, is_filter_switchable), allow_high_precision_mv.
   int interp_filter = 0;
   bool high_precision_mv = false;
+  bool motion_switchable = false;  // blocks say whether they are OBMC blocks (is_motion_mode_switchable)
 };
 
 // The slot reference name LAST_FRAME + i points to.
@@ -203,10 +207,10 @@ inline std::vector<uint8_t> write_sequence_header(const SequenceParams& sp) {
   bw.put(sp.height - 1, hbits);
   bw.put(0, 1);  // frame_id_numbers_present_flag
   bw.put(0, 1);  // use_128x128_superblock
-  bw.put(0, 1);  // enable_filter_intra
-  bw.put(0, 1);  // enable_intra_edge_filter
+  bw.put(sp.enable_filter_intra, 1);
+  bw.put(sp.enable_intra_edge_filter, 1);
   bw.put(0, 1);  // enable_interintra_compound
-  bw.put(0, 1);  // enable_masked_compound
+  bw.put(sp.enable_masked_compound, 1);
   bw.put(0, 1);  // enable_warped_motion
   bw.put(0, 1);  // enable_dual_filter
   bw.put(sp.order_hint_bits > 0, 1);  // enable_order_hint
@@ -284,7 +288,7 @@ inline void write_frame_header(BitWriter& bw, const FrameParams& fp, const TileL
     bw.put(fp.high_precision_mv, 1);  // allow_high_precision_mv
     bw.put(fp.interp_filter == 4, 1);  // is_filter_switchable
     if (fp.interp_filter != 4) bw.put(fp.interp_filter, 2);  // interpolation_filter
-    bw.put(0, 1);  // is_motion_mode_switchable
+    bw.put(fp.motion_switchable, 1);  // is_motion_mode_switchable
     if (fp.enable_ref_frame_mvs) bw.put(fp.use_ref_frame_mvs, 1);
   }
   bw.put(fp.context_update_tile_id < 0, 1);  // disable_frame_end_update_cdf

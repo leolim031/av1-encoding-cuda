@@ -413,7 +413,8 @@ AV1C_HD void ik_intra_decide(const InterCtx& c, int ux, int uy, int wave) {
       if (commit) {
         c.imode[q] = (uint8_t)m;
         c.tx[q] = (uint8_t)bl;
-        c.lft[q] = (uint8_t)bl;
+        c.lft[q] = lf_sizes(bl, bl);
+        c.lfc[q] = lf_sizes(av1c_min(bl - 1, 5), av1c_min(bl - 1, 5));
       }
     }
 }

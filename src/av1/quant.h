@@ -12,6 +12,9 @@ inline int ac_q(int qindex) { return spec::Ac_Qlookup[0][av1c_clamp(qindex, 0, 2
 
 // log2 of dqDenom for a square transform of side 1 << n.
 AV1C_HD int dq_shift_for(int n) { return n == 5 ? 1 : (n == 6 ? 2 : 0); }
+// The same for a transform 1 << wl wide and 1 << hl high, a square or twice
+// as long as it is wide.
+AV1C_HD int dq_shift_for(int wl, int hl) { return wl + hl >= 11 ? 2 : (wl + hl >= 9 ? 1 : 0); }
 
 // Returns the signed level. round_q8 is the rounding offset in 1/256 of a
 // quantizer step (128 = round to nearest, smaller values widen the dead zone).

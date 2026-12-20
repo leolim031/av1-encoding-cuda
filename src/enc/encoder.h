@@ -28,6 +28,8 @@ struct EncoderConfig {
   bool scenecut = true;    // also start with a key frame where the picture changes completely
   int key_q_offset = -30;  // added to base_q_idx for key frames (at most a third of it is taken off)
   bool cdf_update = true;  // inter frames start from the CDFs the frame before ended with
+  int lf_search = 0;       // 1: frames whose blocks the entropy coder decides (key frames, intra_rd) get the
+                           // deblocking levels that leave the least error, of a few around the default
   float deblock = 1.0f;    // strength of the deblocking filter against its default; 0: off
   int min_block_log2 = 3;  // 8x8
   int max_block_log2 = 6;  // 64x64
@@ -53,6 +55,8 @@ struct EncoderConfig {
 
   float me_lambda = 0.35f;   // SAD-domain Lagrange multiplier, in quantizer steps
   int spread_passes = 1;     // passes that spread whole-sample vectors after the pyramid search
+  int top_range = 8;         // range of the search of the top pyramid level, in its samples (1/8 of the
+                             // frame's up to 1080p, 1/16 above); at most 24
   int wide_range = 16;       // range of the wide search of the level below the top; 0: none
   int share_passes = 3;      // passes of motion vector sharing between neighbours
   int tx_select = 1;         // luma transform size: 0 largest, 1 by estimated cost, 2 smallest
@@ -124,11 +128,39 @@ struct EncoderConfig {
   float intra_rdoq = 1.0f;   // blocks coded on the CPU (key frames, intra_rd): levels chosen by rate and
                              // distortion, with this many times the weight of bits of the mode decision (0: off)
   int intra_rdoq_trials = 1; // 0: the trials that choose modes and transform types quantize the plain way (faster)
+  int intra_edge = 0;        // intra blocks the entropy coder makes filter the edges that directional modes
+                             // predict from (enable_intra_edge_filter); the pixel stage then makes no intra
+                             // blocks
+  int filter_intra = 0;      // those blocks, up to 32x32: luma may be predicted by one of the five recursive
+                             // filters (the stream then says so for every such DC_PRED block)
   int intra_tx_search = 0;   // those blocks, up to 16x16: the transform type of luma by trial, not by the mode
   bool cfl = false;          // those blocks, up to 32x32: chroma may be predicted from luma
   int inter_tx_rd = 0;       // 1: and their luma transform types (the two-dimensional ones) by the same
                              // measure; 2: and their transform sizes
   float inter_rdoq = 0;      // with intra_rd: the levels of inter blocks chosen again the same way (0: off)
+  // With intra_rd: the entropy coder may replace the inter blocks of the pixel
+  // stage by others, which it predicts itself from the references and codes
+  // on trial: a square as one block with a vector of the decoder's list, the
+  // zero vector or one of the blocks inside it, in place of what the stage
+  // made there. The number is how many such blocks a square codes on trial.
+  int inter_rd = 0;
+  bool obmc = false;           // with inter_rd: those blocks may be OBMC blocks
+  int rect = 0;                // with inter_rd: squares cut into two inter blocks, one above the
+                               // other or side by side (16x8 to 64x32)
+  float rect_bias = 1.0f;      // testing: what such a pair costs counts this many times
+  bool p_compound = false;     // with inter_rd: frames that are not B-frames have compound blocks too
+  // With intra_rd: the weight of bits (intra_rd_lambda) times this in the anchors,
+  // in the B frames other frames refer to, and in the other B frames.
+  float p_lambda = 1.0f, bref_lambda = 1.0f, b_lambda = 1.0f;
+  int masked_comp = 0;         // with inter_rd: compound blocks may blend by the difference of their two
+                               // predictions (1), or also along a wedge (2); the stream then says so for
+                               // every compound block
+  int tx_1d = 0;               // with inter_tx_rd: the transform types of the one-dimensional classes too (1: V_DCT and H_DCT, 2: all)
+  int inter_rd_search = 2;     // with inter_rd: the most promising vectors are moved by fractions of a sample
+                               // for as long as that predicts better: 1: those into one reference, 2: and
+                               // the pairs of compound blocks, one of them the best vector into each reference
+  float inter_rd_gate = 1.1f;  // a candidate is coded on trial when its transformed difference
+                               // is within this of what is there
   bool key_rd_prune = true;  // do not try to split a block that has no residual
   // Inter frames: the entropy coder decides, with the bits it really writes,
   // which squares become intra blocks, coded as those of key frames are
@@ -275,6 +307,10 @@ class Encoder {
   // the picture (InterParams::pic_ref), and the frame being coded, whose
   // buffer is swapped with that of its picture when it is done.
   Frame hpic_[7], recon_;  // as many as a stage keeps (INTER_PICS)
+  // inter_rd: the references of the frame being coded, on the host, and
+  // whether its blocks may be predicted from them there.
+  const Frame* mc_ref_[2] = {nullptr, nullptr};
+  bool mc_on_ = false;
   int shown_pic_ = 0;
   // Per 4x4 unit: log2 of the block side, luma mode, skip flag, reference frame.
   std::vector<uint8_t> mi_bl_, mi_ymode_, mi_skip_, mi_ref_;
@@ -282,8 +318,16 @@ class Encoder {
   std::vector<uint8_t> mi_skip_mode_;  // per 4x4 unit: the block is a skip mode block
   std::vector<int16_t> mi_mv2_;     // and its vector into it
   std::vector<uint8_t> mi_tx_;      // per 4x4 unit: log2 of the luma transform side (InterTxSizes)
+  // Blocks and transform blocks that are not square: mi_bl_ and mi_tx_ are
+  // the log2 of their width, these that of their height.
+  std::vector<uint8_t> mi_bh_, mi_txh_;
   std::vector<int16_t> mi_mv_;      // per 4x4 unit: row, col in 1/8 sample
+  std::vector<uint8_t> mi_uvmode_;  // per 4x4 unit of an intra block: its chroma mode (intra_edge)
+  std::vector<uint8_t> mi_cgi_;     // per 4x4 unit: comp_group_idx (a compound block that blends with a mask)
   std::vector<uint8_t> mi_filt_;    // per 4x4 unit: interpolation filter (InterpFilters)
+  float lambda_scale_ = 1.0f;       // of the frame being coded: p_lambda, bref_lambda or b_lambda
+  bool rect_ = false;               // its squares may be two inter blocks (InterData::part)
+  bool obmc_ = false;               // its blocks say whether they are OBMC blocks
   bool hp_ = false;                 // the frame being entropy-coded has 1/8-sample vectors
   std::vector<uint32_t> mi_stamp_;  // per 4x4 unit: stamp_ of the frame that wrote it
   bool avx2_ = false;               // the CPU has AVX2 and may use it (EncoderConfig::simd)
@@ -452,7 +496,10 @@ class Encoder {
   Frame device_src_;           // a frame that came in GPU memory, where the host reads it
   bool have_last_src_ = false;
   void filter_levels(int q, bool key, int level[4]) const;
-  void deblock_key_frame(int q);
+  void search_filter_levels(const Frame& src, const uint8_t* tx, const uint8_t* ctx, int level[4]);
+  void deblock_key_frame(const Frame& src);
+  int lf_level_[4] = {0, 0, 0, 0};  // of the frame being written
+  Frame lf_try_;                    // search_filter_levels: the frame filtered on trial
   int q_ = 0;  // quantizer index of the frame being entropy-coded
   const uint8_t* sbq_ = nullptr;   // and those of its superblocks, when they have their own
   std::vector<uint8_t> key_sb_q_;  // those of a key frame

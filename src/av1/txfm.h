@@ -203,6 +203,71 @@ AV1C_HD void av1c_inv_txfm2d_add(const int32_t* dq, int32_t* tmp, int n, int tx_
   av1c_inv_txfm2d_add(dq, N > 32 ? 32 : N, tmp, N, n, tx_type, dst, stride);
 }
 
+// ---- transforms twice as wide as high, or twice as high as wide -----------------
+//
+// 1 << wl samples wide and 1 << hl high, |wl - hl| = 1 (8x4 to 64x32 and 4x8 to
+// 32x64). A side of 64 samples has 32 coefficients; coefficients are rows of
+// min(width, 32).
+
+// Transform_Row_Shift of these sizes.
+AV1C_HD int av1c_row_shift_rect(int wl, int hl) { return wl + hl <= 5 ? 0 : 1; }
+
+// Forward transform. resid: rows of 1 << wl samples (stride rs). coef: th rows
+// of tw coefficients (stride cs). tmp: 1 << wl values a row (stride ts).
+AV1C_HD void av1c_fwd_txfm2d_rect(const int16_t* resid, int rs, int32_t* coef, int cs, int32_t* tmp,
+                                  int ts, int wl, int hl, int tx_type) {
+  const int W = 1 << wl, H = 1 << hl;
+  const int tw = W > 32 ? 32 : W, th = H > 32 ? 32 : H;
+  // The scaling that goes with the inverse: 8x4 +2, 16x8 +1, 32x16 -1, 64x32
+  // -3 bits and 1 / sqrt(2), relative to the transposed kernels.
+  const int sum = wl + hl;
+  const int mid = sum <= 5 ? 0 : (sum <= 7 ? 1 : (sum <= 9 ? 2 : 3));
+  const int post = sum <= 7 ? 0 : (sum <= 9 ? 1 : 2);
+  const int ckind = tx_type_col(tx_type), rkind = tx_type_row(tx_type);
+  int32_t T[64];
+  for (int j = 0; j < W; j++) {
+    for (int i = 0; i < H; i++) T[i] = (int32_t)resid[(ckind == TX_1D_FLIPADST ? H - 1 - i : i) * rs + j] << 2;
+    av1c_fwd_1d(T, hl, av1c_kernel_kind(ckind));
+    for (int i = 0; i < th; i++) tmp[i * ts + j] = av1c_round2(T[i], mid);
+  }
+  for (int i = 0; i < th; i++) {
+    for (int j = 0; j < W; j++) T[j] = tmp[i * ts + (rkind == TX_1D_FLIPADST ? W - 1 - j : j)];
+    av1c_fwd_1d(T, wl, av1c_kernel_kind(rkind));
+    for (int j = 0; j < tw; j++) coef[i * cs + j] = (int32_t)av1c_round2_64((int64_t)T[j] * 2896, 12 + post);
+  }
+}
+
+// Inverse transform (section 7.13.3) and reconstruction (7.12.3): adds the
+// residual to dst. dq: th rows of tw dequantized coefficients (stride ds).
+AV1C_HD void av1c_inv_txfm2d_add_rect(const int32_t* dq, int ds, int32_t* tmp, int ts, int wl, int hl,
+                                      int tx_type, uint8_t* dst, int stride) {
+  const int W = 1 << wl, H = 1 << hl;
+  const int tw = W > 32 ? 32 : W, th = H > 32 ? 32 : H;
+  const int row_shift = av1c_row_shift_rect(wl, hl);
+  const int ckind = tx_type_col(tx_type), rkind = tx_type_row(tx_type);
+  const int32_t lo = -(1 << 15), hi = (1 << 15) - 1;
+  int32_t T[64];
+  for (int i = 0; i < H; i++) {
+    if (i >= th) {
+      for (int j = 0; j < W; j++) tmp[i * ts + j] = 0;
+      continue;
+    }
+    for (int j = 0; j < W; j++) T[j] = j < tw ? av1c_round2(dq[i * ds + j] * 2896, 12) : 0;
+    av1c_inv_1d(T, wl, av1c_kernel_kind(rkind), 16);
+    for (int j = 0; j < W; j++) tmp[i * ts + j] = av1c_clamp(av1c_round2(T[j], row_shift), lo, hi);
+  }
+  const int flip_ud = ckind == TX_1D_FLIPADST, flip_lr = rkind == TX_1D_FLIPADST;
+  for (int j = 0; j < W; j++) {
+    for (int i = 0; i < H; i++) T[i] = tmp[i * ts + j];
+    av1c_inv_1d(T, hl, av1c_kernel_kind(ckind), 16);
+    const int xx = flip_lr ? W - 1 - j : j;
+    for (int i = 0; i < H; i++) {
+      uint8_t* p = dst + (flip_ud ? H - 1 - i : i) * stride + xx;
+      *p = (uint8_t)av1c_clamp(*p + av1c_round2(T[i], 4), 0, 255);
+    }
+  }
+}
+
 // ---- DCT_DCT by lines ---------------------------------------------------------
 //
 // The 1D passes of the two transforms above, for callers that run the lines

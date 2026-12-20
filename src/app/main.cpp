@@ -34,9 +34,10 @@ static void usage() {
           "speed\n"
           "  --preset NAME      fastest, fast, balanced (default), quality or max: which\n"
           "                     tools are on (CDEF, long-term reference, B frames, intra blocks\n"
-          "                     in inter frames); max is for the smallest files and several\n"
-          "                     times slower (decisions by cost, a pyramid of B frames,\n"
-          "                     quantizers per superblock from a lookahead, one tile);\n"
+          "                     in inter frames); max is for the smallest files and hundreds\n"
+          "                     of times slower (the CPU decides the blocks by coding them on\n"
+          "                     trial, a pyramid of 7 B frames, quantizers per superblock from\n"
+          "                     a lookahead, one tile);\n"
           "                     options after it change what it set\n"
           "  --gpu              run the pixel stages of inter frames with CUDA\n"
           "  --no-psnr          do not fetch the reconstruction of inter frames (GPU); the\n"
@@ -50,6 +51,8 @@ static void usage() {
           "                     as the other frames; -2: a few, by picture size)\n"
           "tools\n"
           "  --deblock X        strength of the deblocking filter against its default; 0: off\n"
+          "  --top-range N      range of the motion search at the smallest size of the frame,\n"
+          "                     in its samples (default 8; max: 16; at most 24)\n"
           "  --wide-range N     range of the wide motion search (default 16; 0: off)\n"
           "  --spread-passes N  passes spreading vectors between blocks (default 1)\n"
           "  --share-passes N   passes sharing vectors between neighbours (default 3)\n"
@@ -96,6 +99,34 @@ static void usage() {
           "  --inter-tx-rd N    with --inter-rdoq: 1: the luma transform types of inter blocks\n"
           "                     (the two-dimensional ones) are chosen by quantizing each for\n"
           "                     real, 2: and the transform sizes (default 0; max: 2)\n"
+          "  --inter-rd N       with --intra-rd: the entropy coder also decides the inter blocks\n"
+          "                     by the bits it writes: it predicts on the CPU and codes on trial\n"
+          "                     the vectors of the blocks around, merged and split blocks.\n"
+          "                     1: anchors, 2: and B frames (default 0: off; max: 2)\n"
+          "  --inter-rd-search N, --inter-rd-gate X   those candidates are refined to 1/8 sample:\n"
+          "                     0 no, 1 with one reference, 2 and pairs (2); a square is left\n"
+          "                     alone when it already costs under X bits per 8x8 (1.1)\n"
+          "  --obmc 0|1         with --inter-rd: blocks may blend their prediction with those of\n"
+          "                     the vectors above and to the left (default 0; max: 1)\n"
+          "  --rect N           with --inter-rd: squares may be cut in two blocks, one above the\n"
+          "                     other or side by side; each half codes N candidates on trial\n"
+          "                     (default 0: off; max: 2)\n"
+          "  --masked-comp N    with --inter-rd: blocks with two references may blend them by a\n"
+          "                     mask: 1 from how far the predictions are apart, 2 or along a\n"
+          "                     wedge (default 0: off; max: 2)\n"
+          "  --p-compound 0|1   with --inter-rd: frames that are not B frames may have blocks\n"
+          "                     with two references too (default 0)\n"
+          "  --tx-1d N          with --inter-tx-rd: the one-dimensional transform types are\n"
+          "                     tried too. 1: the DCT ones, 2: all (default 0; max: 2)\n"
+          "  --p-lambda X, --bref-lambda X, --b-lambda X   --intra-rd-lambda counts X times in\n"
+          "                     anchors, B frames that are referred to, the other B frames (1)\n"
+          "  --filter-intra 0|1, --intra-edge 0|1   those blocks: luma up to 32x32 may be\n"
+          "                     predicted by a recursive filter; directional modes predict\n"
+          "                     from filtered edges (with it the GPU makes no intra blocks)\n"
+          "                     (default 0; max: the filter alone)\n"
+          "  --lf-search 0|1    key frames and frames with --intra-rd: the deblocking levels\n"
+          "                     that leave the least error, of a few around the default\n"
+          "                     (default 0; max: 1)\n"
           "  --intra-tx-search 0|1   those blocks, up to 16x16: the transform type of luma by\n"
           "                     trial (default 0; max: 1)\n"
           "  --cfl 0|1          those blocks, up to 32x32: chroma from luma prediction (default\n"
@@ -147,8 +178,8 @@ static void usage() {
           "  --ref2-search 0|1  the second reference gets a motion search of its own (default 0)\n"
           "  --bframes N        B frames in a row: frames coded after the frame that follows\n"
           "                     them, from that frame, the one before them or the mean of\n"
-          "                     both; no frame refers to them (0 to 15, default 1; 0 also\n"
-          "                     means every frame leaves as soon as it has arrived)\n"
+          "                     both; no frame refers to them (0 to 15, default 1, max: 7;\n"
+          "                     0 also means every frame leaves as soon as it has arrived)\n"
           "  --b-pyramid 0|1    of three or more B frames in a row the middle one is coded\n"
           "                     first and the others refer to it, each half in the same way\n"
           "                     (default 0)\n"
@@ -425,6 +456,23 @@ int main(int argc, char** argv) {
       }
       return argv[++i];
     };
+    // (Two chains: the compiler limits how long one may be.)
+    if (a == "--inter-rd") { cfg.inter_rd = atoi(next()); continue; }
+    if (a == "--inter-rd-gate") { cfg.inter_rd_gate = (float)atof(next()); continue; }
+    if (a == "--obmc") { cfg.obmc = atoi(next()) != 0; continue; }
+    if (a == "--inter-rd-search") { cfg.inter_rd_search = atoi(next()); continue; }
+    if (a == "--p-compound") { cfg.p_compound = atoi(next()) != 0; continue; }
+    if (a == "--rect") { cfg.rect = atoi(next()); continue; }
+    if (a == "--rect-bias") { cfg.rect_bias = (float)atof(next()); continue; }
+    if (a == "--tx-1d") { cfg.tx_1d = atoi(next()); continue; }
+    if (a == "--masked-comp") { cfg.masked_comp = atoi(next()); continue; }
+    if (a == "--lf-search") { cfg.lf_search = atoi(next()); continue; }
+    if (a == "--top-range") { cfg.top_range = atoi(next()); continue; }
+    if (a == "--filter-intra") { cfg.filter_intra = atoi(next()); continue; }
+    if (a == "--intra-edge") { cfg.intra_edge = atoi(next()); continue; }
+    if (a == "--p-lambda") { cfg.p_lambda = (float)atof(next()); continue; }
+    if (a == "--bref-lambda") { cfg.bref_lambda = (float)atof(next()); continue; }
+    if (a == "--b-lambda") { cfg.b_lambda = (float)atof(next()); continue; }
     if (a == "-i") in = next();
     else if (a == "-o") out = next();
     else if (a == "--q") cfg.base_q_idx = atoi(next());
