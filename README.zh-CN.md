@@ -20,7 +20,7 @@
 **显卡不支持 AV1 编码，就只能用 CPU 编？av1cuda 让任何一代支持 CUDA 的 NVIDIA 显卡，都能直接用显卡编 AV1。**
 
 <p align="center">
-  <img src="docs/images/card_zh.jpg" alt="问题：显卡不支持 AV1 编码，只能交给 CPU 编；解决：av1cuda 用显卡编 AV1，任何一代支持 CUDA 的 NVIDIA 显卡都行，1 分钟 1080p 视频 7 秒编完，557 组测试解码逐像素一致" width="100%">
+  <img src="docs/images/card_zh.jpg" alt="问题：显卡不支持 AV1 编码，只能交给 CPU 编；解决：av1cuda 用显卡编 AV1，任何一代支持 CUDA 的 NVIDIA 显卡都行，1 分钟 1080p 视频 7 秒编完，965 组测试解码逐像素一致" width="100%">
 </p>
 
 ## 解决什么问题
@@ -56,7 +56,7 @@ SVT-AV1、libaom、rav1e 这些常用的 AV1 编码器都是软件编码器，**
 ## 速度和文件大小
 
 - **多快**（RTX 3090 Ti 上实测）：1080p 每秒 240 帧以上（编码稳定后 267–295 帧），1 分钟的视频约 7 秒编完，和显卡自带的 HEVC 硬件编码差不多快；4K 比只能用 CPU 的 SVT-AV1 preset 10 快约 2.7 倍，但文件比它大。
-- **文件多大**：默认档和 H.264（x264 medium）差不多大；`--preset max` 档小约 26%，比 HEVC 的 x265 medium 还小约 15%，但速度只有默认档的四十分之一左右。
+- **文件多大**：默认档和 H.264（x264 medium）差不多大；`--preset max` 档小约 26%，比 HEVC 的 x265 medium 还小约 15%，但速度只有默认档的四十分之一左右（1 分钟 1080p 视频要约 6 分钟，所以下面的速度图里没有它）。
 - **还差在哪**：同样画质，默认档的文件比 RTX 40/50 自带的 AV1 硬件编码大（约大 35–65%，按公开数据推算），`max` 档和它大致持平。`max` 档按 PSNR 比 CPU 上的 SVT-AV1 preset 8 小 5%，按 VMAF 大 3%，速度只有它的二十分之一左右。同一张卡自带的 HEVC 硬件编码一样快、文件还小一些，所以 av1cuda 是给一定要 AV1 的场合用的。只支持 8-bit；只在 Windows 和 RTX 3090 Ti 上测过，更老、更弱的显卡会慢一些。
 
 <picture>
@@ -103,7 +103,7 @@ SVT-AV1、libaom、rav1e 这些常用的 AV1 编码器都是软件编码器，**
 scripts\transcode.ps1 -In movie.mp4 -Out movie_av1.mkv -Bitrate 6000
 ```
 
-`-Bitrate 6000` 是平均每秒 6000 kbit，数字越大画质越好、文件越大；也可以改用 `-Q 120` 固定画质。要文件更小、愿意多等，加 `-EncoderArgs '--preset max'`。H.264 和 HEVC 的源由显卡直接解码。
+`-Bitrate 6000` 是平均每秒 6000 kbit，数字越大画质越好、文件越大；也可以改用 `-Q 120` 固定画质。要文件更小、愿意多等很久（`max` 档 1 分钟 1080p 约 6 分钟），加 `-EncoderArgs '--preset max'`。H.264 和 HEVC 的源由显卡直接解码。
 
 ## 进度
 
@@ -267,7 +267,7 @@ timing: inter frames 373  pixel 2.481 ms  entropy 0.688 ms  | key frames 2  14.8
 
 ```powershell
 scripts\fetch_testdata.ps1                         # Xiph 测试片源，2.7 GB
-.venv\Scripts\python.exe tests\conformance.py      # CPU 路径的 544 组
+.venv\Scripts\python.exe tests\conformance.py      # CPU 路径的 948 组
 .venv\Scripts\python.exe tests\conformance.py --gpu  # 965 组：GPU 与 CPU 对比、GPU 解码输入、分段并行
 python tests\bdsuite.py --refs hevc_nvenc_p,svt10  # 6 个片段的 BD-rate（需要 numpy）
 ```

@@ -20,7 +20,7 @@
 **No AV1 encoder on your graphics card, so AV1 has to run on the CPU? av1cuda lets any generation of NVIDIA card that runs CUDA encode AV1 on the GPU itself.**
 
 <p align="center">
-  <img src="docs/images/card.jpg" alt="Problem: the card has no AV1 encoder, so AV1 falls back to the CPU. Solution: av1cuda encodes AV1 on the GPU, on any NVIDIA generation that runs CUDA; one minute of 1080p in 7 seconds; 557 test streams decode pixel-exact" width="100%">
+  <img src="docs/images/card.jpg" alt="Problem: the card has no AV1 encoder, so AV1 falls back to the CPU. Solution: av1cuda encodes AV1 on the GPU, on any NVIDIA generation that runs CUDA; one minute of 1080p in 7 seconds; 965 test streams decode pixel-exact" width="100%">
 </p>
 
 ## The problem it solves
@@ -56,7 +56,7 @@ SVT-AV1, libaom and rav1e, the usual AV1 encoders, are software encoders that **
 ## Speed and file size
 
 - **How fast** (measured on an RTX 3090 Ti): over 240 frames per second at 1080p (267–295 once it is running), so one minute of video takes about 7 seconds, about as fast as the card's own HEVC hardware encoder. At 4K it is about 2.7 times as fast as SVT-AV1 preset 10, which runs only on the CPU, though its files are larger.
-- **How small**: the default preset makes files about as large as H.264 (x264 medium). `--preset max` makes them about 26% smaller, about 15% smaller than those of the HEVC encoder x265 medium, at about one fortieth of the speed.
+- **How small**: the default preset makes files about as large as H.264 (x264 medium). `--preset max` makes them about 26% smaller, about 15% smaller than those of the HEVC encoder x265 medium, at about one fortieth of the speed (about 6 minutes for one minute of 1080p, which is why the speed chart below leaves it out).
 - **Where it falls short**: at the same quality, files are larger than those of the AV1 hardware encoder of RTX 40/50 with the default preset (about 35–65% larger, estimated from public data); with `max` they are about level with it. With `max` they are 5% smaller than those of SVT-AV1 preset 8 on the CPU by PSNR and 3% larger by VMAF, at about a twentieth of its speed. The HEVC hardware encoder of the same card is as fast and makes somewhat smaller files, so av1cuda is for when the output has to be AV1. 8-bit only; tested only on Windows and an RTX 3090 Ti, and older or smaller cards will be slower.
 
 <picture>
@@ -103,7 +103,7 @@ There is no installer yet: [build it from source](#building-from-source) first. 
 scripts\transcode.ps1 -In movie.mp4 -Out movie_av1.mkv -Bitrate 6000
 ```
 
-`-Bitrate 6000` asks for 6000 kbit per second on average; a larger number gives a better picture and a larger file. `-Q 120` asks for a constant quality instead. For smaller files at a longer wait, add `-EncoderArgs '--preset max'`. H.264 and HEVC sources are decoded on the graphics card.
+`-Bitrate 6000` asks for 6000 kbit per second on average; a larger number gives a better picture and a larger file. `-Q 120` asks for a constant quality instead. For smaller files at a much longer wait (`max` takes about 6 minutes per minute of 1080p), add `-EncoderArgs '--preset max'`. H.264 and HEVC sources are decoded on the graphics card.
 
 ## Progress
 

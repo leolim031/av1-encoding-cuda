@@ -49,7 +49,7 @@ SIZE_ROWS = [  # key, kind, value or (low, high)
     ("x265", "cpu", 99.4 / 1.197),
     ("svt10", "svt", 99.4 / 1.214),
     ("ours_max", "ours", 100 * (1 - 0.262)),
-    ("svt8", "svt", 99.4 / 1.452),
+    ("svt8", "svt", 73.8 / 1.027),  # from the direct measurement against --preset max (+2.7%)
     ("rtx40", "est", (73.8 / 1.05, 73.8 / 0.96)),
 ]
 
@@ -81,8 +81,8 @@ TEXT = {
                    h264_nvenc="H.264 · 显卡硬件编码", rtx40="AV1 · 这台机器没有"),
     ),
 }
-TIME_ORDER = [("nvenc", "nvenc"), ("ours", "ours"), ("svt10", "svt"), ("svt8", "svt"), ("x265", "cpu"),
-              ("ours_max", "ours")]
+# --preset max (4-6 fps) is left out: at minutes per minute of video it would flatten every other bar.
+TIME_ORDER = [("nvenc", "nvenc"), ("ours", "ours"), ("svt10", "svt"), ("svt8", "svt"), ("x265", "cpu")]
 
 # Frames per second from start to exit of the process, file reading and
 # writing included. 1080p: pedestrian_area, crowd_run, mandelbrot with noise.
