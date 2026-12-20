@@ -19,7 +19,7 @@ add_custom_command(
   DEPENDS ${CMAKE_SOURCE_DIR}/tools/gen_spec_tables.py
   VERBATIM)
 add_custom_command(
-  OUTPUT ${GEN_DIR}/av1c_txfm_gen.h
+  OUTPUT ${GEN_DIR}/av1c_txfm_gen.h ${GEN_DIR}/av1c_txfm_avx2_gen.h
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/gen_txfm.py ${SPEC_DIR}
           ${GEN_DIR}/av1c_txfm_gen.h
   DEPENDS ${CMAKE_SOURCE_DIR}/tools/gen_txfm.py
@@ -68,3 +68,7 @@ endif()
 
 add_executable(av1cuda src/app/main.cpp)
 target_link_libraries(av1cuda PRIVATE av1c)
+
+# Checks the AVX2 kernels of the CPU paths against the scalar code.
+add_executable(simd_check tests/simd_check.cpp)
+target_link_libraries(simd_check PRIVATE av1c)

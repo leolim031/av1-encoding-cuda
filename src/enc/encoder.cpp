@@ -17,8 +17,10 @@
 #include "../av1/cdf.h"
 #include "../av1/entropy.h"
 #include "../av1/intra.h"
+#include "../av1/intra_avx2.h"
 #include "../av1/quant.h"
 #include "../av1/txfm.h"
+#include "../av1/txfm_avx2.h"
 #include "common.h"
 #include "inter_cpu.h"
 #include "inter_kernels.h"
@@ -149,6 +151,35 @@ uint32_t satd_8x8(const uint8_t* a, int as, const uint8_t* b, int bs) {
   sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 4));
   return (uint32_t)_mm_cvtsi128_si32(sum) / 8;
 }
+
+// The 4x4 case.
+uint32_t satd_4x4(const uint8_t* a, int as, const uint8_t* b, int bs) {
+  __m128i r[4];
+  const __m128i z = _mm_setzero_si128();
+  for (int i = 0; i < 4; i++) {
+    int32_t x, y;
+    memcpy(&x, a + i * as, 4);
+    memcpy(&y, b + i * bs, 4);
+    r[i] = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(x), z), _mm_unpacklo_epi8(_mm_cvtsi32_si128(y), z));
+  }
+  for (int pass = 0; pass < 2; pass++) {
+    const __m128i a0 = _mm_add_epi16(r[0], r[1]), a1 = _mm_sub_epi16(r[0], r[1]);
+    const __m128i a2 = _mm_add_epi16(r[2], r[3]), a3 = _mm_sub_epi16(r[2], r[3]);
+    r[0] = _mm_add_epi16(a0, a2), r[1] = _mm_add_epi16(a1, a3);
+    r[2] = _mm_sub_epi16(a0, a2), r[3] = _mm_sub_epi16(a1, a3);
+    if (pass) break;
+    const __m128i t0 = _mm_unpacklo_epi16(r[0], r[1]), t1 = _mm_unpacklo_epi16(r[2], r[3]);
+    const __m128i u0 = _mm_unpacklo_epi32(t0, t1), u1 = _mm_unpackhi_epi32(t0, t1);
+    r[0] = u0, r[1] = _mm_srli_si128(u0, 8), r[2] = u1, r[3] = _mm_srli_si128(u1, 8);
+  }
+  const __m128i m0 = _mm_unpacklo_epi64(r[0], r[1]), m1 = _mm_unpacklo_epi64(r[2], r[3]);
+  const __m128i one = _mm_set1_epi16(1);
+  __m128i sum = _mm_add_epi32(_mm_madd_epi16(_mm_max_epi16(m0, _mm_sub_epi16(z, m0)), one),
+                              _mm_madd_epi16(_mm_max_epi16(m1, _mm_sub_epi16(z, m1)), one));
+  sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 8));
+  sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 4));
+  return (uint32_t)_mm_cvtsi128_si32(sum) / 4;
+}
 #endif
 
 // Sum of the absolute Hadamard coefficients of the n x n (4 or 8) difference
@@ -156,7 +187,8 @@ uint32_t satd_8x8(const uint8_t* a, int as, const uint8_t* b, int bs) {
 uint32_t satd_block(const uint8_t* a, int as, const uint8_t* b, int bs, int n) {
 #if defined(__SSE2__) || defined(_M_X64)
   if (n == 8) return satd_8x8(a, as, b, bs);
-#endif
+  return satd_4x4(a, as, b, bs);
+#else
   int32_t m[64];
   for (int i = 0; i < n; i++)
     for (int j = 0; j < n; j++) m[i * n + j] = (int32_t)a[i * as + j] - (int32_t)b[i * bs + j];
@@ -176,6 +208,7 @@ uint32_t satd_block(const uint8_t* a, int as, const uint8_t* b, int bs, int n) {
   uint32_t sum = 0;
   for (int i = 0; i < n * n; i++) sum += (uint32_t)av1c_abs(m[i]);
   return sum / (uint32_t)n;
+#endif
 }
 
 // Edge samples of one plane; index 16 is edge sample 0, index 15 the corner.
@@ -215,6 +248,8 @@ struct TileEncoder {
   // Key frames by rate and distortion (see rd_partition).
   struct KeyChoice {
     IntraChoice y, uv;
+    int ytx1;  // transform type of the luma block plus one; 0: the one that goes with its mode
+    int cfl[2];  // with uv.mode UV_CFL_PRED: CflAlphaU and CflAlphaV
   };
   struct KeySnap {
     uint8_t y[64 * 64], u[32 * 32], v[32 * 32];
@@ -229,6 +264,16 @@ struct TileEncoder {
     uint32_t stamp[16 * 16];
   };
   KeySnap snap_[2][4];          // before a block, and after it as one block; by block size
+  uint8_t requant_tmp_[2 * 64 * 64];      // tb_pred: the two halves of a residual
+  uint8_t requant_pred_[3][64 * 64];      // requant_block: predictions, with stride 64
+  int16_t cfl_ac_[32 * 32];    // cfl_luma: the luma of the block at the chroma positions, less its mean
+  uint8_t requant_block_pred_[64 * 64];  // requant_sizes: the luma prediction of the block
+  uint8_t rdoq_low_[2 * 32 * 32];  // tb_rdoq: the low levels, and the magnitudes in rows of the block
+  bool plain_quant_ = false;   // code_tb quantizes with fixed rounding whatever intra_rdoq says (trials)
+  int cfl_alpha_[2] = {0, 0};  // CflAlphaU and CflAlphaV of the chroma blocks code_tb predicts with UV_CFL_PRED
+  int cfl_found_[2] = {0, 0};  // those search_mode found, when it returns UV_CFL_PRED
+  uint8_t trial_rec_[64 * 64];  // the luma block of the best mode coded on trial, and its levels
+  int32_t trial_lv_[32 * 32];
   // Inter frames whose intra blocks are decided here (EncoderConfig::intra_rd).
   bool ird = false;
   uint8_t sb_kind_[16 * 16];    // per 4x4 unit of the superblock: 1 an intra block decided here
@@ -238,13 +283,26 @@ struct TileEncoder {
     int r, c;
   };
   std::vector<IrdMark> ird_marks;
-  // The decisions are made before the tile is coded, a row of superblocks
-  // to a thread (ird_decide_next), by coders that only count; this is where
-  // they leave them, per 4x4 unit of the tile.
+  // The decisions are made before the tile is coded, a superblock to a
+  // thread (ird_decide_sb), by coders that only count; this is where they
+  // leave them, per 4x4 unit of the tile.
   int ird_stride = 0;
   std::vector<uint8_t> ird_bl, ird_kind;
   std::vector<KeyChoice> ird_choice;
-  std::atomic<int> ird_done{0};  // a deciding row: the column its next superblock starts at
+  // What a superblock leaves for the one below it and the one to its right:
+  // the contexts of the coefficients along its bottom (per row of
+  // superblocks, per plane, levels then DC signs, by column) and along its
+  // right side, and the quantizer it leaves.
+  struct IrdSide {
+    uint8_t ctx[3][2][16];
+    int cur_q;
+  };
+  int ird_sbw = 0;
+  std::vector<uint8_t> ird_bottom;
+  std::vector<IrdSide> ird_side;
+  size_t ird_bottom_at(int row, int p, int k) const {
+    return (((size_t)row * 3 + p) * 2 + k) * (size_t)(e.mi_cols_ + 32);
+  }
   uint8_t sb_bl_[16 * 16];      // what was decided for the superblock: the block size and
   KeyChoice sb_choice_[16 * 16];  // the modes of the block every 4x4 unit is in
   bool replay_ = false;         // the superblock is coded as decided
@@ -309,45 +367,58 @@ struct TileEncoder {
     }
   }
 
-  // Inter frames with intra_rd: decides the row of superblocks at mi row r
-  // for the tile `out`, of which this coder is a copy that only counts. The
-  // rows of a tile are decided at the same time, each two superblocks behind
-  // the one above it, which is what its blocks predict from and take their
-  // contexts from. The CDFs are those the tile starts with: a row cannot
-  // know what the rows above it will have made of them.
+  // Inter frames with intra_rd: decides the superblock at (r, c) for the
+  // tile `out`, of which this coder is a copy that only counts. The
+  // superblocks of a tile are decided by many coders at once, each after
+  // the one to its left and the ones above it (Encoder::write_frame), from
+  // which it takes its contexts. The CDFs are those the tile starts with.
   void ird_decide_start() {
     start();
     ec.set_dry(true);
     replay_ = false;
-    ird_done = mi_col_start;
   }
-  // The next superblock of the row, which the caller has seen is ready.
-  void ird_decide_next(int r, TileEncoder* above, TileEncoder& out) {
-    {
-      const int c = ird_done.load(std::memory_order_relaxed);
-      if (above) {
-        for (int p = 0; p < 3; p++) {
-          const int ss = p > 0;
-          memcpy(above_level[p].data() + (c >> ss), above->above_level[p].data() + (c >> ss), 16 >> ss);
-          memcpy(above_dc[p].data() + (c >> ss), above->above_dc[p].data() + (c >> ss), 16 >> ss);
-        }
+  void ird_decide_sb(int r, int c, TileEncoder& out) {
+    const int row = (r - mi_row_start) >> 4, col = (c - mi_col_start) >> 4;
+    IrdSide& side = out.ird_side[(size_t)row * out.ird_sbw + col];
+    for (int p = 0; p < 3; p++) {
+      const int ss = p > 0, n = 16 >> ss;
+      uint8_t* a[2] = {above_level[p].data() + (c >> ss), above_dc[p].data() + (c >> ss)};
+      uint8_t* l[2] = {left_level[p].data() + (r >> ss), left_dc[p].data() + (r >> ss)};
+      for (int k = 0; k < 2; k++) {
+        if (row > 0) memcpy(a[k], out.ird_bottom.data() + out.ird_bottom_at(row - 1, p, k) + (c >> ss), n);
+        else memset(a[k], 0, n);
+        if (col > 0) memcpy(l[k], (&side)[-1].ctx[p][k], n);
+        else memset(l[k], 0, n);
       }
-      clear_block_decoded(r, c);
-      cdef_pending = true;
-      if (sbq) {
-        sb_q = sbq[(size_t)(r >> 4) * ((e.mi_cols_ + 15) >> 4) + (c >> 4)];
-        set_q(sb_q);
-        dq_pending = true;
-      }
-      ird_node(r, c, 6);
-      for (int i = 0; i < 16; i++) {
-        const size_t at = (size_t)(r - mi_row_start + i) * out.ird_stride + (c - mi_col_start);
-        memcpy(&out.ird_bl[at], sb_bl_ + i * 16, 16);
-        memcpy(&out.ird_kind[at], sb_kind_ + i * 16, 16);
-        for (int j = 0; j < 16; j++) out.ird_choice[at + j] = sb_choice_[i * 16 + j];
-      }
-      ird_done.store(c + 16, std::memory_order_release);
     }
+    // The quantizer of the superblock before it in its row; a row cannot
+    // know where the row above it ends.
+    cur_q = col > 0 ? (&side)[-1].cur_q : e.q_;
+    clear_block_decoded(r, c);
+    cdef_pending = true;
+    if (sbq) {
+      sb_q = sbq[(size_t)(r >> 4) * ((e.mi_cols_ + 15) >> 4) + (c >> 4)];
+      set_q(sb_q);
+      dq_pending = true;
+    }
+    if (e.cfg_.inter_rdoq > 0) requant_sb(r, c);
+    ird_node(r, c, 6);
+    for (int i = 0; i < 16; i++) {
+      const size_t at = (size_t)(r - mi_row_start + i) * out.ird_stride + (c - mi_col_start);
+      memcpy(&out.ird_bl[at], sb_bl_ + i * 16, 16);
+      memcpy(&out.ird_kind[at], sb_kind_ + i * 16, 16);
+      for (int j = 0; j < 16; j++) out.ird_choice[at + j] = sb_choice_[i * 16 + j];
+    }
+    for (int p = 0; p < 3; p++) {
+      const int ss = p > 0, n = 16 >> ss;
+      const uint8_t* a[2] = {above_level[p].data() + (c >> ss), above_dc[p].data() + (c >> ss)};
+      const uint8_t* l[2] = {left_level[p].data() + (r >> ss), left_dc[p].data() + (r >> ss)};
+      for (int k = 0; k < 2; k++) {
+        memcpy(out.ird_bottom.data() + out.ird_bottom_at(row, p, k) + (c >> ss), a[k], n);
+        memcpy(side.ctx[p][k], l[k], n);
+      }
+    }
+    side.cur_q = cur_q;
   }
 
   void run() {
@@ -647,6 +718,559 @@ struct TileEncoder {
                 max_x, max_y, edges[plane].above + 16, edges[plane].left + 16);
   }
 
+  // The context of all_zero, as write_coeffs has it.
+  int txb_skip_ctx(int plane, int px, int py, int n, int plane_bl) {
+    const int w4 = (1 << n) >> 2, x4 = px >> 2, y4 = py >> 2, ss = plane > 0;
+    const int max_x4 = e.mi_cols_ >> ss, max_y4 = e.mi_rows_ >> ss;
+    const uint8_t* al = above_level[plane].data();
+    const uint8_t* ll = left_level[plane].data();
+    if (plane == 0) {
+      if (plane_bl == n) return 0;
+      int top = 0, left = 0;
+      for (int k = 0; k < w4; k++) {
+        if (x4 + k < max_x4) top = av1c_max(top, al[x4 + k]);
+        if (y4 + k < max_y4) left = av1c_max(left, ll[y4 + k]);
+      }
+      if (top == 0 && left == 0) return 1;
+      if (top == 0 || left == 0) return 2 + (av1c_max(top, left) > 3);
+      if (av1c_max(top, left) <= 3) return 4;
+      return av1c_min(top, left) <= 3 ? 5 : 6;
+    }
+    int above = 0, left = 0;
+    for (int i = 0; i < w4; i++) {
+      if (x4 + i < max_x4) above |= al[x4 + i] | above_dc[plane][x4 + i];
+      if (y4 + i < max_y4) left |= ll[y4 + i] | left_dc[plane][y4 + i];
+    }
+    return 7 + (above != 0) + (left != 0) + (plane_bl > n ? 3 : 0);
+  }
+
+  // Rate-distortion optimized quantization of the transform block code_tb
+  // has in coef, with the levels nearest to it in lv: from the last
+  // level to the first, a level becomes one less where the squared error
+  // that adds is less than what the bits saved are worth (lambda), and
+  // the block ends earlier where that pays. The bits are those of the
+  // symbols write_coeffs would write, with the CDFs as they stand. For the
+  // two-dimensional transform classes. Returns the end-of-block position.
+  // With `rd`, every level is looked at and *rd is what the block then costs:
+  // its squared error less that of no levels, plus lambda times its bits.
+  int tb_rdoq(int plane, int px, int py, int n, int plane_bl, double lambda, int32_t* lv, int eob,
+              double* rd = nullptr) {
+    if (eob == 0) {
+      if (rd) *rd = lambda * SymbolEncoder::cost_q8(cdf.txb_skip[n - 2][txb_skip_ctx(plane, px, py, n, plane_bl)], 1);
+      return 0;
+    }
+    const int tx_size = n - 2, ptype = plane > 0;
+    const int bwl = av1c_min(n, 5), tw = 1 << bwl;
+    const int shift = dq_shift_for(n);
+    const uint16_t* scan = scan_tables().get(n);
+    auto& base_cdf = cdf.coeff_base[tx_size][ptype];
+    auto& last_cdf = cdf.coeff_base_eob[tx_size][ptype];
+    auto& br_cdf = cdf.coeff_br[av1c_min(tx_size, 3)][ptype];
+    const auto& ctx_offset = spec::Coeff_Base_Ctx_Offset[tx_size];
+    // Squared error of the samples for one of a coefficient.
+    const double gain = (double)(1 << (2 * shift)) / 64.0;
+    auto m3 = [&](int rr, int cc) { return av1c_min((int)mag[(rr << 6) + cc], 3); };
+    auto m15 = [&](int rr, int cc) { return (int)mag[(rr << 6) + cc]; };
+    auto cost = [](const uint16_t* icdf, int sym) { return (double)SymbolEncoder::cost_q8(icdf, sym); };
+    // The bits that say where the block ends.
+    auto eob_cost = [&](int eb) {
+      const int eob_pt = eb <= 2 ? eb : msb((unsigned)(eb - 1)) + 2;
+      double c;
+      switch (bwl * 2 - 4) {
+        case 0: c = cost(cdf.eob_pt_16[ptype][0], eob_pt - 1); break;
+        case 1: c = cost(cdf.eob_pt_32[ptype][0], eob_pt - 1); break;
+        case 2: c = cost(cdf.eob_pt_64[ptype][0], eob_pt - 1); break;
+        case 3: c = cost(cdf.eob_pt_128[ptype][0], eob_pt - 1); break;
+        case 4: c = cost(cdf.eob_pt_256[ptype][0], eob_pt - 1); break;
+        case 5: c = cost(cdf.eob_pt_512[ptype], eob_pt - 1); break;
+        default: c = cost(cdf.eob_pt_1024[ptype], eob_pt - 1); break;
+      }
+      if (eob_pt >= 3) {
+        const int extra = eb - ((1 << (eob_pt - 2)) + 1);
+        c += cost(cdf.eob_extra[tx_size][ptype][eob_pt - 3], (extra >> (eob_pt - 3)) & 1) + 256.0 * (eob_pt - 3);
+      }
+      return c;
+    };
+    // The sign of a level and what it has above NUM_BASE_LEVELS.
+    auto high_cost = [&](int level, int pos, int row, int col) {
+      double c = 256;
+      if (level <= NUM_BASE_LEVELS) return c;
+      const int m = av1c_min((m15(row, col + 1) + m15(row + 1, col) + m15(row + 1, col + 1) + 1) >> 1, 6);
+      const uint16_t* bc = br_cdf[pos == 0 ? m : ((row < 2 && col < 2) ? m + 7 : m + 14)];
+      int rem = level - 1 - NUM_BASE_LEVELS;
+      for (int idx = 0; idx < COEFF_BASE_RANGE / (BR_CDF_SIZE - 1); idx++) {
+        const int k = av1c_min(rem, BR_CDF_SIZE - 1);
+        c += cost(bc, k);
+        rem -= k;
+        if (k < BR_CDF_SIZE - 1) break;
+      }
+      if (level > NUM_BASE_LEVELS + COEFF_BASE_RANGE)
+        c += 256.0 * (2 * msb((unsigned)(level - NUM_BASE_LEVELS - COEFF_BASE_RANGE)) + 1);
+      return c;
+    };
+    // The squared error of a level, less that of zero.
+    auto dist = [&](int pos, int level) {
+      const double a = (double)av1c_abs(coef[pos]);
+      const double d = (double)(((level * (pos ? acq : dcq)) & 0xFFFFFF) >> shift);
+      return ((a - d) * (a - d) - a * a) * gain;
+    };
+    auto last_ctx = [&](int ci) { return ci == 0 ? 0 : (ci <= tw * tw / 8 ? 1 : (ci <= tw * tw / 4 ? 2 : 3)); };
+
+    // The magnitudes of all levels, as the contexts see them, and which
+    // levels lie in the lowest quarter of their interval (`low`).
+    uint8_t* low = rdoq_low_;
+    {
+      uint8_t* m8 = rdoq_low_ + 32 * 32;
+#ifdef AV1C_AVX2
+      if (e.avx2_ && tw >= 8) {
+        av1c_rdoq_scan_avx2(coef, lv, tw * tw, acq, shift, m8, low);
+      } else
+#endif
+      {
+        for (int k = 0; k < tw * tw; k++) {
+          const int level = av1c_abs(lv[k]);
+          m8[k] = (uint8_t)av1c_min(level, 15);
+          low[k] = level && 4 * ((av1c_abs(coef[k]) << shift) - level * acq) < -acq;
+        }
+      }
+      const int l0 = av1c_abs(lv[0]);
+      low[0] = l0 && 4 * ((av1c_abs(coef[0]) << shift) - l0 * dcq) < -dcq;
+      for (int i = 0; i < tw; i++) memcpy(mag + (i << 6), m8 + i * tw, tw);
+    }
+    auto clear_mag = [&]() {
+      for (int i = 0; i < tw; i++) memset(mag + (i << 6), 0, tw);
+    };
+    // First the end of the block, from the last level to the first. acc: of
+    // the levels after the current one, the squared error less that of
+    // zeros, plus lambda times their bits. Once the levels are worth far
+    // more than they cost the block will not end before them, and of the
+    // rest only the low levels are looked at: one less adds (2d + 1) q^2 of
+    // squared error, d the distance of the coefficient from the level in
+    // steps, and saves a few bits at most.
+    double acc = 0;
+    const double far = -lambda * 256.0 * 24;
+    bool settled = false;
+    int cur_eob = eob;
+    // A level that is not the last: what it costs as it is or one less, whichever is less.
+    auto inner = [&](int pos, int row, int col, int level, int bctx, double* rd, int* now) {
+      *rd = 1e300;
+      for (int cand = level; cand >= level - 1; cand--) {
+        const double c = cand ? dist(pos, cand) + lambda * (cost(base_cdf[bctx], av1c_min(cand, 3)) + high_cost(cand, pos, row, col))
+                              : lambda * cost(base_cdf[bctx], 0);
+        if (c < *rd) *rd = c, *now = cand;
+      }
+    };
+    auto base_ctx = [&](int ci, int row, int col) {
+      if (!ci) return 0;
+      const int m = m3(row, col + 1) + m3(row + 1, col) + m3(row + 1, col + 1) + m3(row, col + 2) + m3(row + 2, col);
+      return av1c_min((m + 1) >> 1, 4) + ctx_offset[av1c_min(row, 4)][av1c_min(col, 4)];
+    };
+    int ci = eob - 1;
+    for (; ci >= 0 && !settled; ci--) {
+      const int pos = scan[ci];
+      const int row = pos >> bwl, col = pos & (tw - 1);
+      const int level = av1c_abs(lv[pos]);
+      low[pos] = 0;
+      const bool last = ci == cur_eob - 1;
+      int bctx = 0;
+      if (!last && ci) {
+        const int m = m3(row, col + 1) + m3(row + 1, col) + m3(row + 1, col + 1) + m3(row, col + 2) + m3(row + 2, col);
+        bctx = av1c_min((m + 1) >> 1, 4) + ctx_offset[av1c_min(row, 4)][av1c_min(col, 4)];
+      }
+      if (level == 0) {
+        acc += lambda * cost(base_cdf[bctx], 0);
+        continue;
+      }
+      // As the last level of the block, and as one before the last.
+      double as_last = 1e300, as_inner = 1e300;
+      int last_level = level, inner_level = level;
+      const uint16_t* lc = last_cdf[last_ctx(ci)];
+      for (int cand = level; cand >= level - 1; cand--) {
+        const double high = cand ? high_cost(cand, pos, row, col) : 0;
+        const double d = cand ? dist(pos, cand) : 0;
+        if (cand) {
+          const double rd = d + lambda * (cost(lc, av1c_min(cand, 3) - 1) + high);
+          if (rd < as_last) as_last = rd, last_level = cand;
+        }
+        if (!last) {
+          const double rd = d + lambda * (cost(base_cdf[bctx], av1c_min(cand, 3)) + high);
+          if (rd < as_inner) as_inner = rd, inner_level = cand;
+        }
+      }
+      int now;
+      if (last) {
+        acc = as_last, now = last_level;
+      } else if (as_last + lambda * eob_cost(ci + 1) < as_inner + acc + lambda * eob_cost(cur_eob)) {
+        for (int k = ci + 1; k < cur_eob; k++) {
+          const int pk = scan[k];
+          lv[pk] = 0;
+          mag[((pk >> bwl) << 6) + (pk & (tw - 1))] = 0;
+        }
+        cur_eob = ci + 1;
+        acc = as_last, now = last_level;
+      } else {
+        acc += as_inner, now = inner_level;
+      }
+      lv[pos] = lv[pos] < 0 ? -now : now;
+      mag[(row << 6) + col] = (uint8_t)av1c_min(now, 15);
+      if (acc < far && !rd) settled = true;
+    }
+    if (settled) {
+      // The low levels of the rest, from the bottom right: what a level
+      // sees of its neighbours is to its right and below.
+      low[scan[ci + 1]] = 0;
+      for (int base = tw * tw - 8; base >= 0; base -= 8) {
+        uint64_t any;
+        memcpy(&any, low + base, 8);
+        if (!any) continue;
+        for (int pos = base + 7; pos >= base; pos--) {
+          if (!low[pos]) continue;
+          const int row = pos >> bwl, col = pos & (tw - 1);
+          double rd;
+          int now = 0;
+          const int level = av1c_abs(lv[pos]);
+          inner(pos, row, col, level, base_ctx(pos, row, col), &rd, &now);
+          if (now == level) continue;
+          lv[pos] = lv[pos] < 0 ? -now : now;
+          mag[(row << 6) + col] = (uint8_t)av1c_min(now, 15);
+        }
+      }
+      clear_mag();
+      return cur_eob;
+    }
+    clear_mag();
+    // And no level at all.
+    const uint16_t* zc = cdf.txb_skip[tx_size][txb_skip_ctx(plane, px, py, n, plane_bl)];
+    const double with = acc + lambda * (eob_cost(cur_eob) + cost(zc, 0));
+    if (with >= lambda * cost(zc, 1)) {
+      for (int ci = 0; ci < cur_eob; ci++) lv[scan[ci]] = 0;
+      if (rd) *rd = lambda * cost(zc, 1);
+      return 0;
+    }
+    if (rd) *rd = with;
+    return cur_eob;
+  }
+
+  // ---- inter blocks quantized again -------------------------------------------
+  //
+  // The pixel stage quantizes with fixed rounding. With inter_rdoq the
+  // transform blocks of the inter blocks of a held frame are quantized again
+  // here, by rate and distortion with the CDFs of the tile (tb_rdoq). The
+  // prediction of a block is its reconstruction less its residual, which
+  // holds where no sample of the reconstruction is 0 or 255 (there the sum
+  // may have been clipped): transform blocks with such samples keep the
+  // levels they have. So do those of the one-dimensional transform classes
+  // and those without levels.
+
+  void inv_add(int n, int tx_type, uint8_t* dst, int stride) {
+#ifdef AV1C_AVX2
+    if (n >= 3 && e.avx2_ && av1c_inv_txfm2d_add_avx2(dq, tmp, n, tx_type, dst, stride)) return;
+#endif
+    av1c_inv_txfm2d_add(dq, tmp, n, tx_type, dst, stride);
+  }
+
+  // The prediction of a transform block, N x N samples with stride 64 to
+  // `out`; false when it cannot be told.
+  bool tb_pred(int plane, int px, int py, int n, int tx_type, int eob, uint8_t* out) {
+    const InterData& d = *e.inter_;
+    const Plane& rec = e.recon_.p[plane];
+    const int N = 1 << n, tw = N > 32 ? 32 : N, shift = dq_shift_for(n);
+    if (eob == 0) {
+      for (int i = 0; i < N; i++) memcpy(out + i * 64, rec.row(py + i) + px, N);
+      return true;
+    }
+    const int16_t* in = d.coef[plane].data() + (size_t)py * d.coef_stride[plane] + px;
+    for (int i = 0; i < tw; i++)
+      for (int j = 0; j < tw; j++)
+        dq[i * tw + j] = av1c_dequantize(in[(size_t)i * d.coef_stride[plane] + j], (i | j) ? acq : dcq, shift);
+    // The residual: its positive part from zeros, its negative part from 255s.
+    uint8_t* up = requant_tmp_;
+    uint8_t* down = requant_tmp_ + 64 * 64;
+    for (int i = 0; i < N; i++) {
+      memset(up + i * 64, 0, N);
+      memset(down + i * 64, 255, N);
+    }
+    inv_add(n, tx_type, up, 64);
+    inv_add(n, tx_type, down, 64);
+    for (int i = 0; i < N; i++) {
+      const uint8_t* rr = rec.row(py + i) + px;
+      for (int j = 0; j < N; j++) {
+        const int v = rr[j];
+        if (v == 0 || v == 255) return false;
+        const int res = up[i * 64 + j] ? up[i * 64 + j] : down[i * 64 + j] - 255;
+        const int pv = v - res;
+        if (pv < 0 || pv > 255) return false;
+        out[i * 64 + j] = (uint8_t)pv;
+      }
+    }
+    return true;
+  }
+
+  // Quantizes the transform block again from its prediction `pr`; its
+  // levels go to the frame's and its reconstruction to the picture.
+  // Returns the end-of-block position.
+  int tb_requant(int plane, int px, int py, int n, int plane_bl, int tx_type, const uint8_t* pr,
+                 double* rd = nullptr) {
+    InterData& d = *e.inter_;
+    Plane& rec = e.recon_.p[plane];
+    const Plane& sp = src.p[plane];
+    const int N = 1 << n, tw = N > 32 ? 32 : N, shift = dq_shift_for(n);
+    for (int i = 0; i < N; i++) {
+      const uint8_t* sr = sp.row(py + i) + px;
+      for (int j = 0; j < N; j++) resid[i * N + j] = (int16_t)(sr[j] - pr[i * 64 + j]);
+    }
+    int32_t* lv = levels[0];
+    bool simd = false;
+#ifdef AV1C_AVX2
+    if (n >= 3 && e.avx2_ && av1c_fwd_txfm2d_avx2(resid, coef, tmp, n, tx_type)) {
+      av1c_quantize_avx2(coef, lv, tw * tw, acq, shift, 128, 128);
+      lv[0] = av1c_quantize(coef[0], dcq, shift, 128);
+      simd = true;
+    }
+#endif
+    if (!simd) {
+      av1c_fwd_txfm2d(resid, coef, tmp, n, tx_type);
+      lv[0] = av1c_quantize(coef[0], dcq, shift, 128);
+      for (int k = 1; k < tw * tw; k++) lv[k] = av1c_quantize(coef[k], acq, shift, 128);
+    }
+    const uint16_t* scan = scan_tables().get(n);
+    int eob = tw * tw;
+    while (eob > 0 && lv[scan[eob - 1]] == 0) eob--;
+    eob = tb_rdoq(plane, px, py, n, plane_bl, key_lambda_ * (double)e.cfg_.inter_rdoq, lv, eob, rd);
+    if (rd) return eob;
+    int16_t* out = d.coef[plane].data() + (size_t)py * d.coef_stride[plane] + px;
+    for (int i = 0; i < tw; i++)
+      for (int j = 0; j < tw; j++)
+        out[(size_t)i * d.coef_stride[plane] + j] = (int16_t)av1c_clamp(lv[i * tw + j], -32767, 32767);
+    for (int i = 0; i < N; i++) memcpy(rec.row(py + i) + px, pr + i * 64, N);
+    if (eob > 0) {
+      for (int i = 0; i < tw; i++)
+        for (int j = 0; j < tw; j++)
+          dq[i * tw + j] = av1c_dequantize(out[(size_t)i * d.coef_stride[plane] + j], (i | j) ? acq : dcq, shift);
+      inv_add(n, tx_type, rec.row(py) + px, rec.stride);
+    }
+    return eob;
+  }
+
+  // The two-dimensional type of the set of its size with which the luma
+  // transform block of an inter block costs least, quantized for real; *rd
+  // is that cost (as tb_rdoq gives it, with the bits of the type).
+  int tb_best_type(int px, int py, int n, int bl, const uint8_t* pr, int keep, double* rd) {
+    const double lambda = key_lambda_ * (double)e.cfg_.inter_rdoq;
+    if (n > 4) {
+      tb_requant(0, px, py, n, bl, DCT_DCT, pr, rd);
+      return DCT_DCT;
+    }
+    const int set = av1c_inter_tx_set(n - 2, 0);
+    const uint16_t* tc = set == TX_SET_INTER_1 ? cdf.inter_tx_type_set1[n - 2] : cdf.inter_tx_type_set2;
+    int best_type = keep;
+    *rd = 1e300;
+    for (int t = 0; t < TX_TYPES; t++) {
+      const int sym = tx_type_tables().inter_symbol[set][t];
+      if (sym < 0 || av1c_tx_class(t) != TX_CLASS_2D) continue;
+      double v;
+      const int eb = tb_requant(0, px, py, n, bl, t, pr, &v);
+      if (eb > 0) v += lambda * SymbolEncoder::cost_q8(tc, sym);
+      if (v < *rd || (v == *rd && t == keep)) *rd = v, best_type = t;
+    }
+    return best_type;
+  }
+
+  // The luma of the inter block at MI position (r, c), whose transform
+  // blocks have side 1 << tx: the transform size and the types that cost
+  // least, of the sizes the pixel stage chooses from. False when the block
+  // is left to requant_block's own loop (a prediction cannot be told, a
+  // transform block has a one-dimensional type, the block crosses the edge
+  // of the frame).
+  bool requant_sizes(int r, int c, int bl, int tx) {
+    InterData& d = *e.inter_;
+    const int n8 = 1 << (bl - 3), ux0 = c >> 1, uy0 = r >> 1;
+    if (ux0 + n8 > d.w8 || uy0 + n8 > d.h8 || r + n8 * 2 > e.mi_rows_ || c + n8 * 2 > e.mi_cols_) return false;
+    // A block the pixel stage gave no levels stays as it is.
+    bool any = false;
+    for_each_tb(r, c, bl, tx, [&](int tr, int tc) { any |= d.eob[0][(size_t)(tr >> 1) * d.w8 + (tc >> 1)] != 0; });
+    if (!any) return true;
+    uint8_t* bp = requant_block_pred_;
+    bool ok = true;
+    for_each_tb(r, c, bl, tx, [&](int tr, int tc) {
+      if (!ok) return;
+      const size_t u = (size_t)(tr >> 1) * d.w8 + (tc >> 1);
+      const int type = d.txt[u], N = 1 << tx;
+      if ((d.eob[0][u] && av1c_tx_class(type) != TX_CLASS_2D) ||
+          !tb_pred(0, tc * 4, tr * 4, tx, type, d.eob[0][u], requant_pred_[0])) {
+        ok = false;
+        return;
+      }
+      for (int i = 0; i < N; i++) memcpy(bp + ((tr - r) * 4 + i) * 64 + (tc - c) * 4, requant_pred_[0] + i * 64, N);
+    });
+    if (!ok) return false;
+    const double lambda = key_lambda_ * (double)e.cfg_.inter_rdoq;
+    auto cost = [](const uint16_t* icdf, int sym) { return (double)SymbolEncoder::cost_q8(icdf, sym); };
+    // txfm_split, with neighbours whose transforms are no smaller.
+    auto flags = [&](int cand) {
+      const uint16_t* top = cdf.txfm_split[(TX_64X64 - (bl - 2)) * 6];
+      if (cand == bl) return cost(top, 0);
+      const uint16_t* next = cdf.txfm_split[3 + (TX_64X64 - (bl - 2)) * 6];
+      return cost(top, 1) + 4 * cost(next, cand == bl - 2);
+    };
+    double best = 1e300;
+    int best_tx = tx;
+    uint8_t best_types[64], cand_types[64];
+    for (int k = 0; k < 3; k++) {
+      // The size it has first: it stays on a tie.
+      const int cand = k == 0 ? tx : (bl - (k - 1) == tx ? bl - 2 : bl - (k - 1));
+      if (cand < 3 || cand < bl - 2) continue;
+      double rd = lambda * flags(cand);
+      for_each_tb(r, c, bl, cand, [&](int tr, int tc) {
+        const size_t u = (size_t)(tr >> 1) * d.w8 + (tc >> 1);
+        const int at = ((tr - r) >> 1) * 8 + ((tc - c) >> 1);
+        // A transform block of this size the pixel stage gave no levels stays so.
+        if (cand == tx && d.eob[0][u] == 0) {
+          cand_types[at] = d.txt[u];
+          rd += lambda * cost(cdf.txb_skip[cand - 2][txb_skip_ctx(0, tc * 4, tr * 4, cand, bl)], 1);
+          return;
+        }
+        double v;
+        cand_types[at] = (uint8_t)tb_best_type(tc * 4, tr * 4, cand, bl, bp + (tr - r) * 4 * 64 + (tc - c) * 4,
+                                               cand == tx ? d.txt[u] : DCT_DCT, &v);
+        rd += v;
+      });
+      if (rd < best) {
+        best = rd, best_tx = cand;
+        memcpy(best_types, cand_types, sizeof(best_types));
+      }
+    }
+    const bool resized = best_tx != tx;
+    if (resized)
+      for (int v = uy0; v < uy0 + n8; v++)
+        for (int u = ux0; u < ux0 + n8; u++) {
+          d.tx[(size_t)v * d.w8 + u] = (uint8_t)best_tx;
+          d.eob[0][(size_t)v * d.w8 + u] = 0;
+        }
+    for_each_tb(r, c, bl, best_tx, [&](int tr, int tc) {
+      const size_t u = (size_t)(tr >> 1) * d.w8 + (tc >> 1);
+      if (!resized && d.eob[0][u] == 0) return;
+      d.txt[u] = best_types[((tr - r) >> 1) * 8 + ((tc - c) >> 1)];
+      d.eob[0][u] = (uint16_t)tb_requant(0, tc * 4, tr * 4, best_tx, bl, d.txt[u], bp + (tr - r) * 4 * 64 + (tc - c) * 4);
+    });
+    return true;
+  }
+
+  // The inter block of side 1 << bl at MI position (r, c).
+  void requant_block(int r, int c, int bl) {
+    InterData& d = *e.inter_;
+    const size_t unit = (size_t)(r >> 1) * d.w8 + (c >> 1);
+    if (d.intra[unit]) return;
+    const int tx = d.tx[unit], cn = bl - 1;
+    const bool types = !e.reduced_tx_set();
+    const uint16_t* mask = tx_type_tables().inter_mask;
+    auto two_d = [](int t) { return av1c_tx_class(t) == TX_CLASS_2D; };
+    // The predictions of chroma first: its transform type follows the luma
+    // transform block at the origin, which may lose its levels.
+    const int uv_was = types ? av1c_uv_inter_tx_type(d.txt[unit], d.eob[0][unit], bl - 3, 0, mask) : DCT_DCT;
+    bool uv_ok[2];
+    for (int p = 1; p <= 2; p++)
+      uv_ok[p - 1] = d.eob[p][unit] > 0 && two_d(uv_was) &&
+                     tb_pred(p, c * 2, r * 2, cn, uv_was, d.eob[p][unit], requant_pred_[p]);
+    const bool uv_fixed = (d.eob[1][unit] > 0 && !uv_ok[0]) || (d.eob[2][unit] > 0 && !uv_ok[1]);
+    const bool sized = types && e.cfg_.inter_tx_rd >= 2 && bl >= 4 && !uv_fixed && requant_sizes(r, c, bl, tx);
+    if (!sized) for_each_tb(r, c, bl, tx, [&](int tr, int tc) {
+      const size_t u = (size_t)(tr >> 1) * d.w8 + (tc >> 1);
+      const int type = types ? d.txt[u] : DCT_DCT;
+      // Blocks without levels stay so: giving them some costs more than it gains (measured).
+      if (d.eob[0][u] == 0 || !two_d(type)) return;
+      // Chroma that stays as it is needs the type it has.
+      if (u == unit && uv_fixed) return;
+      if (!tb_pred(0, tc * 4, tr * 4, tx, type, d.eob[0][u], requant_pred_[0])) return;
+      int best_type = type;
+      if (types && e.cfg_.inter_tx_rd && tx <= 4) {
+        double rd;
+        best_type = tb_best_type(tc * 4, tr * 4, tx, bl, requant_pred_[0], type, &rd);
+        d.txt[u] = (uint8_t)best_type;
+      }
+      d.eob[0][u] = (uint16_t)tb_requant(0, tc * 4, tr * 4, tx, bl, best_type, requant_pred_[0]);
+    });
+    const int uv_type = types ? av1c_uv_inter_tx_type(d.txt[unit], d.eob[0][unit], bl - 3, 0, mask) : DCT_DCT;
+    for (int p = 1; p <= 2; p++)
+      if (uv_ok[p - 1]) d.eob[p][unit] = (uint16_t)tb_requant(p, c * 2, r * 2, cn, cn, uv_type, requant_pred_[p]);
+  }
+
+  // Every inter block of the superblock at (r, c).
+  void requant_sb(int r, int c) {
+    const InterData& d = *e.inter_;
+    for (int uy = r >> 1; uy < av1c_min((r >> 1) + 8, d.h8); uy++)
+      for (int ux = c >> 1; ux < av1c_min((c >> 1) + 8, d.w8); ux++) {
+        const int bl = d.blk[(size_t)uy * d.w8 + ux], m = (1 << (bl - 3)) - 1;
+        if (!(ux & m) && !(uy & m)) requant_block(uy * 2, ux * 2, bl);
+      }
+  }
+
+  // intra_predict for a square block.
+  void predict(int mode, int angle, int n, bool have_left, bool have_above, const uint8_t* above,
+               const uint8_t* left, uint8_t* dst, int stride) {
+#ifdef AV1C_AVX2
+    if (e.avx2_ && intra_predict_avx2(mode, angle, n, have_left, have_above, above, left, dst, stride)) return;
+#endif
+    intra_predict(mode, angle, n, n, have_left, have_above, above, left, dst, stride);
+  }
+
+  // ---- chroma from luma ---------------------------------------------------------
+  //
+  // UV_CFL_PRED predicts a chroma block as its DC prediction plus alpha / 8
+  // times what the reconstructed luma of the block has around its mean
+  // (7.11.5). The luma block is one transform block, so all of it is there.
+
+  // cfl_ac_ for the block at MI position (r, c) whose chroma blocks have side 1 << cn.
+  void cfl_luma(int r, int c, int cn) {
+    const Plane& rec = e.recon_.p[0];
+    const int N = 1 << cn;
+    int sum = 0;
+    for (int i = 0; i < N; i++) {
+      const uint8_t* a = rec.row(r * 4 + 2 * i) + c * 4;
+      const uint8_t* b = a + rec.stride;
+      for (int j = 0; j < N; j++) {
+        const int v = (a[2 * j] + a[2 * j + 1] + b[2 * j] + b[2 * j + 1]) << 1;
+        cfl_ac_[i * N + j] = (int16_t)v;
+        sum += v;
+      }
+    }
+    const int avg = av1c_round2(sum, 2 * cn);
+    for (int k = 0; k < N * N; k++) cfl_ac_[k] = (int16_t)(cfl_ac_[k] - avg);
+  }
+
+  // Adds the luma part to a DC prediction.
+  void cfl_add(int alpha, int n, uint8_t* dst, int stride) const {
+    const int N = 1 << n;
+    for (int i = 0; i < N; i++)
+      for (int j = 0; j < N; j++) {
+        const int v = alpha * cfl_ac_[i * N + j];
+        const int scaled = v < 0 ? -((-v + 32) >> 6) : (v + 32) >> 6;
+        dst[i * stride + j] = (uint8_t)av1c_clamp(dst[i * stride + j] + scaled, 0, 255);
+      }
+  }
+
+  // read_cfl_alphas.
+  static int cfl_joint_sign(const int* alpha) {
+    auto sign = [](int a) { return a == 0 ? 0 : (a < 0 ? 1 : 2); };
+    return sign(alpha[0]) * 3 + sign(alpha[1]) - 1;
+  }
+  void write_cfl(const int* alpha) {
+    const int js = cfl_joint_sign(alpha), su = (js + 1) / 3, sv = (js + 1) % 3;
+    ec.symbol(js, cdf.cfl_sign, 8);
+    if (su) ec.symbol(av1c_abs(alpha[0]) - 1, cdf.cfl_alpha[(su - 1) * 3 + sv], 16);
+    if (sv) ec.symbol(av1c_abs(alpha[1]) - 1, cdf.cfl_alpha[(sv - 1) * 3 + su], 16);
+  }
+  float cfl_bits(const int* alpha) {
+    const int js = cfl_joint_sign(alpha), su = (js + 1) / 3, sv = (js + 1) % 3;
+    float bits = symbol_bits(cdf.cfl_sign, js);
+    if (su) bits += symbol_bits(cdf.cfl_alpha[(su - 1) * 3 + sv], av1c_abs(alpha[0]) - 1);
+    if (sv) bits += symbol_bits(cdf.cfl_alpha[(sv - 1) * 3 + su], av1c_abs(alpha[1]) - 1);
+    return bits;
+  }
+  // Whether the chroma of a block of side 1 << bl may use it; cfl_luma has
+  // to follow the luma block then.
+  bool cfl_allowed(int bl) const { return e.cfg_.cfl && bl <= 5; }
+
   // Predicts, transforms, quantizes and reconstructs the transform block of
   // side 1 << n at MI position (r, c) of the plane. Returns the end-of-block
   // position.
@@ -659,8 +1283,10 @@ struct TileEncoder {
     const int x = (c * 4) >> ss, y = (r * 4) >> ss;
     build_edges(plane, r, c, n, have_left, have_above);
     uint8_t* dst = rec.row(y) + x;
-    intra_predict(m.mode, m.angle, n, n, have_left, have_above, edges[plane].above + 16,
-                  edges[plane].left + 16, dst, rec.stride);
+    const bool cfl = plane > 0 && m.mode == UV_CFL_PRED;
+    predict(cfl ? DC_PRED : m.mode, m.angle, n, have_left, have_above, edges[plane].above + 16,
+            edges[plane].left + 16, dst, rec.stride);
+    if (cfl) cfl_add(cfl_alpha_[plane - 1], n, dst, rec.stride);
     {
       const int sub_r = (r & 15) >> ss, sub_c = (c & 15) >> ss, step = N >> 2;
       for (int i = 0; i < step; i++)
@@ -670,19 +1296,40 @@ struct TileEncoder {
     for (int i = 0; i < N; i++)
       for (int j = 0; j < N; j++)
         resid[i * N + j] = (int16_t)(s[i * sp.stride + j] - dst[i * rec.stride + j]);
-    av1c_fwd_txfm2d(resid, coef, tmp, n, tx_type);
     const int tw = N > 32 ? 32 : N;
     const int shift = dq_shift_for(n);
-    const int round_q8 = 96, round_one = e.cfg_.key_round;
+    // With rdoq the levels start as the nearest ones and tb_rdoq lowers them.
+    const bool rdoq = e.cfg_.intra_rdoq > 0 && !plain_quant_ && av1c_tx_class(tx_type) == TX_CLASS_2D;
+    const int round_q8 = rdoq ? 128 : 96, round_one = rdoq ? 128 : e.cfg_.key_round;
+    const uint16_t* scan = scan_tables().get(n);
+    // A level of one gets a wider dead zone (round_one): it must be worth its bits.
+#ifdef AV1C_AVX2
+    if (n >= 3 && e.avx2_) {
+      if (!av1c_fwd_txfm2d_avx2(resid, coef, tmp, n, tx_type)) av1c_fwd_txfm2d(resid, coef, tmp, n, tx_type);
+      av1c_quantize_avx2(coef, lv, tw * tw, acq, shift, round_q8, round_one);
+      lv[0] = av1c_quantize(coef[0], dcq, shift, round_q8);
+      if (round_one != round_q8 && av1c_abs(lv[0]) == 1) lv[0] = av1c_quantize(coef[0], dcq, shift, round_one);
+      int eob = tw * tw;
+      while (eob > 0 && lv[scan[eob - 1]] == 0) eob--;
+      if (rdoq) eob = tb_rdoq(plane, x, y, n, n, key_lambda_ * (double)e.cfg_.intra_rdoq, lv, eob);
+      if (eob > 0) {
+        av1c_dequantize_avx2(lv, dq, tw * tw, acq, shift);
+        dq[0] = av1c_dequantize(lv[0], dcq, shift);
+        if (!av1c_inv_txfm2d_add_avx2(dq, tmp, n, tx_type, dst, rec.stride))
+          av1c_inv_txfm2d_add(dq, tmp, n, tx_type, dst, rec.stride);
+      }
+      return eob;
+    }
+#endif
+    av1c_fwd_txfm2d(resid, coef, tmp, n, tx_type);
     lv[0] = av1c_quantize(coef[0], dcq, shift, round_q8);
     for (int k = 1; k < tw * tw; k++) lv[k] = av1c_quantize(coef[k], acq, shift, round_q8);
-    // A wider dead zone: a level of one must be worth its bits.
     if (round_one != round_q8)
       for (int k = 0; k < tw * tw; k++)
         if (av1c_abs(lv[k]) == 1) lv[k] = av1c_quantize(coef[k], k ? acq : dcq, shift, round_one);
-    const uint16_t* scan = scan_tables().get(n);
     int eob = tw * tw;
     while (eob > 0 && lv[scan[eob - 1]] == 0) eob--;
+    if (rdoq) eob = tb_rdoq(plane, x, y, n, n, key_lambda_ * (double)e.cfg_.intra_rdoq, lv, eob);
     if (eob > 0) {
       dq[0] = av1c_dequantize(lv[0], dcq, shift);
       for (int k = 1; k < tw * tw; k++) dq[k] = av1c_dequantize(lv[k], acq, shift);
@@ -698,9 +1345,10 @@ struct TileEncoder {
   // how many there are.
   IntraChoice search_mode(bool chroma, int r, int c, int n, bool have_left, bool have_above,
                           const uint16_t* mode_icdf, IntraChoice* top = nullptr, int ntop = 0,
-                          int* found = nullptr) {
+                          int* found = nullptr, float* top_cost_out = nullptr, bool cfl = false) {
     const EncoderConfig& cfg = e.cfg_;
-    float top_cost[8];
+    float top_cost_own[8];
+    float* top_cost = top_cost_out ? top_cost_out : top_cost_own;
     int nfound = 0;
     if (found) *found = 0;
     const bool satd = ird || (!inter && cfg.key_rd > 0 && cfg.key_satd);
@@ -708,6 +1356,12 @@ struct TileEncoder {
       const uint32_t h = fuzz(r, c, chroma ? 101 : 100);
       IntraChoice m{(int)(h % 13), 0};
       if (is_directional_mode(m.mode)) m.angle = (int)((h >> 8) % 7) - 3;
+      if (cfl && (h >> 12) % 4 == 0) {
+        cfl_found_[0] = (int)((h >> 16) % 33) - 16;
+        cfl_found_[1] = (int)((h >> 22) % 33) - 16;
+        if (!(cfl_found_[0] | cfl_found_[1])) cfl_found_[1] = 3;
+        return IntraChoice{UV_CFL_PRED, 0};
+      }
       return m;
     }
     if (cfg.intra_modes == 0) return IntraChoice{DC_PRED, 0};
@@ -721,8 +1375,7 @@ struct TileEncoder {
     auto eval = [&](int mode, int angle) {
       uint32_t sad = 0;
       for (int p = p0; p <= p1; p++) {
-        intra_predict(mode, angle, n, n, have_left, have_above, edges[p].above + 16,
-                      edges[p].left + 16, pred, 64);
+        predict(mode, angle, n, have_left, have_above, edges[p].above + 16, edges[p].left + 16, pred, 64);
         const Plane& sp = src.p[p];
         if (satd) {
           const int h = N >= 8 ? 8 : 4;
@@ -762,10 +1415,44 @@ struct TileEncoder {
     };
     static const uint8_t nondir[] = {DC_PRED, PAETH_PRED, SMOOTH_PRED, SMOOTH_V_PRED, SMOOTH_H_PRED};
     for (int mode : nondir) eval(mode, 0);
+    // Chroma from luma: per plane the alpha that fits best, measured as the others.
+    float cfl_cost = 1e30f;
+    if (cfl) {
+      uint32_t sad = 0;
+      for (int p = 1; p <= 2; p++) {
+        predict(DC_PRED, 0, n, have_left, have_above, edges[p].above + 16, edges[p].left + 16, pred, 64);
+        const Plane& sp = src.p[p];
+        int64_t num = 0, den = 0;
+        for (int i = 0; i < N; i++) {
+          const uint8_t* srow = sp.row(y + i) + x;
+          for (int j = 0; j < N; j++) {
+            const int ac = cfl_ac_[i * N + j];
+            num += (int64_t)ac * (srow[j] - pred[i * 64 + j]);
+            den += (int64_t)ac * ac;
+          }
+        }
+        const int a = den ? av1c_clamp((int)std::lround(64.0 * (double)num / (double)den), -16, 16) : 0;
+        cfl_found_[p - 1] = a;
+        cfl_add(a, n, pred, 64);
+        const int h = N >= 8 ? 8 : 4;
+        for (int i = 0; i < N; i += h)
+          for (int j = 0; j < N; j += h) {
+            if (satd) {
+              sad += satd_block(sp.row(y + i) + x + j, sp.stride, pred + i * 64 + j, 64, h);
+            } else {
+              for (int v = 0; v < h; v++)
+                for (int u = 0; u < h; u++) sad += (uint32_t)av1c_abs(sp.row(y + i + v)[x + j + u] - pred[(i + v) * 64 + j + u]);
+            }
+          }
+      }
+      if (cfl_found_[0] | cfl_found_[1])
+        cfl_cost = sad + lambda_sad * (symbol_bits(mode_icdf, UV_CFL_PRED) + cfl_bits(cfl_found_));
+    }
+    auto result = [&]() { return cfl_cost < best_cost ? IntraChoice{UV_CFL_PRED, 0} : best; };
     if (cfg.intra_modes == 1) {
       eval(V_PRED, 0);
       eval(H_PRED, 0);
-      return best;
+      return result();
     }
     int best_dir = V_PRED;
     float best_dir_cost = 1e30f;
@@ -778,7 +1465,7 @@ struct TileEncoder {
     }
     for (int a = -MAX_ANGLE_DELTA; a <= MAX_ANGLE_DELTA; a++)
       if (a) eval(best_dir, a);
-    return best;
+    return result();
   }
 
   // ---- block ---------------------------------------------------------------
@@ -799,6 +1486,21 @@ struct TileEncoder {
     return e.cfg_.adst ? mode_to_txfm(ymode) : DCT_DCT;
   }
 
+  int key_ytx(int r, int c, int bl, const KeyChoice& ch) {
+    return ch.ytx1 ? ch.ytx1 - 1 : key_ytx(r, c, bl, ch.y.mode);
+  }
+  // The types a luma block is coded with on trial besides the one of its
+  // mode (intra_tx_search): those every set of intra types has.
+  int ytx_trials(int r, int c, int bl, int ymode, int* types) {
+    if (bl > 4 || !e.cfg_.intra_tx_search || !e.cfg_.adst || e.cfg_.fuzz_seed) return 0;
+    static const uint8_t all[4] = {DCT_DCT, ADST_ADST, ADST_DCT, DCT_ADST};
+    const int own = key_ytx(r, c, bl, ymode);
+    int n = 0;
+    for (int t : all)
+      if (t != own) types[n++] = t;
+    return n;
+  }
+
   // Codes a block of a key frame, with the given modes or those it finds.
   void encode_block(int r, int c, int bl, const KeyChoice* forced = nullptr) {
     const int x = c * 4, y = r * 4, n4 = 1 << (bl - 2);
@@ -807,14 +1509,19 @@ struct TileEncoder {
 
     const IntraChoice ym = forced ? forced->y : search_mode(false, r, c, bl, avail_l, avail_u, ymode_cdf);
     const int ymode = ym.mode;
-    const int ytx = key_ytx(r, c, bl, ymode);
+    const int ytx = forced ? key_ytx(r, c, bl, *forced) : key_ytx(r, c, bl, ymode);
     int eob[3];
     eob[0] = code_tb(0, r, c, bl, ym, ytx, avail_l, avail_u, levels[0]);
 
     const int cn = bl - 1;
     uint16_t* uv_cdf = bl <= 5 ? cdf.uv_mode_cfl_allowed[ymode] : cdf.uv_mode_cfl_not_allowed[ymode];
-    const IntraChoice uvm = forced ? forced->uv : search_mode(true, r, c, cn, avail_l, avail_u, uv_cdf);
+    const bool cfl = cfl_allowed(bl);
+    if (cfl && (!forced || forced->uv.mode == UV_CFL_PRED)) cfl_luma(r, c, cn);
+    const IntraChoice uvm = forced ? forced->uv
+                                   : search_mode(true, r, c, cn, avail_l, avail_u, uv_cdf, nullptr, 0, nullptr, nullptr, cfl);
     const int uvmode = uvm.mode;
+    if (uvmode == UV_CFL_PRED)
+      for (int k = 0; k < 2; k++) cfl_alpha_[k] = forced ? forced->cfl[k] : cfl_found_[k];
     // The chroma transform type is implied by the chroma mode (compute_tx_type).
     const int uvtx = cn >= 5 ? DCT_DCT : mode_to_txfm(uvmode);
     eob[1] = code_tb(1, r, c, cn, uvm, uvtx, avail_l, avail_u, levels[1]);
@@ -831,6 +1538,7 @@ struct TileEncoder {
     if (is_directional_mode(ymode))
       ec.symbol(ym.angle + MAX_ANGLE_DELTA, cdf.angle_delta[ymode - V_PRED], 7);
     ec.symbol(uvmode, uv_cdf, bl <= 5 ? 14 : 13);
+    if (uvmode == UV_CFL_PRED) write_cfl(cfl_alpha_);
     if (is_directional_mode(uvmode))
       ec.symbol(uvm.angle + MAX_ANGLE_DELTA, cdf.angle_delta[uvmode - V_PRED], 7);
 
@@ -945,33 +1653,49 @@ struct TileEncoder {
     IntraChoice cand[8];
     int nc = 0;
     out.y = search_mode(false, r, c, bl, avail_l, avail_u, ymode_cdf, cand, av1c_clamp(e.cfg_.key_rd, 1, 8), &nc);
-    if (nc > 1) {
+    out.ytx1 = 0;
+    int types[4];
+    const bool type_search = ytx_trials(r, c, bl, DC_PRED, types) > 0;
+    if (nc > 1 || type_search) {
       uint8_t* ctx[4] = {above_level[0].data() + c, above_dc[0].data() + c, left_level[0].data() + r,
                          left_dc[0].data() + r};
       uint8_t keep[4][16];
       for (int k = 0; k < 4; k++) memcpy(keep[k], ctx[k], n4);
       double best = 1e300;
-      for (int i = 0; i < nc; i++) {
+      auto trial = [&](IntraChoice m, int ytx, int ytx1) {
         const uint64_t b0 = ec.dry_bits();
-        ec.symbol(cand[i].mode, ymode_cdf, 13);
-        if (is_directional_mode(cand[i].mode))
-          ec.symbol(cand[i].angle + MAX_ANGLE_DELTA, cdf.angle_delta[cand[i].mode - V_PRED], 7);
-        const int ytx = key_ytx(r, c, bl, cand[i].mode);
-        const int eob = code_tb(0, r, c, bl, cand[i], ytx, avail_l, avail_u, levels[0]);
+        ec.symbol(m.mode, ymode_cdf, 13);
+        if (is_directional_mode(m.mode)) ec.symbol(m.angle + MAX_ANGLE_DELTA, cdf.angle_delta[m.mode - V_PRED], 7);
+        const int eob = code_tb(0, r, c, bl, m, ytx, avail_l, avail_u, levels[0]);
         if (eob) {
-          write_coeffs(0, x, y, bl, bl, ytx, cand[i].mode, false, levels[0], eob);
+          write_coeffs(0, x, y, bl, bl, ytx, m.mode, false, levels[0], eob);
           for (int k = 0; k < 4; k++) memcpy(ctx[k], keep[k], n4);
         }
         const double cost = (double)key_sse(0, r, c, bl) + key_lambda_ * (double)(ec.dry_bits() - b0);
         if (cost < best) {
           best = cost;
-          out.y = cand[i];
+          out.y = m;
+          out.ytx1 = ytx1;
         }
-      }
+      };
+      plain_quant_ = e.cfg_.intra_rdoq_trials == 0;
+      for (int i = 0; i < nc; i++) trial(cand[i], key_ytx(r, c, bl, cand[i].mode), 0);
+      // The other transform types, with the mode that won.
+      const IntraChoice won = out.y;
+      const int nt = ytx_trials(r, c, bl, won.mode, types);
+      for (int i = 0; i < nt; i++) trial(won, types[i], types[i] + 1);
+      plain_quant_ = false;
     }
     const int cn = bl - 1;
     uint16_t* uv_cdf = bl <= 5 ? cdf.uv_mode_cfl_allowed[out.y.mode] : cdf.uv_mode_cfl_not_allowed[out.y.mode];
-    out.uv = search_mode(true, r, c, cn, avail_l, avail_u, uv_cdf);
+    const bool cfl = cfl_allowed(bl);
+    if (cfl) {
+      // The luma block as it will be.
+      code_tb(0, r, c, bl, out.y, key_ytx(r, c, bl, out), avail_l, avail_u, levels[0]);
+      cfl_luma(r, c, cn);
+    }
+    out.uv = search_mode(true, r, c, cn, avail_l, avail_u, uv_cdf, nullptr, 0, nullptr, nullptr, cfl);
+    out.cfl[0] = cfl_found_[0], out.cfl[1] = cfl_found_[1];
     const uint64_t b0 = ec.dry_bits();
     encode_block(r, c, bl, &out);
     return (double)(key_sse(0, r, c, bl) + key_sse(1, r, c, cn) + key_sse(2, r, c, cn)) +
@@ -1045,17 +1769,22 @@ struct TileEncoder {
   // Codes the square at (r, c) as an intra block of an inter frame with the
   // given modes (intra_block_mode_info): predicts, transforms, quantizes and
   // reconstructs it as code_tb does for a key frame.
-  void encode_intra_cpu(int r, int c, int bl, const KeyChoice& ch) {
+  void encode_intra_cpu(int r, int c, int bl, const KeyChoice& ch, int luma_eob = -1) {
     InterData& d = *e.inter_;
     const int x = c * 4, y = r * 4, n4 = 1 << (bl - 2), cn = bl - 1;
     const bool avail_u = is_inside(r - 1, c), avail_l = is_inside(r, c - 1);
     const bool above_intra = avail_u && mi(e.mi_ref_, r - 1, c) <= INTRA_FRAME;
     const bool left_intra = avail_l && mi(e.mi_ref_, r, c - 1) <= INTRA_FRAME;
     const int ymode = ch.y.mode, uvmode = ch.uv.mode;
-    const int ytx = key_ytx(r, c, bl, ymode);
+    const int ytx = key_ytx(r, c, bl, ch);
     const int uvtx = cn >= 5 ? DCT_DCT : mode_to_txfm(uvmode);
     int eob[3];
-    eob[0] = code_tb(0, r, c, bl, ch.y, ytx, avail_l, avail_u, levels[0]);
+    // luma_eob: the luma block is coded already (ird_block), levels[0] and the reconstruction are its.
+    eob[0] = luma_eob >= 0 ? luma_eob : code_tb(0, r, c, bl, ch.y, ytx, avail_l, avail_u, levels[0]);
+    if (uvmode == UV_CFL_PRED) {
+      cfl_luma(r, c, cn);
+      cfl_alpha_[0] = ch.cfl[0], cfl_alpha_[1] = ch.cfl[1];
+    }
     eob[1] = code_tb(1, r, c, cn, ch.uv, uvtx, avail_l, avail_u, levels[1]);
     eob[2] = code_tb(2, r, c, cn, ch.uv, uvtx, avail_l, avail_u, levels[2]);
     const int skip = !(eob[0] | eob[1] | eob[2]);
@@ -1083,6 +1812,7 @@ struct TileEncoder {
       ec.symbol(ch.y.angle + MAX_ANGLE_DELTA, cdf.angle_delta[ymode - V_PRED], 7);
     ec.symbol(uvmode, bl <= 5 ? cdf.uv_mode_cfl_allowed[ymode] : cdf.uv_mode_cfl_not_allowed[ymode],
               bl <= 5 ? 14 : 13);
+    if (uvmode == UV_CFL_PRED) write_cfl(ch.cfl);
     if (is_directional_mode(uvmode))
       ec.symbol(ch.uv.angle + MAX_ANGLE_DELTA, cdf.angle_delta[uvmode - V_PRED], 7);
     {
@@ -1143,43 +1873,94 @@ struct TileEncoder {
 
   // rd_block for an inter frame: codes the square as the intra block that
   // costs least, counting, and returns the cost.
-  double ird_block(int r, int c, int bl, KeyChoice& out, uint64_t* bits) {
-    const int x = c * 4, y = r * 4, n4 = 1 << (bl - 2);
+  // `limit`: a cost the luma block alone must stay under for the rest to be
+  // worth doing; past it the block is left half coded and 1e300 comes back,
+  // with *luma the cost of the luma block.
+  double ird_block(int r, int c, int bl, KeyChoice& out, uint64_t* bits, double limit = 1e300,
+                   double* luma = nullptr) {
+    const int x = c * 4, y = r * 4, n4 = 1 << (bl - 2), N = 4 * n4;
     const bool avail_u = is_inside(r - 1, c), avail_l = is_inside(r, c - 1);
     uint16_t* ymode_cdf = cdf.y_mode[spec::Size_Group[block_size_from_log2(bl)]];
     IntraChoice cand[8];
+    float cand_cost[8];
     int nc = 0;
     out.y = search_mode(false, r, c, bl, avail_l, avail_u, ymode_cdf, cand,
-                        av1c_clamp(e.cfg_.intra_rd_modes, 1, 8), &nc);
-    if (nc > 1) {
+                        av1c_clamp(e.cfg_.intra_rd_modes, 1, 8), &nc, cand_cost);
+    // Only the modes that predict nearly as well as the best are tried.
+    while (nc > 1 && cand_cost[nc - 1] > e.cfg_.intra_rd_near * cand_cost[0]) nc--;
+    int luma_eob = -1;
+    double best = 1e300;
+    out.ytx1 = 0;
+    int types[4];
+    const bool type_search = ytx_trials(r, c, bl, DC_PRED, types) > 0;
+    if (nc > 1 || limit < 1e300 || type_search) {
       uint8_t* ctx[4] = {above_level[0].data() + c, above_dc[0].data() + c, left_level[0].data() + r,
                          left_dc[0].data() + r};
       uint8_t keep[4][16];
       for (int k = 0; k < 4; k++) memcpy(keep[k], ctx[k], n4);
-      double best = 1e300;
-      for (int i = 0; i < nc; i++) {
+      Plane& rec = e.recon_.p[0];
+      const int tw = N > 32 ? 32 : N;
+      // The block as the last trial left it is the best one so far.
+      bool in_place = false;
+      auto trial = [&](IntraChoice m, int ytx, int ytx1) {
+        if (in_place) {
+          // Kept for when this one is worse.
+          for (int v = 0; v < N; v++) memcpy(trial_rec_ + v * 64, rec.row(y + v) + x, N);
+          if (luma_eob) memcpy(trial_lv_, levels[0], sizeof(int32_t) * tw * tw);
+        }
         const uint64_t b0 = ec.dry_bits();
-        ec.symbol(cand[i].mode, ymode_cdf, 13);
-        if (is_directional_mode(cand[i].mode))
-          ec.symbol(cand[i].angle + MAX_ANGLE_DELTA, cdf.angle_delta[cand[i].mode - V_PRED], 7);
-        const int ytx = key_ytx(r, c, bl, cand[i].mode);
-        const int eob = code_tb(0, r, c, bl, cand[i], ytx, avail_l, avail_u, levels[0]);
+        ec.symbol(m.mode, ymode_cdf, 13);
+        if (is_directional_mode(m.mode)) ec.symbol(m.angle + MAX_ANGLE_DELTA, cdf.angle_delta[m.mode - V_PRED], 7);
+        const int eob = code_tb(0, r, c, bl, m, ytx, avail_l, avail_u, levels[0]);
         if (eob) {
-          write_coeffs(0, x, y, bl, bl, ytx, cand[i].mode, false, levels[0], eob);
+          write_coeffs(0, x, y, bl, bl, ytx, m.mode, false, levels[0], eob);
           for (int k = 0; k < 4; k++) memcpy(ctx[k], keep[k], n4);
         }
         const double cost = (double)key_sse(0, r, c, bl) + key_lambda_ * (double)(ec.dry_bits() - b0);
         if (cost < best) {
           best = cost;
-          out.y = cand[i];
+          out.y = m;
+          out.ytx1 = ytx1;
+          luma_eob = eob;
+          in_place = true;
+        } else if (in_place) {
+          in_place = false;
         }
+      };
+      auto settle = [&]() {
+        if (in_place || luma_eob < 0) return;
+        for (int v = 0; v < N; v++) memcpy(rec.row(y + v) + x, trial_rec_ + v * 64, N);
+        if (luma_eob) memcpy(levels[0], trial_lv_, sizeof(int32_t) * tw * tw);
+        in_place = true;
+      };
+      const bool plain = e.cfg_.intra_rdoq > 0 && e.cfg_.intra_rdoq_trials == 0;
+      plain_quant_ = plain;
+      for (int i = 0; i < nc; i++) trial(cand[i], key_ytx(r, c, bl, cand[i].mode), 0);
+      if (luma) *luma = best;
+      if (best >= limit) {
+        plain_quant_ = false;
+        return 1e300;
       }
+      // The other transform types, with the mode that won.
+      const IntraChoice won = out.y;
+      const int nt = ytx_trials(r, c, bl, won.mode, types);
+      for (int i = 0; i < nt; i++) trial(won, types[i], types[i] + 1);
+      plain_quant_ = false;
+      // The trials quantized the plain way: the block is coded again.
+      if (plain) luma_eob = -1;
+      else settle();
     }
     const int cn = bl - 1;
     uint16_t* uv_cdf = bl <= 5 ? cdf.uv_mode_cfl_allowed[out.y.mode] : cdf.uv_mode_cfl_not_allowed[out.y.mode];
-    out.uv = search_mode(true, r, c, cn, avail_l, avail_u, uv_cdf);
+    const bool cfl = cfl_allowed(bl);
+    if (cfl) {
+      if (luma_eob < 0) luma_eob = code_tb(0, r, c, bl, out.y, key_ytx(r, c, bl, out), avail_l, avail_u, levels[0]);
+      cfl_luma(r, c, cn);
+    }
+    out.uv = search_mode(true, r, c, cn, avail_l, avail_u, uv_cdf, nullptr, 0, nullptr, nullptr, cfl);
+    out.cfl[0] = cfl_found_[0], out.cfl[1] = cfl_found_[1];
     const uint64_t b0 = ec.dry_bits();
-    encode_intra_cpu(r, c, bl, out);
+    encode_intra_cpu(r, c, bl, out, luma_eob);
     *bits = ec.dry_bits() - b0;
     return (double)(key_sse(0, r, c, bl) + key_sse(1, r, c, cn) + key_sse(2, r, c, cn)) +
            key_lambda_ * (double)*bits;
@@ -1240,11 +2021,19 @@ struct TileEncoder {
       }
       KeyChoice ch{};
       uint64_t ibits = 0;
-      const double intra = none + ird_block(r, c, bl, ch, &ibits);
-      // Not where it has few bits for its size already.
-      if ((double)ibits < (double)cfg.intra_rd_split * 256.0 * (double)(n4 * n4 / 4)) smaller = false;
-      if (cfg.key_rd_prune && mi(e.mi_skip_, r, c)) smaller = false;
-      if (intra > (double)cfg.intra_rd_prune * inter_cost) smaller = false;
+      // The luma block alone tells when the intra block has lost: against
+      // the inter block, and by more than smaller blocks could make up.
+      double luma = 0;
+      const double intra =
+          none + ird_block(r, c, bl, ch, &ibits, kind == 0 ? (double)cfg.intra_rd_exit * inter_cost - none : 1e300, &luma);
+      if (intra >= 1e300) {
+        if (none + luma > (double)cfg.intra_rd_prune * inter_cost) smaller = false;
+      } else {
+        // Not where it has few bits for its size already.
+        if ((double)ibits < (double)cfg.intra_rd_split * 256.0 * (double)(n4 * n4 / 4)) smaller = false;
+        if (cfg.key_rd_prune && mi(e.mi_skip_, r, c)) smaller = false;
+        if (intra > (double)cfg.intra_rd_prune * inter_cost) smaller = false;
+      }
       if (intra < best) {
         best = intra;
         kind = 1;
@@ -2288,6 +3077,9 @@ static int q_for_step(double step) {
 
 Encoder::Encoder(const EncoderConfig& cfg) : cfg_(cfg), pool_(new ThreadPool) {
   cfg_.base_q_idx = av1c_clamp(cfg_.base_q_idx, 1, 255);
+#ifdef AV1C_AVX2
+  avx2_ = cfg_.simd && av1c_has_avx2();
+#endif
   cfg_.sb_q_res_log2 = av1c_clamp(cfg_.sb_q_res_log2, 0, 3);
   cfg_.min_block_log2 = av1c_clamp(cfg_.min_block_log2, 3, 6);
   cfg_.max_block_log2 = av1c_clamp(cfg_.max_block_log2, cfg_.min_block_log2, 6);
@@ -2953,8 +3745,12 @@ bool apply_preset(EncoderConfig& cfg, const char* name) {
   cfg.b_share_passes = max ? 2 : 0;
   cfg.b_pyramid = max;
   cfg.b_scene_max = max ? 1e9f : d.b_scene_max;
-  cfg.key_rd = max ? 3 : 0;
+  cfg.key_rd = max ? 8 : 0;
   cfg.intra_rd = max ? 3 : 0;
+  cfg.intra_rdoq = 1.0f;
+  cfg.intra_tx_search = max ? 1 : 0;
+  cfg.cfl = max;
+  cfg.inter_rdoq = max ? 1.0f : 0;
   cfg.sb_q = max;
   cfg.sb_q_analysis = max ? 1 : 0;
   cfg.lookahead = max ? 16 : 0;
@@ -2962,6 +3758,7 @@ bool apply_preset(EncoderConfig& cfg, const char* name) {
   cfg.order_hint = cfg.ref_mvs = max;
   cfg.restoration = max ? 1 : 0;
   cfg.tx_types = max ? 5 : 0;
+  cfg.inter_tx_rd = max ? 2 : 0;
   cfg.interp = max ? 4 : 0;
   cfg.interp_search = max ? 2 : 0;
   cfg.interp_bias = max ? 8.0f : d.interp_bias;
@@ -3864,62 +4661,91 @@ FrameStats Encoder::write_frame(const Frame& src, const Coded& c, bool delimiter
     tiles[0]->ec.set_probe(EntropyProbe::hook, &probe);
   }
   if (c.ird) {
-    // The decisions first: every row of superblocks of every tile.
-    struct Row {
+    // The decisions first: a superblock goes to a thread once the one to
+    // its left and the one above it and to its right are decided, so the
+    // result is that of deciding them in order, whatever the number of
+    // threads. (Deciding a superblock before those it predicts from, with
+    // what the pixel stage made of them, costs about 1% of the bitrate.)
+    struct Sb {
       TileEncoder* tile;
-      int r;
-      std::unique_ptr<TileEncoder> coder;
+      int tile_index, r, c, need;
     };
-    std::vector<Row> rows;
-    for (auto& t : tiles) {
+    std::vector<Sb> sbs;
+    std::vector<int> first(num_tiles + 1, 0);
+    const int lag = 1;  // superblocks to the right, of the row above
+    for (int ti = 0; ti < num_tiles; ti++) {
+      TileEncoder* t = tiles[ti].get();
       t->ird_stride = ((t->mi_col_end - t->mi_col_start) + 15) & ~15;
-      const size_t units = (size_t)t->ird_stride * (((t->mi_row_end - t->mi_row_start) + 15) & ~15);
+      t->ird_sbw = t->ird_stride >> 4;
+      const int sbh = ((t->mi_row_end - t->mi_row_start) + 15) >> 4;
+      const size_t units = (size_t)t->ird_stride * sbh * 16;
       t->ird_bl.assign(units, 0);
       t->ird_kind.assign(units, 0);
       t->ird_choice.assign(units, TileEncoder::KeyChoice{});
-      for (int r = t->mi_row_start; r < t->mi_row_end; r += 16) {
-        Row row{t.get(), r, nullptr};
-        row.coder.reset(new TileEncoder(*this, src, t->mi_row_start, t->mi_row_end, t->mi_col_start, t->mi_col_end));
-        row.coder->inter = true;
-        row.coder->ird = true;
-        row.coder->lr = t->lr;
-        rows.push_back(std::move(row));
-      }
+      t->ird_bottom.assign(t->ird_bottom_at(sbh, 0, 0), 0);
+      t->ird_side.assign((size_t)t->ird_sbw * sbh, TileEncoder::IrdSide{});
+      first[ti] = (int)sbs.size();
+      for (int row = 0; row < sbh; row++)
+        for (int col = 0; col < t->ird_sbw; col++)
+          sbs.push_back(Sb{t, ti, t->mi_row_start + row * 16, t->mi_col_start + col * 16, (col > 0) + (row > 0)});
     }
-    // A thread takes a row nobody is in and decides its next superblock,
-    // which is at least two behind the row above.
-    const int nrows = (int)rows.size();
-    std::vector<char> busy(nrows, 0);
+    first[num_tiles] = (int)sbs.size();
     std::mutex m;
     std::condition_variable cv;
-    int left = nrows;
-    for (Row& w : rows) w.coder->ird_decide_start();
-    auto can = [&](int i) {
-      const Row& w = rows[i];
-      const int c = w.coder->ird_done.load();
-      if (busy[i] || c >= w.tile->mi_col_end) return false;
-      if (w.r == w.tile->mi_row_start) return true;
-      return rows[i - 1].coder->ird_done.load() >= av1c_min(c + 32, w.tile->mi_col_end);
-    };
-    parallel_for(pool_.get(), av1c_min(nrows, av1c_max(cfg_.threads, 1)), cfg_.threads, [&](int) {
+    std::vector<int> ready;
+    std::vector<std::vector<std::unique_ptr<TileEncoder>>> idle(num_tiles);
+    int left = (int)sbs.size();
+    for (int i = (int)sbs.size() - 1; i >= 0; i--)
+      if (!sbs[i].need) ready.push_back(i);
+    parallel_for(pool_.get(), av1c_min((int)sbs.size(), av1c_max(cfg_.threads, 1)), cfg_.threads, [&](int) {
       std::unique_lock<std::mutex> lock(m);
       while (left > 0) {
-        int i = 0;
-        while (i < nrows && !can(i)) i++;
-        if (i == nrows) {
+        if (ready.empty()) {
           cv.wait(lock);
           continue;
         }
-        Row& w = rows[i];
-        busy[i] = 1;
+        const int i = ready.back();
+        ready.pop_back();
+        const Sb b = sbs[i];
+        std::unique_ptr<TileEncoder> coder;
+        if (!idle[b.tile_index].empty()) {
+          coder = std::move(idle[b.tile_index].back());
+          idle[b.tile_index].pop_back();
+        }
         lock.unlock();
-        w.coder->ird_decide_next(w.r, w.r > w.tile->mi_row_start ? rows[i - 1].coder.get() : nullptr, *w.tile);
+        if (!coder) {
+          coder.reset(new TileEncoder(*this, src, b.tile->mi_row_start, b.tile->mi_row_end, b.tile->mi_col_start,
+                                      b.tile->mi_col_end));
+          coder->inter = true;
+          coder->ird = true;
+          coder->lr = b.tile->lr;
+          coder->ird_decide_start();
+        }
+        coder->ird_decide_sb(b.r, b.c, *b.tile);
         lock.lock();
-        busy[i] = 0;
-        if (w.coder->ird_done.load() >= w.tile->mi_col_end) left--;
-        cv.notify_all();
+        idle[b.tile_index].push_back(std::move(coder));
+        left--;
+        // Those it was the last thing in the way of: the one to its right,
+        // and in the row below the one `lag` to its left (the last
+        // superblock of a row stands for those beyond it).
+        const int w = b.tile->ird_sbw, at = i - first[b.tile_index], row = at / w, col = at % w;
+        const int rows = (first[b.tile_index + 1] - first[b.tile_index]) / w;
+        int woke = 0;
+        auto done = [&](int rr, int cc) {
+          if (--sbs[first[b.tile_index] + rr * w + cc].need == 0) {
+            ready.push_back(first[b.tile_index] + rr * w + cc);
+            woke++;
+          }
+        };
+        if (col + 1 < w) done(row, col + 1);
+        if (row + 1 < rows) {
+          if (col - lag >= 0) done(row + 1, col - lag);
+          if (col == w - 1)
+            for (int cc = av1c_max(w - lag, 0); cc < w; cc++) done(row + 1, cc);
+        }
+        if (woke > 1 || left == 0) cv.notify_all();
+        else if (woke == 1 && !ready.empty()) cv.notify_one();
       }
-      cv.notify_all();
     });
     // What the rows left in the block info is not what the tiles have coded.
     stamp_++;

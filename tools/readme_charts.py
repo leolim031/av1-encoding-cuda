@@ -29,7 +29,7 @@ THEMES = {
 # The charts show the seconds one minute of 30 fps video takes (1800 frames).
 FPS = {
     "ours": ((240 + 243) / 2, 80),
-    "ours_max": ((6 + 4) / 2, 2),
+    "ours_max": ((9 + 5) / 2, 2.6),
     "nvenc": ((264 + 269) / 2, 67),
     "svt10": ((239 + 170) / 2, 29),
     "svt8": ((142 + 81) / 2, 23),
@@ -38,19 +38,19 @@ FPS = {
 
 # Size at the same VMAF (4 HD clips, 60 frames), x264 medium = 100. From the
 # BD-rates of av1cuda against each encoder in docs/comparison.md: the default
-# preset is -0.6% against x264 medium, so an encoder X is 99.4 / (1 + d_X).
+# preset is -2.1% against x264 medium, so an encoder X is 97.9 / (1 + d_X).
 # The native AV1 of RTX 40/50 is the estimate of that page: --preset max is
-# between 4% less and 5% more than it.
+# between 12% and 3% less than it.
 SIZE_ROWS = [  # key, kind, value or (low, high)
-    ("h264_nvenc", "nvenc", 99.4 / 0.922),
+    ("h264_nvenc", "nvenc", 97.9 / 0.907),
     ("x264", "cpu", 100.0),
-    ("ours", "ours", 99.4),
-    ("nvenc", "nvenc", 99.4 / 1.131),
-    ("x265", "cpu", 99.4 / 1.197),
-    ("svt10", "svt", 99.4 / 1.214),
-    ("ours_max", "ours", 100 * (1 - 0.262)),
-    ("svt8", "svt", 73.8 / 1.027),  # from the direct measurement against --preset max (+2.7%)
-    ("rtx40", "est", (73.8 / 1.05, 73.8 / 0.96)),
+    ("ours", "ours", 97.9),
+    ("nvenc", "nvenc", 97.9 / 1.113),
+    ("x265", "cpu", 97.9 / 1.178),
+    ("svt10", "svt", 97.9 / 1.196),
+    ("svt8", "svt", 67.9 / 0.941),  # from the direct measurement against --preset max (-5.9%)
+    ("rtx40", "est", (67.9 / 0.97, 67.9 / 0.88)),
+    ("ours_max", "ours", 100 * (1 - 0.321)),
 ]
 
 TEXT = {
@@ -81,7 +81,7 @@ TEXT = {
                    h264_nvenc="H.264 · 显卡硬件编码", rtx40="AV1 · 这台机器没有"),
     ),
 }
-# --preset max (4-6 fps) is left out: at minutes per minute of video it would flatten every other bar.
+# --preset max (5-9 fps) is left out: at minutes per minute of video it would flatten every other bar.
 TIME_ORDER = [("nvenc", "nvenc"), ("ours", "ours"), ("svt10", "svt"), ("svt8", "svt"), ("x265", "cpu")]
 
 # Frames per second from start to exit of the process, file reading and
@@ -108,12 +108,12 @@ SPEED = [
 # (kbit/s, PSNR-Y in dB), six quality points per encoder.
 RD = [
     ("crowd_run 1080p50", [5, 10, 20, 50, 100], [26, 30, 34, 38, 42], {
-        "ours": [(103184, 38.81), (62043, 36.64), (35426, 34.32), (19193, 31.81), (9696, 29.18), (4533, 26.61)],
+        "ours": [(103147, 38.81), (61903, 36.64), (35306, 34.33), (19090, 31.81), (9621, 29.18), (4486, 26.59)],
         "nvenc": [(145853, 40.86), (84526, 38.25), (47137, 35.80), (27317, 33.44), (16021, 31.22), (9230, 28.95)],
         "svt": [(107093, 37.83), (71904, 36.19), (43082, 34.25), (24044, 32.17), (12746, 30.04), (6322, 28.00)],
     }),
     ("pedestrian_area 1080p25", [1, 2, 5, 10], [32, 36, 40, 44], {
-        "ours": [(13497, 42.56), (7324, 41.67), (4264, 40.50), (2452, 38.88), (1388, 36.86), (788, 34.51)],
+        "ours": [(13380, 42.57), (7217, 41.67), (4231, 40.49), (2440, 38.87), (1381, 36.84), (782, 34.49)],
         "nvenc": [(17122, 43.67), (7545, 42.33), (4025, 41.07), (2407, 39.64), (1539, 38.11), (1013, 36.37)],
         "svt": [(8605, 41.72), (5066, 40.98), (3095, 39.94), (1911, 38.64), (1178, 37.10), (717, 35.46)],
     }),

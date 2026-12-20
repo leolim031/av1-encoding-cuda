@@ -114,7 +114,11 @@ def main():
     ap.add_argument("--gpu", action="store_true",
                     help="inter frames on the GPU, each one compared with the CPU reference")
     ap.add_argument("--extra", default="", help="options added to every encode, to test a tool everywhere")
+    ap.add_argument("--enc", default="", help="the encoder to test, in place of build/av1cuda/av1cuda.exe")
     args = ap.parse_args()
+    if args.enc:
+        global ENC
+        ENC = Path(args.enc).resolve()
     ALWAYS.extend(args.extra.split())
     if args.gpu:
         EXTRA.append("--gpu-check")
@@ -422,6 +426,56 @@ def main():
     cases.append(("cif", ["--intra-rd", 3, "--bitrate", 300], 12, "intra rd bitrate"))
     cases.append(("cut", ["--intra-rd", 3, "--q", 140, "--bframes", 3], 14, "intra rd scene change"))
     cases.append(("cif", ["--intra-rd", 3, "--intra-in-inter", 0], 6, "intra rd without gpu intra"))
+
+    # What the CPU does for the blocks it codes itself: levels by rate and
+    # distortion, luma transform types by trial, chroma from luma; and the
+    # levels of inter blocks chosen again.
+    rd = ["--intra-rdoq", 1, "--intra-tx-search", 1, "--cfl", 1]
+    for q in (40, 110, 190):
+        cases.append(("cif", ["--keyint", 1, "--key-rd", 4, "--q", q] + rd, 3, f"cpu tools key frames q{q}"))
+        cases.append(("bus", ["--intra-rd", 3, "--inter-rdoq", 1, "--bframes", 3, "--tx-types", 4, "--q", q] + rd, 10,
+                      f"cpu tools inter q{q}"))
+    cases.append(("cif", ["--keyint", 1, "--q", 90] + rd, 3, "cpu tools without key rd"))
+    for q in (30, 120, 220):
+        cases.append(("cif", ["--keyint", 2, "--intra-rdoq", 0, "--q", q], 4, f"key frames fixed rounding q{q}"))
+    cases.append(("bus", ["--preset", "max", "--intra-rdoq", 0, "--inter-rdoq", 0, "--q", 110], 10,
+                  "preset max fixed rounding"))
+    # Transform types and sizes of inter blocks chosen again on the CPU.
+    for n in (1, 2):
+        for q in (50, 130, 200):
+            cases.append(("bus", ["--intra-rd", 3, "--inter-rdoq", 1, "--inter-tx-rd", n, "--tx-types", 5,
+                                  "--bframes", 3, "--q", q], 10, f"inter tx rd {n} q{q}"))
+        cases.append(("cif", ["--intra-rd", 3, "--inter-rdoq", 1, "--inter-tx-rd", n, "--tx-type-fuzz", 77,
+                              "--q", 90], 8, f"inter tx rd {n} random types"))
+        cases.append(("cif", ["--intra-rd", 3, "--inter-rdoq", 1, "--inter-tx-rd", n, "--tx-types", 4,
+                              "--sb-q-fuzz", 40, "--q", 110], 8, f"inter tx rd {n} superblock quantizers"))
+    for name in ("odd351x287", "tiny72x40", "w8x8", "w130x66"):
+        cases.append((name, ["--intra-rd", 3, "--inter-rdoq", 1, "--inter-tx-rd", 2, "--tx-types", 5, "--q", 70], 6,
+                      f"inter tx rd {name}"))
+    cases.append(("bus", ["--intra-rd", 3, "--inter-rdoq", 1, "--inter-tx-rd", 2, "--tx-types", 5,
+                          "--min-block", 64, "--max-block", 64, "--q", 100], 6, "inter tx rd 64x64 blocks"))
+    cases.append(("bus", ["--intra-rd", 3, "--inter-rdoq", 1, "--inter-tx-rd", 2, "--tx-types", 5,
+                          "--tile-cols-log2", 1, "--tile-rows-log2", 1, "--threads", 4, "--q", 100], 8,
+                  "inter tx rd 2x2 tiles"))
+    for seed in (1, 2, 3, 4):
+        cases.append(("cif", ["--keyint", 1, "--cfl", 1, "--q", 20 + seed * 40, "--fuzz", seed], 3, f"cfl fuzz seed {seed}"))
+    for name in ("odd351x287", "tiny72x40", "w8x8", "w130x66"):
+        cases.append((name, ["--keyint", 3, "--key-rd", 3, "--intra-rd", 3, "--inter-rdoq", 1, "--q", 80] + rd, 6,
+                      f"cpu tools {name}"))
+        cases.append((name, ["--keyint", 1, "--cfl", 1, "--fuzz", 11], 3, f"cfl fuzz {name}"))
+    cases.append(("bus", ["--intra-rd", 3, "--inter-rdoq", 3, "--intra-rdoq", 3, "--q", 150], 8, "rdoq with heavy bits"))
+    cases.append(("bus", ["--intra-rd", 3, "--inter-rdoq", 1, "--tx-type-fuzz", 77, "--q", 100], 8,
+                  "inter rdoq random transform types"))
+    cases.append(("cif", ["--intra-rd", 3, "--inter-rdoq", 1, "--sb-q-fuzz", 40, "--q", 120] + rd, 8,
+                  "cpu tools superblock quantizers"))
+    cases.append(("bus", ["--intra-rd", 3, "--inter-rdoq", 1, "--tile-cols-log2", 1, "--tile-rows-log2", 1,
+                          "--threads", 4, "--q", 90] + rd, 8, "cpu tools 2x2 tiles"))
+    cases.append(("bus", ["--preset", "max", "--q", 110, "--simd", 0], 10, "preset max without simd"))
+    cases.append(("bus", ["--preset", "max", "--q", 110, "--intra-rdoq-trials", 0, "--intra-rd-near", 1.2,
+                          "--intra-rd-exit", 2], 10, "preset max trial limits"))
+    if not args.quick:
+        cases.append(("1080p", ["--preset", "max", "--q", 130, "--simd", 0], 5, "preset max 1080p without simd"))
+        cases.append(("crowd", ["--preset", "max", "--q", 60, "--keyint", 2], 4, "preset max crowd q60 keyint 2"))
     cases.append(("cif", ["--key-rd", 3, "--bitrate", 300, "--keyint", 5], 14, "key rd bitrate 300"))
     for name in ("odd351x287", "tiny72x40", "w8x8", "w130x66"):
         cases.append((name, ["--keyint", 2, "--key-rd", 3, "--q", 90, "--key-tile-cols-log2", -2,

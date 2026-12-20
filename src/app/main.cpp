@@ -84,6 +84,22 @@ static void usage() {
           "  --intra-rd-prune X, --intra-rd-split X, --intra-rd-min N   it tries no smaller intra\n"
           "                     blocks where one costs X times the inter block (2.0), has fewer\n"
           "                     than X bits per 8x8 (0), or is of size N: 8, 16, 32, 64 (8)\n"
+          "  --intra-rd-exit X, --intra-rd-near X   it gives an intra block up when its luma alone\n"
+          "                     costs X times the inter block (1.0); codes on trial only the\n"
+          "                     modes that predict within X times the best (default: all)\n"
+          "  --intra-rdoq X     blocks coded on the CPU (key frames, --intra-rd): levels chosen\n"
+          "                     by rate and distortion, bits weighing X times what they do in\n"
+          "                     the mode decision (default 1; 0: fixed rounding)\n"
+          "  --intra-rdoq-trials 0|1   the trials that choose modes quantize that way too (1)\n"
+          "  --inter-rdoq X     with --intra-rd: the levels of inter blocks are chosen again\n"
+          "                     the same way (default 0: off; the max preset uses 1)\n"
+          "  --inter-tx-rd N    with --inter-rdoq: 1: the luma transform types of inter blocks\n"
+          "                     (the two-dimensional ones) are chosen by quantizing each for\n"
+          "                     real, 2: and the transform sizes (default 0; max: 2)\n"
+          "  --intra-tx-search 0|1   those blocks, up to 16x16: the transform type of luma by\n"
+          "                     trial (default 0; max: 1)\n"
+          "  --cfl 0|1          those blocks, up to 32x32: chroma from luma prediction (default\n"
+          "                     0; max: 1)\n"
           "  --min-block N, --max-block N   block sizes: 8, 16, 32, 64 (default 8, 64)\n"
           "  --partition MODE   key frames: fixed | variance (default variance)\n"
           "  --intra-modes N    0: DC only, 1: non-directional + V/H, 2: all (default 2)\n"
@@ -166,6 +182,8 @@ static void usage() {
           "  --recon FILE       write the encoder's reconstruction as raw yuv420p\n"
           "  --gpu-check        --gpu, and compare every frame with the CPU\n"
           "  --fuzz SEED        random partitions and modes, for conformance tests\n"
+          "  --simd 0|1         AVX2 in the CPU paths when the CPU has it; the output is the\n"
+          "                     same either way (default 1)\n"
           "  --lr-fuzz SEED     random loop restoration types, unit sizes and parameters\n"
           "  --stats, --timing  per-frame statistics, time per stage\n"
           "  --trace FILE       symbol trace\n"
@@ -437,6 +455,13 @@ int main(int argc, char** argv) {
     else if (a == "--key-tile-rows-log2") cfg.key_tile_rows_log2 = atoi(next());
     else if (a == "--threads") cfg.threads = atoi(next());
     else if (a == "--fuzz") cfg.fuzz_seed = (uint32_t)strtoul(next(), nullptr, 10);
+    else if (a == "--simd") cfg.simd = atoi(next()) != 0;
+    else if (a == "--intra-rdoq") cfg.intra_rdoq = (float)atof(next());
+    else if (a == "--inter-tx-rd") cfg.inter_tx_rd = atoi(next());
+    else if (a == "--intra-rdoq-trials") cfg.intra_rdoq_trials = atoi(next());
+    else if (a == "--cfl") cfg.cfl = atoi(next()) != 0;
+    else if (a == "--intra-tx-search") cfg.intra_tx_search = atoi(next());
+    else if (a == "--inter-rdoq") cfg.inter_rdoq = (float)atof(next());
     else if (a == "--trace") trace_path = next();
     else if (a == "--stats") stats = true;
     else if (a == "--inter-round") cfg.inter_round = atoi(next());
@@ -519,6 +544,8 @@ int main(int argc, char** argv) {
     else if (a == "--intra-rd-modes") cfg.intra_rd_modes = atoi(next());
     else if (a == "--intra-rd-lambda") cfg.intra_rd_lambda = (float)atof(next());
     else if (a == "--intra-rd-prune") cfg.intra_rd_prune = (float)atof(next());
+    else if (a == "--intra-rd-near") cfg.intra_rd_near = (float)atof(next());
+    else if (a == "--intra-rd-exit") cfg.intra_rd_exit = (float)atof(next());
     else if (a == "--key-lambda") cfg.key_lambda = (float)atof(next());
     else if (a == "--key-rd-prune") cfg.key_rd_prune = atoi(next()) != 0;
     else if (a == "--key-satd") cfg.key_satd = atoi(next()) != 0;

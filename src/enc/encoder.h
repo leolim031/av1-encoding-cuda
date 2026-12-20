@@ -40,6 +40,7 @@ struct EncoderConfig {
   int key_tile_cols_log2 = -1, key_tile_rows_log2 = -1;
   int threads = 1;
   uint32_t fuzz_seed = 0;  // non-zero: random partitions and modes (conformance testing)
+  bool simd = true;        // the CPU paths use AVX2 where the CPU has it (same output either way)
   FILE* trace = nullptr;   // symbol trace of the first tile of each frame
   bool gpu = false;        // run the pixel stages of inter frames on the GPU
   bool gpu_check = false;  // also run them on the CPU and compare every frame
@@ -120,6 +121,14 @@ struct EncoderConfig {
   float key_lambda = 0.08f;  // weight of bits in that
   bool key_satd = true;      // rank the modes by transformed difference, not by SAD
   int key_round = 96;        // key frames: rounding between level 0 and 1, in 1/256
+  float intra_rdoq = 1.0f;   // blocks coded on the CPU (key frames, intra_rd): levels chosen by rate and
+                             // distortion, with this many times the weight of bits of the mode decision (0: off)
+  int intra_rdoq_trials = 1; // 0: the trials that choose modes and transform types quantize the plain way (faster)
+  int intra_tx_search = 0;   // those blocks, up to 16x16: the transform type of luma by trial, not by the mode
+  bool cfl = false;          // those blocks, up to 32x32: chroma may be predicted from luma
+  int inter_tx_rd = 0;       // 1: and their luma transform types (the two-dimensional ones) by the same
+                             // measure; 2: and their transform sizes
+  float inter_rdoq = 0;      // with intra_rd: the levels of inter blocks chosen again the same way (0: off)
   bool key_rd_prune = true;  // do not try to split a block that has no residual
   // Inter frames: the entropy coder decides, with the bits it really writes,
   // which squares become intra blocks, coded as those of key frames are
@@ -133,6 +142,8 @@ struct EncoderConfig {
   float intra_rd_prune = 2.0f;   // no smaller intra blocks where one costs this many times the inter block
   int intra_rd_min = 3;          // log2 of the smallest intra block it makes
   float intra_rd_split = 0;      // an intra block with fewer bits than this per 8x8 is not split
+  float intra_rd_near = 1e9f;    // luma modes are coded on trial while they predict within this of the best
+  float intra_rd_exit = 1.0f;    // an intra block whose luma alone costs this many times the inter block is given up
   bool b_pyramid = false;    // three or more B frames in a row: the middle one is coded
                              // first, from the frames around them, and the frames of each
                              // half refer to it, halved in the same way
@@ -275,6 +286,7 @@ class Encoder {
   std::vector<uint8_t> mi_filt_;    // per 4x4 unit: interpolation filter (InterpFilters)
   bool hp_ = false;                 // the frame being entropy-coded has 1/8-sample vectors
   std::vector<uint32_t> mi_stamp_;  // per 4x4 unit: stamp_ of the frame that wrote it
+  bool avx2_ = false;               // the CPU has AVX2 and may use it (EncoderConfig::simd)
   uint32_t stamp_ = 0;              // counts the frames written
   // reduced_tx_set of every frame: 0 when inter blocks have transform types.
   int reduced_tx_set() const { return cfg_.tx_types > 0 || cfg_.tx_type_fuzz ? 0 : 1; }

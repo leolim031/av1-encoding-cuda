@@ -13,6 +13,8 @@ struct TileCdfs {
   uint16_t intra_frame_y_mode[5][5][14];
   uint16_t uv_mode_cfl_not_allowed[13][14];
   uint16_t uv_mode_cfl_allowed[13][15];
+  uint16_t cfl_sign[9];
+  uint16_t cfl_alpha[6][17];
   uint16_t angle_delta[8][8];
   uint16_t partition_w8[4][5];
   uint16_t partition_w16[4][11];
@@ -90,6 +92,8 @@ struct TileCdfs {
     AV1C_COPY(intra_frame_y_mode, spec::Default_Intra_Frame_Y_Mode_Cdf);
     AV1C_COPY(uv_mode_cfl_not_allowed, spec::Default_Uv_Mode_Cfl_Not_Allowed_Cdf);
     AV1C_COPY(uv_mode_cfl_allowed, spec::Default_Uv_Mode_Cfl_Allowed_Cdf);
+    AV1C_COPY(cfl_sign, spec::Default_Cfl_Sign_Cdf);
+    AV1C_COPY(cfl_alpha, spec::Default_Cfl_Alpha_Cdf);
     AV1C_COPY(angle_delta, spec::Default_Angle_Delta_Cdf);
     AV1C_COPY(partition_w8, spec::Default_Partition_W8_Cdf);
     AV1C_COPY(partition_w16, spec::Default_Partition_W16_Cdf);
@@ -179,7 +183,7 @@ struct TileCdfs {
     AV1C_Z(coeff_base_eob); AV1C_Z(coeff_base); AV1C_Z(coeff_br);
     AV1C_Z(tx_8x8); AV1C_Z(tx_16x16); AV1C_Z(tx_32x32); AV1C_Z(tx_64x64);
     AV1C_Z(use_wiener); AV1C_Z(use_sgrproj); AV1C_Z(restoration_type);
-    AV1C_Z(inter_tx_type_set1); AV1C_Z(inter_tx_type_set2);
+    AV1C_Z(inter_tx_type_set1); AV1C_Z(inter_tx_type_set2); AV1C_Z(cfl_sign); AV1C_Z(cfl_alpha);
 #undef AV1C_Z
   }
 };

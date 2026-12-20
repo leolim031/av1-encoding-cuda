@@ -9,7 +9,7 @@
 <p align="center">
   <img alt="codec AV1" src="https://img.shields.io/badge/codec-AV1-2ea44f">
   <img alt="runs on any CUDA GPU" src="https://img.shields.io/badge/runs%20on-any%20CUDA%20GPU-76b900?logo=nvidia&logoColor=white">
-  <img alt="conformance 965/965" src="https://img.shields.io/badge/conformance-965%2F965-2ea44f">
+  <img alt="conformance 1023/1023" src="https://img.shields.io/badge/conformance-1023%2F1023-2ea44f">
   <img alt="1080p 267 to 295 fps" src="https://img.shields.io/badge/1080p-267%E2%80%93295%20fps-1f6feb">
   <img alt="4K 93 to 111 fps" src="https://img.shields.io/badge/4K-93%E2%80%93111%20fps-1f6feb">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-97ca00"></a>
@@ -20,7 +20,7 @@
 **No AV1 encoder on your graphics card, so AV1 has to run on the CPU? av1cuda lets any generation of NVIDIA card that runs CUDA encode AV1 on the GPU itself.**
 
 <p align="center">
-  <img src="docs/images/card.jpg" alt="Problem: the card has no AV1 encoder, so AV1 falls back to the CPU. Solution: av1cuda encodes AV1 on the GPU, on any NVIDIA generation that runs CUDA; one minute of 1080p in 7 seconds; 965 test streams decode pixel-exact" width="100%">
+  <img src="docs/images/card.jpg" alt="Problem: the card has no AV1 encoder, so AV1 falls back to the CPU. Solution: av1cuda encodes AV1 on the GPU, on any NVIDIA generation that runs CUDA; one minute of 1080p in 7 seconds; 1023 test streams decode pixel-exact" width="100%">
 </p>
 
 ## The problem it solves
@@ -56,8 +56,8 @@ SVT-AV1, libaom and rav1e, the usual AV1 encoders, are software encoders that **
 ## Speed and file size
 
 - **How fast** (measured on an RTX 3090 Ti): over 240 frames per second at 1080p (267–295 once it is running), so one minute of video takes about 7 seconds, about as fast as the card's own HEVC hardware encoder. At 4K it is about 2.7 times as fast as SVT-AV1 preset 10, which runs only on the CPU, though its files are larger.
-- **How small**: the default preset makes files about as large as H.264 (x264 medium). `--preset max` makes them about 26% smaller, about 15% smaller than those of the HEVC encoder x265 medium, at about one fortieth of the speed (about 6 minutes for one minute of 1080p, which is why the speed chart below leaves it out).
-- **Where it falls short**: at the same quality, files are larger than those of the AV1 hardware encoder of RTX 40/50 with the default preset (about 35–65% larger, estimated from public data); with `max` they are about level with it. With `max` they are 5% smaller than those of SVT-AV1 preset 8 on the CPU by PSNR and 3% larger by VMAF, at about a twentieth of its speed. The HEVC hardware encoder of the same card is as fast and makes somewhat smaller files, so av1cuda is for when the output has to be AV1. 8-bit only; tested only on Windows and an RTX 3090 Ti, and older or smaller cards will be slower.
+- **How small**: the default preset makes files about as large as H.264 (x264 medium). `--preset max` makes them about 32% smaller, about 22% smaller than those of the HEVC encoder x265 medium, at one thirtieth to one fiftieth of the speed (about 4 minutes for one minute of 1080p, which is why the speed chart below leaves it out).
+- **Where it falls short**: at the same quality, files are larger than those of the AV1 hardware encoder of RTX 40/50 with the default preset (about 35–65% larger, estimated from public data); with `max` they are estimated to be slightly smaller (3–12% by VMAF). With `max` they are 8% smaller than those of SVT-AV1 preset 8 on the CPU by PSNR and 6% smaller by VMAF, at about a sixteenth of its speed; against preset 6 they are still 4% larger by PSNR and 9% by VMAF. The HEVC hardware encoder of the same card is as fast and makes somewhat smaller files, so av1cuda is for when the output has to be AV1. 8-bit only; tested only on Windows and an RTX 3090 Ti, and older or smaller cards will be slower.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/time-en-dark.svg">
@@ -103,7 +103,7 @@ There is no installer yet: [build it from source](#building-from-source) first. 
 scripts\transcode.ps1 -In movie.mp4 -Out movie_av1.mkv -Bitrate 6000
 ```
 
-`-Bitrate 6000` asks for 6000 kbit per second on average; a larger number gives a better picture and a larger file. `-Q 120` asks for a constant quality instead. For smaller files at a much longer wait (`max` takes about 6 minutes per minute of 1080p), add `-EncoderArgs '--preset max'`. H.264 and HEVC sources are decoded on the graphics card.
+`-Bitrate 6000` asks for 6000 kbit per second on average; a larger number gives a better picture and a larger file. `-Q 120` asks for a constant quality instead. For smaller files at a much longer wait (`max` takes about 4 minutes per minute of 1080p), add `-EncoderArgs '--preset max'`. H.264 and HEVC sources are decoded on the graphics card.
 
 ## Progress
 
@@ -113,7 +113,9 @@ scripts\transcode.ps1 -In movie.mp4 -Out movie_av1.mkv -Bitrate 6000
 - [x] `max`, a preset that puts compression first
 - [x] More compression tools (temporal motion vector prediction, transform types, switchable interpolation filters, 1/8-sample vectors, loop restoration): `max` is level with SVT-AV1 preset 8 by PSNR
 - [x] Intra blocks of inter frames decided by their real bit cost: `max` passes SVT-AV1 preset 8 by PSNR and is within 3% by VMAF
-- [ ] Make those decisions fast (they run on the CPU and hold `max` at 4–6 frames per second), then catch up with preset 6
+- [x] Rate-distortion optimised quantisation on the CPU, transform types and sizes of inter blocks chosen by their real cost, chroma predicted from luma: `max` passes SVT-AV1 preset 8 by VMAF as well, and its decisions run about twice as fast (AVX2, parallel by superblock)
+- [ ] Motion compensation on the CPU side, so that inter blocks can be merged, split into rectangles and decided by their real cost: catch up with preset 6
+- [ ] Make `max` faster (its decisions run on the CPU and hold it at 5–9 frames per second)
 - [ ] 1080p at 400 frames per second (now 267–348; 388–396 with GPU-decoded input and `fastest`)
 - [ ] ffmpeg plugin, OBS
 - [ ] 10-bit and other chroma formats
@@ -128,7 +130,7 @@ scripts\transcode.ps1 -In movie.mp4 -Out movie_av1.mkv -Bitrate 6000
   <img src="docs/images/gpu-cpu.jpg" alt="The graphics card splits each frame into many small blocks and works on them at once; the CPU writes the results into an AV1 stream" width="100%">
 </p>
 
-Motion search, prediction, transforms, quantisation, reconstruction and the loop filters are ordinary CUDA kernels on the GPU. The CPU only does the entropy coding (writing the results into the bitstream), one thread per tile.
+Motion search, prediction, transforms, quantisation, reconstruction and the loop filters are ordinary CUDA kernels on the GPU. The CPU only does the entropy coding (writing the results into the bitstream), one thread per tile. `--preset max` is the exception: there the CPU also goes over each superblock again with the real bit costs at hand (quantising again, choosing transform types and sizes, deciding which blocks become intra), with AVX2 and in parallel by superblock, and that is where its time goes.
 
 ```mermaid
 flowchart TB
@@ -154,6 +156,7 @@ flowchart TB
 - **A one-frame pipeline.** While the GPU works on frame *n+1*, the CPU writes the bitstream of frame *n* and the results of frame *n* travel back on a second stream. The reference frame stays in GPU memory.
 - **B-frames are the same pixel stage with two references.** Each block takes the frame before, the frame after or the mean of both. The frame after is coded first and stays hidden until its turn.
 - **What depends on neighbours runs in waves.** An intra block needs the reconstruction above it and to its left, so candidates are tried in waves inside each superblock, and a block only becomes intra when that really costs less.
+- **Decisions by real cost go to the CPU, and must not change a bit.** In `max` the entropy coder knows what every symbol costs, so it revisits the superblocks as soon as their left and above-right neighbours are done; the result is the same as doing them one by one. The AVX2 transforms, quantiser and intra predictors give the same bits as the plain C++ ones, which `simd_check` verifies.
 - **Register-only inner loops.** Samples are read eight at a time as 64-bit words, and the sub-pel SAD kernels keep a whole filtered column in registers. That made the slowest kernels up to twice as fast.
 - **Nothing copied by hand.** The tables and transforms of the bitstream are generated from the AV1 specification at build time.
 
@@ -193,15 +196,15 @@ Extra bitrate av1cuda needs for the same PSNR (BD-rate, 60 frames per clip, lowe
 
 | Clip | against hevc_nvenc p5, no B-frames | against hevc_nvenc p5, 3 B-frames | against SVT-AV1 preset 10 |
 |---|---|---|---|
-| crowd_run 720p | +4.5% | +7.4% | **−17.3%** |
-| crowd_run 1080p50 | +5.0% | +5.7% | **−13.3%** |
-| bus CIF | +5.9% | +14.5% | **−11.0%** |
-| foreman CIF | +21.4% | +34.7% | +2.4% |
-| pedestrian_area 720p | +30.4% | +46.7% | +14.1% |
-| pedestrian_area 1080p25 | +30.9% | +33.9% | +16.9% |
-| mean | +16.3% | +23.8% | **−1.4%** |
+| crowd_run 720p | +4.1% | +7.0% | **−17.7%** |
+| crowd_run 1080p50 | +4.5% | +5.2% | **−13.7%** |
+| bus CIF | +5.5% | +14.0% | **−11.3%** |
+| foreman CIF | +20.4% | +33.4% | +1.6% |
+| pedestrian_area 720p | +29.8% | +46.1% | +13.7% |
+| pedestrian_area 1080p25 | +30.2% | +33.3% | +16.6% |
+| mean | +15.8% | +23.2% | **−1.8%** |
 
-`hevc_nvenc` stands in for the AV1 hardware encoder of newer cards, which this machine cannot run. The result depends on the content: on detailed, high-motion footage av1cuda needs 11–17% fewer bits than SVT-AV1 preset 10, on large smooth objects in fast motion 14–17% more. PSNR flatters it: measured with VMAF on the four HD clips, av1cuda needs 21% more bits than SVT-AV1 preset 10 and 13% more than `hevc_nvenc` with B-frames. [docs/comparison.md](docs/comparison.md) (in Chinese) has twelve reference encoders, longer clips and an estimate of the distance to the AV1 hardware encoder of RTX 40 and 50 cards.
+`hevc_nvenc` stands in for the AV1 hardware encoder of newer cards, which this machine cannot run. The result depends on the content: on detailed, high-motion footage av1cuda needs 11–18% fewer bits than SVT-AV1 preset 10, on large smooth objects in fast motion 14–17% more. PSNR flatters it: measured with VMAF on the four HD clips, av1cuda needs 20% more bits than SVT-AV1 preset 10 and 11% more than `hevc_nvenc` with B-frames. [docs/comparison.md](docs/comparison.md) (in Chinese) has twelve reference encoders, longer clips and an estimate of the distance to the AV1 hardware encoder of RTX 40 and 50 cards.
 
 ### Presets
 
@@ -209,13 +212,13 @@ Extra bitrate av1cuda needs for the same PSNR (BD-rate, 60 frames per clip, lowe
 
 | Preset | Tools on top of the one before | 1080p, steady state | against hevc_nvenc p5, no B-frames | against SVT-AV1 preset 10 |
 |---|---|---|---|---|
-| `fastest` | deblocking, rate-distortion quantisation | 322–348 fps | +37.1% | +17.8% |
-| `fast` | CDEF, a long-term second reference, B-frames | 292–313 fps | +17.9% | −0.1% |
-| `balanced` (default) | intra blocks in inter frames | 267–295 fps | +16.3% | −1.4% |
-| `quality` | more rounds of intra blocks | 226–290 fps | +13.9% | −3.5% |
-| `max` | motion decisions by cost, 3 B-frames in a pyramid, rate-distortion decisions in key frames, a quantiser per superblock, temporal motion vector prediction, transform types, switchable interpolation filters, loop restoration, intra blocks decided by their real bit cost | 4–6 fps | −15.3% | −28.9% |
+| `fastest` | deblocking, rate-distortion quantisation | 322–348 fps | +36.0% | +16.9% |
+| `fast` | CDEF, a long-term second reference, B-frames | 292–313 fps | +17.2% | −0.6% |
+| `balanced` (default) | intra blocks in inter frames | 267–295 fps | +15.8% | −1.8% |
+| `quality` | more rounds of intra blocks | 226–290 fps | +13.3% | −3.9% |
+| `max` | motion decisions by cost, 3 B-frames in a pyramid, rate-distortion decisions in key frames, a quantiser per superblock, temporal motion vector prediction, transform types, switchable interpolation filters, loop restoration, intra blocks decided by their real bit cost, inter blocks quantised again on the CPU with their transform types and sizes chosen by real cost, chroma from luma | 5–9 fps | −18.4% | −31.4% |
 
-The first four are ordered by speed. `max` puts compression first: 26% fewer bits than the default preset, 29% fewer than SVT-AV1 preset 10 (14% fewer by VMAF), 5% fewer than preset 8 (3% more by VMAF). Its time goes to deciding the intra blocks by trial coding on the CPU.
+The first four are ordered by speed. `max` puts compression first: 29% fewer bits than the default preset, 31% fewer than SVT-AV1 preset 10 (21% fewer by VMAF), 8% fewer than preset 8 (6% fewer by VMAF), 4% more than preset 6 (9% more by VMAF). Its time goes to decisions made by trial coding on the CPU.
 
 ## Building from source
 
@@ -267,8 +270,8 @@ Run `av1cuda` without arguments for the full list. Threads and tiles are chosen 
 
 ```powershell
 scripts\fetch_testdata.ps1                         # Xiph test clips, 2.7 GB
-.venv\Scripts\python.exe tests\conformance.py      # 948 cases on the CPU path
-.venv\Scripts\python.exe tests\conformance.py --gpu  # 965: GPU against CPU, GPU-decoded input, parallel segments
+.venv\Scripts\python.exe tests\conformance.py      # 1006 cases on the CPU path
+.venv\Scripts\python.exe tests\conformance.py --gpu  # 1023: GPU against CPU, GPU-decoded input, parallel segments
 python tests\bdsuite.py --refs hevc_nvenc_p,svt10  # BD-rate over six clips (needs numpy)
 ```
 
@@ -283,7 +286,7 @@ A conformance case passes when `libdav1d` and `libaom-av1`, both through ffmpeg,
 | `src/app/` | the `av1cuda` command line |
 | `scripts/` | build environment, transcode, benchmarks of other encoders, test data |
 | `tools/` | generators that turn the specification into tables and transforms, block-size model fitting, README charts |
-| `tests/` | conformance and BD-rate suites |
+| `tests/` | conformance and BD-rate suites, the self-check of the AVX2 code |
 | `third_party/av1-spec` | the AV1 specification sources (git submodule), read at build time |
 | `third_party/nv-codec-headers` | the two headers of the NVDEC interface, from FFmpeg's nv-codec-headers |
 
