@@ -29,11 +29,14 @@ struct TileCdfs {
   uint16_t comp_ref_type[5][3];
   uint16_t uni_comp_ref[3][3][3];
   uint16_t compound_mode[8][9];
+  uint16_t skip_mode[3][3];
   uint16_t new_mv[6][3];
   uint16_t zero_mv[2][3];
   uint16_t ref_mv[6][3];
   uint16_t drl_mode[3][3];
   uint16_t inter_tx_type_set3[4][3];
+  uint16_t inter_tx_type_set1[2][17];  // with reduced_tx_set 0
+  uint16_t inter_tx_type_set2[13];
   uint16_t txfm_split[21][3];
   uint16_t mv_joint[5];
   uint16_t mv_sign[2][3];
@@ -42,6 +45,10 @@ struct TileCdfs {
   uint16_t mv_class0_fr[2][2][5];
   uint16_t mv_fr[2][5];
   uint16_t mv_bit[2][10][3];
+  // Interpolation filters chosen by blocks; 1/8-sample motion vectors.
+  uint16_t interp_filter[16][4];
+  uint16_t mv_class0_hp[2][3];
+  uint16_t mv_hp[2][3];
 
   uint16_t txb_skip[5][13][3];
   uint16_t eob_pt_16[2][2][6];
@@ -63,6 +70,11 @@ struct TileCdfs {
   uint16_t tx_16x16[3][4];
   uint16_t tx_32x32[3][4];
   uint16_t tx_64x64[3][4];
+
+  // Loop restoration.
+  uint16_t use_wiener[3];
+  uint16_t use_sgrproj[3];
+  uint16_t restoration_type[4];
 
   // Index of the coefficient CDF set for a quantizer index (init_coeff_cdfs).
   static int coeff_q_ctx(int base_q_idx) {
@@ -92,11 +104,14 @@ struct TileCdfs {
     AV1C_COPY(comp_ref_type, spec::Default_Comp_Ref_Type_Cdf);
     AV1C_COPY(uni_comp_ref, spec::Default_Uni_Comp_Ref_Cdf);
     AV1C_COPY(compound_mode, spec::Default_Compound_Mode_Cdf);
+    AV1C_COPY(skip_mode, spec::Default_Skip_Mode_Cdf);
     AV1C_COPY(new_mv, spec::Default_New_Mv_Cdf);
     AV1C_COPY(zero_mv, spec::Default_Zero_Mv_Cdf);
     AV1C_COPY(ref_mv, spec::Default_Ref_Mv_Cdf);
     AV1C_COPY(drl_mode, spec::Default_Drl_Mode_Cdf);
     AV1C_COPY(inter_tx_type_set3, spec::Default_Inter_Tx_Type_Set3_Cdf);
+    AV1C_COPY(inter_tx_type_set1, spec::Default_Inter_Tx_Type_Set1_Cdf);
+    AV1C_COPY(inter_tx_type_set2, spec::Default_Inter_Tx_Type_Set2_Cdf);
     AV1C_COPY(txfm_split, spec::Default_Txfm_Split_Cdf);
     AV1C_COPY(mv_joint, spec::Default_Mv_Joint_Cdf);
     AV1C_COPY(mv_class, spec::Default_Mv_Class_Cdf);
@@ -106,7 +121,10 @@ struct TileCdfs {
       AV1C_COPY(mv_sign[comp], spec::Default_Mv_Sign_Cdf);
       AV1C_COPY(mv_class0_bit[comp], spec::Default_Mv_Class0_Bit_Cdf);
       AV1C_COPY(mv_bit[comp], spec::Default_Mv_Bit_Cdf);
+      AV1C_COPY(mv_class0_hp[comp], spec::Default_Mv_Class0_Hp_Cdf);
+      AV1C_COPY(mv_hp[comp], spec::Default_Mv_Hp_Cdf);
     }
+    AV1C_COPY(interp_filter, spec::Default_Interp_Filter_Cdf);
     const int q = coeff_q_ctx(base_q_idx);
     AV1C_COPY(txb_skip, spec::Default_Txb_Skip_Cdf[q]);
     AV1C_COPY(eob_pt_16, spec::Default_Eob_Pt_16_Cdf[q]);
@@ -125,6 +143,9 @@ struct TileCdfs {
     AV1C_COPY(tx_16x16, spec::Default_Tx_16x16_Cdf);
     AV1C_COPY(tx_32x32, spec::Default_Tx_32x32_Cdf);
     AV1C_COPY(tx_64x64, spec::Default_Tx_64x64_Cdf);
+    AV1C_COPY(use_wiener, spec::Default_Use_Wiener_Cdf);
+    AV1C_COPY(use_sgrproj, spec::Default_Use_Sgrproj_Cdf);
+    AV1C_COPY(restoration_type, spec::Default_Restoration_Type_Cdf);
 #undef AV1C_COPY
   }
 
@@ -148,14 +169,17 @@ struct TileCdfs {
     AV1C_Z(skip); AV1C_Z(delta_q); AV1C_Z(uv_mode_cfl_not_allowed); AV1C_Z(uv_mode_cfl_allowed); AV1C_Z(angle_delta);
     AV1C_Z(partition_w8); AV1C_Z(partition_w16); AV1C_Z(partition_w32); AV1C_Z(partition_w64);
     AV1C_Z(intra_tx_type_set1); AV1C_Z(intra_tx_type_set2); AV1C_Z(y_mode); AV1C_Z(is_inter);
-    AV1C_Z(comp_mode); AV1C_Z(comp_ref_type); AV1C_Z(uni_comp_ref); AV1C_Z(compound_mode);
+    AV1C_Z(comp_mode); AV1C_Z(comp_ref_type); AV1C_Z(uni_comp_ref); AV1C_Z(compound_mode); AV1C_Z(skip_mode);
     AV1C_Z(single_ref); AV1C_Z(new_mv); AV1C_Z(zero_mv); AV1C_Z(ref_mv); AV1C_Z(drl_mode);
     AV1C_Z(inter_tx_type_set3); AV1C_Z(txfm_split); AV1C_Z(mv_joint); AV1C_Z(mv_sign);
     AV1C_Z(mv_class); AV1C_Z(mv_class0_bit); AV1C_Z(mv_class0_fr); AV1C_Z(mv_fr); AV1C_Z(mv_bit);
+    AV1C_Z(interp_filter); AV1C_Z(mv_class0_hp); AV1C_Z(mv_hp);
     AV1C_Z(txb_skip); AV1C_Z(eob_pt_16); AV1C_Z(eob_pt_32); AV1C_Z(eob_pt_64); AV1C_Z(eob_pt_128);
     AV1C_Z(eob_pt_256); AV1C_Z(eob_pt_512); AV1C_Z(eob_pt_1024); AV1C_Z(eob_extra); AV1C_Z(dc_sign);
     AV1C_Z(coeff_base_eob); AV1C_Z(coeff_base); AV1C_Z(coeff_br);
     AV1C_Z(tx_8x8); AV1C_Z(tx_16x16); AV1C_Z(tx_32x32); AV1C_Z(tx_64x64);
+    AV1C_Z(use_wiener); AV1C_Z(use_sgrproj); AV1C_Z(restoration_type);
+    AV1C_Z(inter_tx_type_set1); AV1C_Z(inter_tx_type_set2);
 #undef AV1C_Z
   }
 };

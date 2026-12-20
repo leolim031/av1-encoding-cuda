@@ -18,7 +18,9 @@
 #include "../av1/inter_pred.h"
 #include "../av1/loopfilter.h"
 #include "../av1/quant.h"
+#include "../av1/restoration.h"
 #include "../av1/txfm.h"
+#include "av1c_spec_tables.h"
 #include "block_model.h"
 
 namespace av1c {
@@ -44,8 +46,14 @@ struct IkLevel {
 // Candidate vectors of one refinement or sharing step, and the values a unit
 // keeps for them in psad: with rd_decide entry IK_SADS + i is the SAD of
 // candidate i and entry i its cost.
-enum { IK_SADS = 9, IK_CANDS = 18 };
+enum { IK_SHARE_CANDS = 10 };  // most candidates of a sharing pass
+enum { IK_SADS = IK_SHARE_CANDS + 1, IK_CANDS = 2 * IK_SADS };
+enum { IK_MF_SOURCES = 3, IK_MF_NONE = -32768 };
 enum { IK_RD_MERGE = 1, IK_RD_SHARE = 2, IK_RD_REFINE = 4, IK_RD_COMP = 8 };
+// Interpolation filters: the values of interp_filter, which are also the
+// first rows of Subpel_Filters, and how a frame chooses them (filt_mode).
+enum { IK_EIGHTTAP = 0, IK_EIGHTTAP_SMOOTH = 1, IK_EIGHTTAP_SHARP = 2, IK_BILINEAR = 3, IK_SWITCHABLE = 4 };
+enum { IK_FILT_FRAME = -1, IK_FILT_EITHER = -2 };
 
 struct InterCtx {
   int width, height;  // visible luma size
@@ -177,6 +185,80 @@ struct InterCtx {
   int16_t* lv2mv[5];
   int comp_bias_q4;        // what that must gain over one reference, as a cost
   int16_t* mv2;            // per unit: row, col in 1/8 sample
+
+  // The motion field (use_ref_frame_mvs, section 7.9 of the specification):
+  // the vectors of frames coded before, carried along their motion to where
+  // they are in this frame. The decoder offers them to the blocks as
+  // predictors of their vectors, so the sharing passes offer them too.
+  int mf_on;               // the frame has one, and keeps its vectors for later frames
+  int mf_n;                // frames whose vectors are projected, in order: a later one
+                           // replaces what an earlier one left at a unit
+  const uint8_t* mf_src_ref[IK_MF_SOURCES];  // per unit of each: the reference name its
+                                             // kept vector points into, 0: none
+  const int16_t* mf_src_mv[IK_MF_SOURCES];   // and that vector
+  int mf_sign[IK_MF_SOURCES];                // dstSign
+  // By that reference name: whether such vectors are projected; clippedNumerator
+  // * Div_Mult[clippedDenominator] of the projection to the position, and of
+  // those to the vectors into reference 0 and reference 1.
+  uint32_t mf_ok[IK_MF_SOURCES];
+  int32_t mf_pos[IK_MF_SOURCES][8];
+  int32_t mf_dst[IK_MF_SOURCES][8][2];
+  uint32_t* mf_key;        // per unit: 0, or which vector lands there (ik_mf_project)
+  int16_t* mf;             // per unit: row and col of the projected vector into reference
+                           // 0, then into reference 1; row IK_MF_NONE: none
+  // What the frame keeps: per unit, the name and the vector. mf_save_name is
+  // the name of reference 0 and of reference 1 when it is shown before the
+  // frame, else 0: vectors into later frames are not kept.
+  uint8_t* mf_save_ref;
+  int16_t* mf_save_mv;
+  int mf_save_name[2];
+  // Loop restoration (lr_kernels.h). When lr_on is set the steps up to the
+  // deblocking filter leave the frame in rec, CDEF (cdef_on) writes cdef, and
+  // the restoration writes lr_dst, which is then the reconstruction.
+  int lr_on;
+  uint8_t* lr_dst[3];
+  int lr_log2[3];            // log2 of LoopRestorationSize
+  int lr_cols[3], lr_rows[3];  // units of each plane
+  int lr_types;              // what the search may use: 1 the Wiener filter, 2 the self-guided one
+  uint32_t lr_sgr_mask;      // the sets of the self-guided filter it tries
+  uint32_t lr_fuzz;          // testing: random units of the types lr_fuzz_type instead of a search
+  int lr_fuzz_type[3];       // FrameRestorationType of each plane when fuzzing
+  int64_t lr_lambda;         // 256 times the squared error a bit is worth
+  int lr_sym_q8[4][3];       // bits of the type of a unit in 1/256, by FrameRestorationType
+  int8_t lr_sgr[LR_SGR_SETS][4];  // Sgr_Params
+  int8_t lr_wmin[3], lr_wmax[3], lr_wk[3], lr_wmid[3];  // Wiener_Taps_Min, _Max, _K, _Mid
+  int8_t lr_xmin[2], lr_xmax[2], lr_xmid[2];            // Sgrproj_Xqd_Min, _Max, _Mid
+  LrUnit* lr_unit[3];        // per unit of each plane: the parameters, row by row
+  uint8_t* lr_ftype;         // 3: FrameRestorationType of each plane, which the search sets
+  int64_t* lr_part;          // LR_PART per element of each plane: what it adds to its unit
+  int64_t* lr_sum;           // LR_SUM per unit of each plane (lr_units_max a plane)
+  int lr_units_max;
+  // Transform types of inter blocks (txtype_kernels.h); all of it is only
+  // read when txt is set.
+  int tx_types;              // candidates of the decision by cost (ik_txt_level_mask)
+  uint32_t tx_type_fuzz;     // test: types of ik_txt_pick instead of the decision
+  uint16_t txt_mask[4];      // TxTypeTables::inter_mask
+  uint64_t txt_kinds;        // bits 4t..4t+3: tx_type_col and (above it) tx_type_row of type t
+  uint8_t txt_bits2[4][16];  // TxTypeTables::inter_bits2
+  uint8_t* txt;              // per unit: type of the luma transform block that starts there
+  int32_t* tcol[4];          // forward column pass of the chosen size, by column kind
+  int64_t* tcost;            // per sample row and unit column: cost of the row for each candidate
+  const uint16_t* iscan_mrow[5];  // by log2 of the transform side (2..4): inverse scans of
+  const uint16_t* iscan_mcol[5];  // TX_CLASS_VERT and TX_CLASS_HORIZ
+  // Interpolation filters (interp_kernels.h): IK_EIGHTTAP and the others.
+  int filt;          // the filter the motion decisions predict with
+  int filt_mode;     // 0 to 3: every block uses that filter, which is filt; IK_FILT_FRAME:
+                     // the frame takes one filter, chosen after the motion decisions;
+                     // IK_SWITCHABLE: every block chooses; IK_FILT_EITHER: the frame
+                     // chooses between those two
+  int filt_fuzz;     // testing: blocks take filters at random (with IK_SWITCHABLE)
+  int filt_bias;     // half bits a block is taken to pay for a filter of its own
+  uint8_t* ifilt;    // per unit: the filter of its block, and after the units the
+                     // interpolation_filter of the frame; null: every block uses filt
+  int64_t* fcost;    // per superblock: IK_FILT_SUMS sums of the frame's choice
+  // 1/8-sample motion vectors (allow_high_precision_mv).
+  int hp;
+  int hp_bias_q4;    // 16 times the bits the 1/8-sample refinement step must save
 };
 
 AV1C_HD uint32_t ik_hash(uint32_t h, uint32_t v) {
@@ -960,9 +1042,23 @@ AV1C_HD uint32_t ik_block_psad(const InterCtx& c, int ux, int uy, int i) {
 
 // ---- prediction ----------------------------------------------------------------
 
-// The first and the last tap of both filters the encoder uses (EIGHTTAP and
-// its 4-tap form) are zero for every phase, so the filter passes below only
-// use the six taps between them.
+// The first and the last tap of the filters are zero for every phase, except
+// those of EIGHTTAP_SHARP on blocks wider (higher) than 4 samples, so the
+// filter passes below only use the six taps between them, and have a path
+// of their own for that filter.
+
+// The row of Subpel_Filters that interpolation filter filt uses in a
+// direction in which the block is `small` (at most 4 samples).
+AV1C_HD int ik_fidx(int filt, int small) {
+  if (!small || filt == IK_BILINEAR) return filt;
+  return filt == IK_EIGHTTAP_SMOOTH ? 5 : 4;
+}
+// The eight taps of row fidx of Subpel_Filters at phase frac.
+AV1C_HD const int16_t* ik_subpel(int fidx, int frac) {
+  return spec::hd::Subpel_Filters() + (fidx * 16 + frac) * 8;
+}
+// The filter a block that covers unit u predicts with.
+AV1C_HD int ik_block_filt(const InterCtx& c, size_t u) { return c.ifilt ? c.ifilt[u] : c.filt; }
 
 // One row of the horizontal filter pass of the inter prediction: w (at most
 // 8) intermediate samples from the reference row `row`, starting at column
@@ -975,6 +1071,21 @@ AV1C_HD void ik_filter_row(const uint8_t* row, int last_x, int ix, int w, int fx
       for (int c = 0; c < w; c++) out[c] = (int16_t)(ik_at(r, c) << 4);
     } else {
       for (int c = 0; c < w; c++) out[c] = (int16_t)(row[av1c_clamp(ix + c, 0, last_x)] << 4);
+    }
+    return;
+  }
+  if (fh[0] | fh[7]) {  // all eight taps
+    int p8[15];
+    if (ix - 3 >= 0 && ix + w + 3 <= last_x) {
+      const IkRun r = ik_run(row + ix - 3, w + 7);
+      for (int q = 0; q < w + 7; q++) p8[q] = ik_at(r, q);
+    } else {
+      for (int q = 0; q < w + 7; q++) p8[q] = row[av1c_clamp(ix + q - 3, 0, last_x)];
+    }
+    for (int c = 0; c < w; c++) {
+      int s = 0;
+      for (int t = 0; t < 8; t++) s += fh[t] * p8[c + t];
+      out[c] = (int16_t)av1c_round2(s, 3);
     }
     return;
   }
@@ -998,17 +1109,20 @@ AV1C_HD void ik_filter_row(const uint8_t* row, int last_x, int ix, int w, int fx
 AV1C_HD int ik_filter_col(const int16_t* mid, int fy, const int16_t* fv) {
   if (fy == 0) return av1c_clamp((mid[3 * 8] + 8) >> 4, 0, 255);
   int s = 0;
+  if (fv[0] | fv[7]) {  // all eight taps
+    for (int t = 0; t < 8; t++) s += fv[t] * mid[t * 8];
+    return av1c_clamp(av1c_round2(s, 11), 0, 255);
+  }
   for (int t = 1; t < 7; t++) s += fv[t] * mid[t * 8];
   return av1c_clamp(av1c_round2(s, 11), 0, 255);
 }
 
 // Predicts a w x h piece (both at most 8) whose top left sample is at (x, y)
-// of the reference plane, exactly as inter_predict_block does for the block
-// the piece belongs to. four_tap says whether that block is at most 4 samples
-// wide and high. rows[r] receives row r, sample c in byte c; bytes from w on
-// are undefined.
+// of the reference plane, exactly as the decoder does for the block the piece
+// belongs to. fidx is the row of Subpel_Filters that block uses (ik_fidx).
+// rows[r] receives row r, sample c in byte c; bytes from w on are undefined.
 AV1C_HD void ik_predict_piece(const uint8_t* ref, int stride, int last_x, int last_y, int x, int y,
-                              int w, int h, int dx16, int dy16, int four_tap, uint64_t* rows) {
+                              int w, int h, int dx16, int dy16, int fidx, uint64_t* rows) {
   const int fx = dx16 & 15, fy = dy16 & 15;
   const int ix = x + (dx16 >> 4), iy = y + (dy16 >> 4);
   if (fx == 0 && fy == 0) {
@@ -1024,10 +1138,11 @@ AV1C_HD void ik_predict_piece(const uint8_t* ref, int stride, int last_x, int la
     }
     return;
   }
-  const int16_t* fh = subpel_filter(four_tap, fx);
-  const int16_t* fv = subpel_filter(four_tap, fy);
-  int16_t mid[15 * 8];  // rows 0 and h + 6 are those of the zero taps
-  for (int r = 1; r < h + 6; r++)
+  const int16_t* fh = ik_subpel(fidx, fx);
+  const int16_t* fv = ik_subpel(fidx, fy);
+  const int lv = (fv[0] | fv[7]) != 0;  // the vertical pass uses all eight taps
+  int16_t mid[15 * 8];  // rows 0 and h + 6 are those of the outer taps
+  for (int r = 1 - lv; r < h + 6 + lv; r++)
     ik_filter_row(ref + (size_t)av1c_clamp(iy + r - 3, 0, last_y) * stride, last_x, ix, w, fx, fh,
                   mid + r * 8);
   for (int r = 0; r < h; r++) {
@@ -1065,7 +1180,7 @@ AV1C_HD uint32_t ik_unit_sad(const InterCtx& c, const uint8_t* ref0, const uint6
   const int last_x = c.vis_w[0] - 1, last_y = c.vis_h[0] - 1, stride = c.stride[0];
   const int fx = (2 * mvc) & 15, fy = (2 * mvr) & 15;
   const int ix = ux * 8 + ((2 * mvc) >> 4), iy = uy * 8 + ((2 * mvr) >> 4);
-  if (ix - 2 >= 0 && ix + 10 <= last_x) {
+  if (ix - 2 >= 0 && ix + 10 <= last_x && (c.filt != IK_EIGHTTAP_SHARP || (fx | fy) == 0)) {
     uint32_t sad = 0;
     if ((fx | fy) == 0) {
       IK_UNROLL
@@ -1074,8 +1189,8 @@ AV1C_HD uint32_t ik_unit_sad(const InterCtx& c, const uint8_t* ref0, const uint6
                        ik_run(ref0 + (size_t)av1c_clamp(iy + r, 0, last_y) * stride + ix, 8).lo);
       return sad;
     }
-    const int16_t* fh = subpel_filter(0, fx);
-    const int16_t* fv = subpel_filter(0, fy);
+    const int16_t* fh = ik_subpel(c.filt, fx);
+    const int16_t* fv = ik_subpel(c.filt, fy);
     const int v1 = fv[1], v2 = fv[2], v3 = fv[3], v4 = fv[4], v5 = fv[5], v6 = fv[6];
     IkRun run[13];
     IK_UNROLL
@@ -1099,7 +1214,7 @@ AV1C_HD uint32_t ik_unit_sad(const InterCtx& c, const uint8_t* ref0, const uint6
   }
   uint64_t pred[8];
   ik_predict_piece(ref0, c.stride[0], c.vis_w[0] - 1, c.vis_h[0] - 1, ux * 8, uy * 8, 8, 8,
-                   2 * mvc, 2 * mvr, 0, pred);
+                   2 * mvc, 2 * mvr, c.filt, pred);
   uint32_t s = 0;
   for (int r = 0; r < 8; r++) s += ik_sad8(srow[r], pred[r]);
   return s;
@@ -1112,15 +1227,15 @@ AV1C_HD void ik_unit_pred(const InterCtx& c, const uint8_t* ref0, int ux, int uy
   const int last_x = c.vis_w[0] - 1, last_y = c.vis_h[0] - 1, stride = c.stride[0];
   const int fx = (2 * mvc) & 15, fy = (2 * mvr) & 15;
   const int ix = ux * 8 + ((2 * mvc) >> 4), iy = uy * 8 + ((2 * mvr) >> 4);
-  if (ix - 2 >= 0 && ix + 10 <= last_x) {
+  if (ix - 2 >= 0 && ix + 10 <= last_x && (c.filt != IK_EIGHTTAP_SHARP || (fx | fy) == 0)) {
     if ((fx | fy) == 0) {
       IK_UNROLL
       for (int r = 0; r < 8; r++)
         pred[r] = ik_run(ref0 + (size_t)av1c_clamp(iy + r, 0, last_y) * stride + ix, 8).lo;
       return;
     }
-    const int16_t* fh = subpel_filter(0, fx);
-    const int16_t* fv = subpel_filter(0, fy);
+    const int16_t* fh = ik_subpel(c.filt, fx);
+    const int16_t* fv = ik_subpel(c.filt, fy);
     const int v1 = fv[1], v2 = fv[2], v3 = fv[3], v4 = fv[4], v5 = fv[5], v6 = fv[6];
     IkRun run[13];
     IK_UNROLL
@@ -1144,7 +1259,7 @@ AV1C_HD void ik_unit_pred(const InterCtx& c, const uint8_t* ref0, int ux, int uy
     }
     return;
   }
-  ik_predict_piece(ref0, stride, last_x, last_y, ux * 8, uy * 8, 8, 8, 2 * mvc, 2 * mvr, 0, pred);
+  ik_predict_piece(ref0, stride, last_x, last_y, ux * 8, uy * 8, 8, 8, 2 * mvc, 2 * mvr, c.filt, pred);
 }
 
 // ---- cost of a prediction -----------------------------------------------------------
@@ -1209,13 +1324,14 @@ AV1C_HD uint32_t ik_whole_cost(const InterCtx& c, int ri, int ux, int uy, int mx
 // ik_predict_piece at the precision compound prediction keeps before it
 // takes the mean: 16 times the samples, not clipped. out has h rows of 8.
 AV1C_HD void ik_predict_piece16(const uint8_t* ref, int stride, int last_x, int last_y, int x, int y,
-                                int w, int h, int dx16, int dy16, int four_tap, int16_t* out) {
+                                int w, int h, int dx16, int dy16, int fidx, int16_t* out) {
   const int fx = dx16 & 15, fy = dy16 & 15;
   const int ix = x + (dx16 >> 4), iy = y + (dy16 >> 4);
-  const int16_t* fh = subpel_filter(four_tap, fx);
-  const int16_t* fv = subpel_filter(four_tap, fy);
+  const int16_t* fh = ik_subpel(fidx, fx);
+  const int16_t* fv = ik_subpel(fidx, fy);
+  const int lv = (fv[0] | fv[7]) != 0;  // the vertical pass uses all eight taps
   int16_t mid[15 * 8];  // row r is row iy + r - 3 of the reference
-  for (int r = fy ? 1 : 3; r < (fy ? h + 6 : h + 3); r++)
+  for (int r = fy ? 1 - lv : 3; r < (fy ? h + 6 + lv : h + 3); r++)
     ik_filter_row(ref + (size_t)av1c_clamp(iy + r - 3, 0, last_y) * stride, last_x, ix, w, fx, fh,
                   mid + r * 8);
   for (int r = 0; r < h; r++)
@@ -1225,7 +1341,7 @@ AV1C_HD void ik_predict_piece16(const uint8_t* ref, int stride, int last_x, int 
         continue;
       }
       int s = 0;
-      for (int t = 1; t < 7; t++) s += fv[t] * mid[(r + t) * 8 + col];
+      for (int t = 1 - lv; t < 7 + lv; t++) s += fv[t] * mid[(r + t) * 8 + col];
       out[r * 8 + col] = (int16_t)av1c_round2(s, 7);
     }
 }
@@ -1242,14 +1358,15 @@ AV1C_HD void ik_comp_mean(const int16_t* a, const int16_t* b, int w, int h, uint
 }
 
 // The compound prediction of a w x h piece at (x, y) of plane pl for the
-// vectors (in 1/16 sample of the plane) into reference 0 and reference 1.
+// vectors (in 1/16 sample of the plane) into reference 0 and reference 1,
+// with row fidx of Subpel_Filters.
 AV1C_HD void ik_predict_comp(const InterCtx& c, int pl, int x, int y, int w, int h, int dx0, int dy0,
-                             int dx1, int dy1, int four_tap, uint64_t* rows) {
+                             int dx1, int dy1, int fidx, uint64_t* rows) {
   int16_t a[64], b[64];
   ik_predict_piece16(c.ref[pl], c.stride[pl], c.vis_w[pl] - 1, c.vis_h[pl] - 1, x, y, w, h, dx0, dy0,
-                     four_tap, a);
+                     fidx, a);
   ik_predict_piece16(c.ref2[pl], c.stride[pl], c.vis_w[pl] - 1, c.vis_h[pl] - 1, x, y, w, h, dx1, dy1,
-                     four_tap, b);
+                     fidx, b);
   ik_comp_mean(a, b, w, h, rows);
 }
 
@@ -1318,7 +1435,7 @@ AV1C_HD void ik_comp_piece(const InterCtx& c, int ux, int uy) {
   ik_src8(c, ux, uy, srow);
   for (int i = 0; i < n; i++) {
     ik_predict_comp(c, 0, ux * 8, uy * 8, 8, 8, 2 * cand[i][1], 2 * cand[i][0], 2 * cand[i][3],
-                    2 * cand[i][2], 0, pred);
+                    2 * cand[i][2], c.filt, pred);
     const uint32_t s = ik_rows_sad(srow, pred);
     c.psad[u * IK_CANDS + i] = rd ? ik_unit_cost(c, q, srow, pred) : s;
     if (rd) c.psad[u * IK_CANDS + IK_SADS + i] = s;
@@ -1391,11 +1508,12 @@ AV1C_HD void ik_refine_piece(const InterCtx& c, int ux, int uy, int step) {
     return;
   }
   const int r0 = y + ((2 * (cr - step)) >> 4) - 3;  // first row of the lowest candidate
+  const int lt = c.filt == IK_EIGHTTAP_SHARP;  // the filter uses all eight taps
   for (int dxi = 0; dxi < 3; dxi++) {
     const int dx16 = 2 * (cc + (dxi - 1) * step), fx = dx16 & 15;
-    const int16_t* fh = subpel_filter(0, fx);
+    const int16_t* fh = ik_subpel(c.filt, fx);
     const int ix = x + (dx16 >> 4);
-    if (ix - 2 >= 0 && ix + 10 <= last_x) {
+    if (ix - 2 >= 0 && ix + 10 <= last_x && !lt) {
       // Rows r0 + 1 to r0 + 14 of the reference; a candidate uses 13 of them,
       // from the first or the second on.
       IkRun run[14];
@@ -1407,7 +1525,7 @@ AV1C_HD void ik_refine_piece(const InterCtx& c, int ux, int uy, int step) {
       IK_UNROLL
       for (int dyi = 0; dyi < 3; dyi++) {
         const int dy16 = 2 * (cr + (dyi - 1) * step);
-        const int16_t* fv = subpel_filter(0, dy16 & 15);
+        const int16_t* fv = ik_subpel(c.filt, dy16 & 15);
         off[dyi] = y + (dy16 >> 4) - 3 - r0;
         IK_UNROLL
         for (int t = 0; t < 6; t++) v[dyi][t] = fv[t + 1];
@@ -1436,14 +1554,14 @@ AV1C_HD void ik_refine_piece(const InterCtx& c, int ux, int uy, int step) {
       continue;
     }
     int16_t mid[16 * 8];
-    for (int r = 1; r < 15; r++)
+    for (int r = 1 - lt; r < 15 + lt; r++)
       ik_filter_row(ref0 + (size_t)av1c_clamp(r0 + r, 0, last_y) * stride, last_x,
                     x + (dx16 >> 4), 8, fx, fh, mid + r * 8);
     for (int dyi = 0; dyi < 3; dyi++) {
       const int i = dyi * 3 + dxi;
       if (i == 4 && step != 4) continue;
       const int dy16 = 2 * (cr + (dyi - 1) * step), fy = dy16 & 15;
-      const int16_t* fv = subpel_filter(0, fy);
+      const int16_t* fv = ik_subpel(c.filt, fy);
       const int16_t* m = mid + (y + (dy16 >> 4) - 3 - r0) * 8;
       uint32_t sad = 0;
       for (int r = 0; r < 8; r++) {
@@ -1464,10 +1582,14 @@ AV1C_HD void ik_refine_reduce(const InterCtx& c, int ux, int uy, int step) {
   const int cr = c.mv[u * 2], cc = c.mv[u * 2 + 1];
   const int rd = c.rd_decide & IK_RD_REFINE;
   uint32_t best = step == 4 || rd ? ik_block_psad(c, ux, uy, 4) : c.sad[u];
+  // The 1/8-sample step: a vector that takes it pays for the bits it adds.
+  const uint32_t pen = step != 1 ? 0
+                       : (uint32_t)(rd ? (ik_lam(ik_q(c, ux, uy), c.mode_bit) * c.hp_bias_q4) >> 4
+                                       : ((int64_t)c.lambda_q4 * c.hp_bias_q4) >> 8);
   int br = cr, bc = cc, bi = 4;
   for (int i = 0; i < 9; i++) {
     if (i == 4) continue;
-    const uint32_t s = ik_block_psad(c, ux, uy, i);
+    const uint32_t s = ik_block_psad(c, ux, uy, i) + pen;
     if (s < best) {
       best = s;
       bi = i;
@@ -1477,7 +1599,118 @@ AV1C_HD void ik_refine_reduce(const InterCtx& c, int ux, int uy, int step) {
   }
   c.mv[u * 2] = (int16_t)br;
   c.mv[u * 2 + 1] = (int16_t)bc;
-  c.sad[u] = rd ? ik_block_psad(c, ux, uy, IK_SADS + bi) : best;
+  c.sad[u] = rd ? ik_block_psad(c, ux, uy, IK_SADS + bi) : best - (bi == 4 ? 0 : pen);
+}
+
+// ---- the motion field ---------------------------------------------------------------
+
+// Raises *p to v when v is more. The one place where elements of a step write
+// the same data: the largest value wins, in whatever order they run.
+AV1C_HD void ik_raise(uint32_t* p, uint32_t v) {
+#if defined(__CUDA_ARCH__)
+  atomicMax(p, v);
+#elif defined(_MSC_VER)
+  for (long old = (long)*p; (uint32_t)old < v;) {
+    const long seen = _InterlockedCompareExchange((volatile long*)p, (long)v, old);
+    if (seen == old) break;
+    old = seen;
+  }
+#else
+  for (uint32_t old = *p; old < v;) {
+    const uint32_t seen = __sync_val_compare_and_swap(p, old, v);
+    if (seen == old) break;
+    old = seen;
+  }
+#endif
+}
+
+// get_mv_projection with mult = clippedNumerator * Div_Mult[clippedDenominator].
+AV1C_HD int ik_mf_scale(int v, int mult) {
+  const int64_t p = (int64_t)v * mult;
+  const int s = (int)(p >= 0 ? (p + (1 << 13)) >> 14 : -((-p + (1 << 13)) >> 14));
+  return av1c_clamp(s, -(1 << 14) + 1, (1 << 14) - 1);
+}
+
+// The project function of the get block position process: false when the
+// position is outside the frame or too far away.
+AV1C_HD bool ik_mf_shift(int* v8, int delta, int sign, int max8, int max_off8) {
+  const int base8 = (*v8 >> 3) << 3;
+  const int offset8 = delta >= 0 ? delta >> 6 : -((-delta) >> 6);
+  *v8 += sign * offset8;
+  return !(*v8 < 0 || *v8 >= max8 || *v8 < base8 - max_off8 || *v8 >= base8 + 8 + max_off8);
+}
+
+// Projection process, for the vector unit (ux, uy) of source s kept: marks
+// the unit of this frame it lands in. Of the vectors that land in a unit the
+// specification keeps the one written last: that of the latest source, and of
+// one source that of the unit furthest down, then furthest right.
+AV1C_HD void ik_mf_project(const InterCtx& c, int s, int ux, int uy) {
+  const size_t u = (size_t)uy * c.w8 + ux;
+  const int name = c.mf_src_ref[s][u];
+  if (!name || !(c.mf_ok[s] >> name & 1)) return;
+  int y = uy, x = ux;
+  const bool oky = ik_mf_shift(&y, ik_mf_scale(c.mf_src_mv[s][u * 2], c.mf_pos[s][name]), c.mf_sign[s], c.h8, 0);
+  const bool okx = ik_mf_shift(&x, ik_mf_scale(c.mf_src_mv[s][u * 2 + 1], c.mf_pos[s][name]), c.mf_sign[s], c.w8, 8);
+  if (!oky || !okx) return;
+  ik_raise(&c.mf_key[(size_t)y * c.w8 + x], (uint32_t)(s + 1) << 28 | (uint32_t)(u + 1));
+}
+
+// The vectors of the motion field at unit (ux, uy), from the mark it has.
+AV1C_HD void ik_mf_resolve(const InterCtx& c, int ux, int uy) {
+  const size_t u = (size_t)uy * c.w8 + ux;
+  const uint32_t key = c.mf_key[u];
+  int16_t* out = c.mf + u * 4;
+  if (!key) {
+    out[0] = out[1] = out[2] = out[3] = (int16_t)IK_MF_NONE;
+    return;
+  }
+  const int s = (int)(key >> 28) - 1;
+  const size_t q = (size_t)(key & 0x0FFFFFFFu) - 1;
+  const int name = c.mf_src_ref[s][q];
+  for (int d = 0; d < 2; d++) {
+    out[d * 2] = (int16_t)ik_mf_scale(c.mf_src_mv[s][q * 2], c.mf_dst[s][name][d]);
+    out[d * 2 + 1] = (int16_t)ik_mf_scale(c.mf_src_mv[s][q * 2 + 1], c.mf_dst[s][name][d]);
+  }
+}
+
+// Motion field motion vector storage process for unit (ux, uy): the vector
+// of its block into a frame shown before this one, that into reference 1
+// first, when no component is beyond REFMVS_LIMIT.
+AV1C_HD void ik_mf_save(const InterCtx& c, int ux, int uy) {
+  const size_t u = (size_t)uy * c.w8 + ux;
+  const int mask = (1 << (c.blk[u] - 3)) - 1;
+  const size_t o = (size_t)(uy & ~mask) * c.w8 + (ux & ~mask);
+  int name = 0, r = 0, col = 0;
+  if (!c.imode[o]) {
+    const int ri = c.refs > 1 ? c.refi[o] : 0;
+    const bool pair = c.comp && ri == 2;
+    for (int list = 0; list < (pair ? 2 : 1); list++) {
+      const int idx = pair ? list : (ri == 1 ? 1 : 0);
+      const int16_t* v = (list ? c.mv2 : c.mv) + o * 2;
+      if (c.mf_save_name[idx] && av1c_abs(v[0]) <= 4095 && av1c_abs(v[1]) <= 4095) {
+        name = c.mf_save_name[idx];
+        r = v[0];
+        col = v[1];
+      }
+    }
+  }
+  c.mf_save_ref[u] = (uint8_t)name;
+  c.mf_save_mv[u * 2] = (int16_t)r;
+  c.mf_save_mv[u * 2 + 1] = (int16_t)col;
+}
+
+// What the motion field has at unit (ux, uy) for a block there, as the
+// decoder puts it on its list (lower precision process): row and col into
+// reference 0, then into reference 1. False when it has nothing, or a vector
+// longer than the search reaches.
+AV1C_HD bool ik_mf_get(const InterCtx& c, int ux, int uy, int t[4]) {
+  const int16_t* f = c.mf + ((size_t)uy * c.w8 + ux) * 4;
+  if (f[0] == IK_MF_NONE) return false;
+  for (int i = 0; i < 4; i++) {
+    t[i] = (f[i] & 1) ? f[i] + (f[i] > 0 ? -1 : 1) : f[i];
+    if (av1c_abs(t[i]) > 8000) return false;  // IK_REF2_RANGE
+  }
+  return true;
 }
 
 // ---- vector sharing ----------------------------------------------------------------
@@ -1528,15 +1761,27 @@ AV1C_HD bool ik_share_same(const int* a, const int* b) {
 }
 
 AV1C_HD int ik_share_cands(const InterCtx& c, const int16_t* field, const uint8_t* fref,
-                           const int16_t* field2, int ux, int uy, int cand[7][5]) {
+                           const int16_t* field2, int ux, int uy, int cand[IK_SHARE_CANDS][5]) {
   const int n = 1 << (c.blk[(size_t)uy * c.w8 + ux] - 3);
   int nc = 0;
-  for (int i = 0; i < 7; i++) {
+  // With a motion field three more: what it has at the first unit of the
+  // block, as a vector into each reference and as the pair of a compound block.
+  for (int i = 0; i < (c.mf_on ? 10 : 7); i++) {
     int v[5] = {0, 0, 0, 0, 0};
     if (i < 6) {
       size_t q;
       if (!ik_share_unit(c, ux, uy, n, i, &q)) continue;
       ik_share_get(c, field, fref, field2, q, v);
+    } else if (i > 6) {
+      const int ri = i - 7;  // 0, 1, or 2: the pair
+      if (ri > 0 && c.refs < 2) continue;
+      if (ri == 2 && !field2) continue;
+      int t[4];
+      if (!ik_mf_get(c, ux, uy, t)) continue;
+      v[0] = t[ri == 1 ? 2 : 0];
+      v[1] = t[ri == 1 ? 3 : 1];
+      v[2] = ri;
+      if (ri == 2) v[3] = t[2], v[4] = t[3];
     }
     bool seen = false;
     for (int j = 0; j < nc; j++) seen |= ik_share_same(cand[j], v);
@@ -1547,7 +1792,8 @@ AV1C_HD int ik_share_cands(const InterCtx& c, const int16_t* field, const uint8_
   return nc;
 }
 
-AV1C_HD int ik_share_cands(const InterCtx& c, int pass, bool comp, int ux, int uy, int cand[7][5]) {
+AV1C_HD int ik_share_cands(const InterCtx& c, int pass, bool comp, int ux, int uy,
+                           int cand[IK_SHARE_CANDS][5]) {
   return ik_share_cands(c, c.field[pass % 3], c.fref[pass % 3], comp ? c.field2[pass % 3] : nullptr,
                         ux, uy, cand);
 }
@@ -1573,12 +1819,12 @@ AV1C_HD bool ik_share_settled(const InterCtx& c, int pass, bool first, bool comp
 
 // What unit (ux, uy) costs with the candidates of its block: SADs, or with
 // IK_RD_SHARE costs in entry i and SADs in entry IK_SADS + i, with the block
-// as it is in entry 7 (there are at most seven candidates).
+// as it is in entry IK_SHARE_CANDS.
 AV1C_HD void ik_share_piece(const InterCtx& c, int ux, int uy, int pass, bool first, bool comp) {
   const size_t u = (size_t)uy * c.w8 + ux, o = ik_origin(c, ux, uy);
   const int ox = (int)(o % c.w8), oy = (int)(o / c.w8);
   if (ik_share_settled(c, pass, first, comp, ox, oy)) return;
-  int cand[7][5], own[5];
+  int cand[IK_SHARE_CANDS][5], own[5];
   const int nc = ik_share_cands(c, pass, comp, ox, oy, cand);
   ik_share_get(c, pass, comp, o, own);
   const int rd = c.rd_decide & IK_RD_SHARE;
@@ -1589,14 +1835,14 @@ AV1C_HD void ik_share_piece(const InterCtx& c, int ux, int uy, int pass, bool fi
     if (is_own && !rd) break;  // c.sad has the SAD of the block as it is
     const int* v = is_own ? own : cand[i];
     if (!is_own && ik_share_same(v, own)) continue;
-    const int slot = is_own ? 7 : i;
+    const int slot = is_own ? IK_SHARE_CANDS : i;
     if (!rd && v[2] != 2) {
       c.psad[u * IK_CANDS + slot] = ik_unit_sad(c, v[2] ? c.ref2[0] : c.ref[0], srow, ux, uy, v[0], v[1]);
       continue;
     }
     uint64_t pred[8];
     if (v[2] == 2)
-      ik_predict_comp(c, 0, ux * 8, uy * 8, 8, 8, 2 * v[1], 2 * v[0], 2 * v[4], 2 * v[3], 0, pred);
+      ik_predict_comp(c, 0, ux * 8, uy * 8, 8, 8, 2 * v[1], 2 * v[0], 2 * v[4], 2 * v[3], c.filt, pred);
     else
       ik_unit_pred(c, v[2] ? c.ref2[0] : c.ref[0], ux, uy, v[0], v[1], pred);
     const uint32_t s = ik_rows_sad(srow, pred);
@@ -1608,7 +1854,7 @@ AV1C_HD void ik_share_piece(const InterCtx& c, int ux, int uy, int pass, bool fi
 // Bits of the vector (r, col) given the best predictor for it among the
 // candidates: a vector into reference ri, that of a compound block into it,
 // or zero.
-AV1C_HD int ik_share_rate(const int cand[7][5], int nc, int ri, int r, int col) {
+AV1C_HD int ik_share_rate(const int cand[IK_SHARE_CANDS][5], int nc, int ri, int r, int col) {
   int rate = 1 << 20;
   for (int i = 0; i < nc; i++) {
     const int* v = cand[i];
@@ -1624,7 +1870,7 @@ AV1C_HD int ik_share_rate(const int cand[7][5], int nc, int ri, int r, int col) 
 AV1C_HD void ik_share_reduce(const InterCtx& c, int ux, int uy, int pass, bool first, bool comp) {
   if (!ik_is_origin(c, ux, uy) || ik_share_settled(c, pass, first, comp, ux, uy)) return;
   const size_t u = (size_t)uy * c.w8 + ux;
-  int cand[7][5], own[5];
+  int cand[IK_SHARE_CANDS][5], own[5];
   const int nc = ik_share_cands(c, pass, comp, ux, uy, cand);
   ik_share_get(c, pass, comp, u, own);
   // Bits of the block's own vectors.
@@ -1633,10 +1879,10 @@ AV1C_HD void ik_share_reduce(const InterCtx& c, int ux, int uy, int pass, bool f
                                : ik_share_rate(cand, nc, own[2], own[0], own[1]);
   const int rd = c.rd_decide & IK_RD_SHARE;
   const int64_t bit = ik_lam(ik_q(c, ux, uy), c.mode_bit);
-  int64_t best = rd ? (int64_t)ik_block_psad(c, ux, uy, 7) + bit * rate
+  int64_t best = rd ? (int64_t)ik_block_psad(c, ux, uy, IK_SHARE_CANDS) + bit * rate
                     : (int64_t)(c.sad[u] << 4) + c.lambda_q4 * rate;
   const int* b = own;
-  uint32_t bsad = rd ? ik_block_psad(c, ux, uy, IK_SADS + 7) : c.sad[u];
+  uint32_t bsad = rd ? ik_block_psad(c, ux, uy, IK_SADS + IK_SHARE_CANDS) : c.sad[u];
   for (int i = 0; i < nc; i++) {
     if (ik_share_same(cand[i], own)) continue;
     const uint32_t s = ik_block_psad(c, ux, uy, i);
@@ -1670,20 +1916,21 @@ AV1C_HD void ik_predict_unit(const InterCtx& c, int ux, int uy) {
   const int mvr = c.mv[q * 2], mvc = c.mv[q * 2 + 1];
   const bool comp = c.comp && c.refi[q] == 2;
   const int pr = comp ? c.mv2[q * 2] : 0, pc = comp ? c.mv2[q * 2 + 1] : 0;
+  const int filt = ik_block_filt(c, q);
   uint64_t rows[8];
   if (comp)
-    ik_predict_comp(c, 0, ux * 8, uy * 8, 8, 8, 2 * mvc, 2 * mvr, 2 * pc, 2 * pr, 0, rows);
+    ik_predict_comp(c, 0, ux * 8, uy * 8, 8, 8, 2 * mvc, 2 * mvr, 2 * pc, 2 * pr, filt, rows);
   else
     ik_predict_piece(ik_ref_plane(c, q, 0), c.stride[0], c.vis_w[0] - 1, c.vis_h[0] - 1, ux * 8,
-                     uy * 8, 8, 8, 2 * mvc, 2 * mvr, 0, rows);
+                     uy * 8, 8, 8, 2 * mvc, 2 * mvr, filt, rows);
   for (int r = 0; r < 8; r++)
     ik_put(c.rec[0] + (size_t)(uy * 8 + r) * c.stride[0] + ux * 8, rows[r], 8);
   for (int pl = 1; pl < 3; pl++) {
     if (comp)
-      ik_predict_comp(c, pl, ux * 4, uy * 4, 4, 4, mvc, mvr, pc, pr, bl == 3, rows);
+      ik_predict_comp(c, pl, ux * 4, uy * 4, 4, 4, mvc, mvr, pc, pr, ik_fidx(filt, bl == 3), rows);
     else
       ik_predict_piece(ik_ref_plane(c, q, pl), c.stride[pl], c.vis_w[pl] - 1, c.vis_h[pl] - 1, ux * 4,
-                       uy * 4, 4, 4, mvc, mvr, bl == 3, rows);
+                       uy * 4, 4, 4, mvc, mvr, ik_fidx(filt, bl == 3), rows);
     for (int r = 0; r < 4; r++)
       ik_put(c.rec[pl] + (size_t)(uy * 4 + r) * c.stride[pl] + ux * 4, rows[r], 4);
   }
@@ -1756,9 +2003,10 @@ AV1C_HD int64_t ik_cost_sum(const InterCtx& c, const IkQ& q, const int32_t* st, 
 // out and leaves the dequantized coefficients in co. Returns the end of
 // block position this row needs: one more than the largest scan position of
 // its non-zero levels, or 0.
-AV1C_HD int ik_quant_row(const InterCtx& c, const IkQ& q, int32_t* co, int16_t* out, int n, int i) {
+AV1C_HD int ik_quant_row(const InterCtx& c, const IkQ& q, int32_t* co, int16_t* out, int n, int i,
+                        const uint16_t* scan_inv = nullptr) {
   const int tw = av1c_min(1 << n, 32), shift = dq_shift_for(n);
-  const uint16_t* iscan = c.iscan[n];
+  const uint16_t* iscan = scan_inv ? scan_inv : c.iscan[n];
   int eob = 0;
   for (int j = 0; j < tw; j++) {
     const int k = i * tw + j;
@@ -1781,9 +2029,9 @@ AV1C_HD int32_t ik_quarter32(int64_t v) {
 // the half bits of the levels above them, st[1] a quarter of the energy of
 // the coefficients and st[2] a quarter of the squared quantization error.
 AV1C_HD void ik_quant_row_rd(const InterCtx& c, const IkQ& sq, int32_t* co, int16_t* out, int n, int i,
-                             int32_t* st) {
+                             int32_t* st, const uint16_t* scan_inv = nullptr) {
   const int tw = av1c_min(1 << n, 32), shift = dq_shift_for(n);
-  const uint16_t* iscan = c.iscan[n];
+  const uint16_t* iscan = scan_inv ? scan_inv : c.iscan[n];
   int eob = 0, bits2 = 0;
   int64_t kept = 0, err = 0;
   for (int j = 0; j < tw; j++) {
@@ -1834,6 +2082,11 @@ AV1C_HD int ik_rd_eob(const InterCtx& c, const IkQ& q, const int32_t* st, int st
   if (eob && kept <= err + (((uint64_t)ik_lam(q, c.rdz_lambda) * (bits2 + 4)) >> 2)) eob = 0;
   return eob;
 }
+
+}  // namespace av1c
+#include "txtype_kernels.h"
+namespace av1c {
+
 // ---- luma transform ---------------------------------------------------------------
 //
 // A block uses one size for all its luma transform blocks: its own, or one or
@@ -1946,10 +2199,11 @@ AV1C_HD void ik_luma_quant_row(const InterCtx& c, int ux, int y) {
   if (i >= av1c_min(1 << t, 32)) return;
   const size_t at = (size_t)y * stride + ux * 8;
   const IkQ q = ik_q(c, ux, qy);
+  const uint16_t* iscan = ik_type_iscan(c, t, ik_luma_type(c, (size_t)oy * c.w8 + ux));
   if (c.rdz_lambda)
-    ik_quant_row_rd(c, q, c.fw[t - 3] + at, c.coef[0] + at, t, i, c.ftmp[t - 3] + at);
+    ik_quant_row_rd(c, q, c.fw[t - 3] + at, c.coef[0] + at, t, i, c.ftmp[t - 3] + at, iscan);
   else
-    c.ftmp[t - 3][at] = ik_quant_row(c, q, c.fw[t - 3] + at, c.coef[0] + at, t, i);
+    c.ftmp[t - 3][at] = ik_quant_row(c, q, c.fw[t - 3] + at, c.coef[0] + at, t, i, iscan);
 }
 
 // End of block position of the transform block that starts at unit (ux, uy),
@@ -1970,7 +2224,8 @@ AV1C_HD void ik_luma_inv_row(const InterCtx& c, int ux, int y) {
   const int oy = qy & ~(s - 1), i = y - oy * 8;
   if (i >= (1 << t) || !c.eob[0][(size_t)oy * c.w8 + ux]) return;
   const size_t at = (size_t)oy * 8 * stride + ux * 8;
-  av1c_inv_dct_row(c.fw[t - 3] + at, stride, c.ftmp[t - 3] + at, stride, t, i);
+  av1c_inv_row(c.fw[t - 3] + at, stride, c.ftmp[t - 3] + at, stride, t, i,
+               ik_row_kind(c, ik_luma_type(c, (size_t)oy * c.w8 + ux)));
 }
 
 // Inverse column pass, which adds the residual to the prediction. Elements
@@ -1982,7 +2237,9 @@ AV1C_HD void ik_luma_inv_col(const InterCtx& c, int x, int uy) {
   const int ox = qx & ~(s - 1), j = x - ox * 8;
   if (j >= (1 << t) || !c.eob[0][(size_t)uy * c.w8 + ox]) return;
   const size_t at = (size_t)uy * 8 * stride + ox * 8;
-  av1c_inv_dct_col_add(c.ftmp[t - 3] + at, stride, t, j, c.rec[0] + at, stride);
+  const int type = ik_luma_type(c, (size_t)uy * c.w8 + ox);
+  av1c_inv_col_add(c.ftmp[t - 3] + at, stride, t, j, c.rec[0] + at, stride, ik_col_kind(c, type),
+                   ik_row_kind(c, type));
 }
 
 // ---- chroma transform ---------------------------------------------------------------
@@ -1997,10 +2254,11 @@ AV1C_HD void ik_chroma_fwd_col(const InterCtx& c, int x, int uy) {
   if (uy & (s - 1)) return;
   const int ox = qx & ~(s - 1), j = x - ox * 4;
   if (j >= (1 << (bl - 1))) return;
+  const int ck = ik_col_kind(c, ik_uv_type(c, (size_t)uy * c.w8 + ox, bl - 1));
   for (int pl = 1; pl < 3; pl++) {
     const size_t at = (size_t)uy * 4 * c.stride[pl] + ox * 4;
-    av1c_fwd_dct_col(c.src[pl] + at, c.rec[pl] + at, c.stride[pl], c.ctmp[pl - 1] + at,
-                     c.stride[pl], bl - 1, j);
+    av1c_fwd_col(c.src[pl] + at, c.rec[pl] + at, c.stride[pl], c.ctmp[pl - 1] + at, c.stride[pl],
+                 bl - 1, j, ck);
   }
 }
 
@@ -2011,9 +2269,10 @@ AV1C_HD void ik_chroma_fwd_row(const InterCtx& c, int ux, int y) {
   if (ux & (s - 1)) return;
   const int oy = qy & ~(s - 1), i = y - oy * 4;
   if (i >= (1 << (bl - 1))) return;
+  const int rk = ik_row_kind(c, ik_uv_type(c, (size_t)oy * c.w8 + ux, bl - 1));
   for (int pl = 1; pl < 3; pl++) {
     const size_t at = (size_t)oy * 4 * c.stride[pl] + ux * 4;
-    av1c_fwd_dct_row(c.ctmp[pl - 1] + at, c.stride[pl], c.cw[pl - 1] + at, c.stride[pl], bl - 1, i);
+    av1c_fwd_row(c.ctmp[pl - 1] + at, c.stride[pl], c.cw[pl - 1] + at, c.stride[pl], bl - 1, i, rk);
   }
 }
 
@@ -2025,12 +2284,13 @@ AV1C_HD void ik_chroma_quant_row(const InterCtx& c, int ux, int y) {
   const int oy = qy & ~(s - 1), i = y - oy * 4;
   if (i >= (1 << (bl - 1))) return;
   const IkQ q = ik_q(c, ux, qy);
+  const uint16_t* iscan = ik_type_iscan(c, bl - 1, ik_uv_type(c, (size_t)oy * c.w8 + ux, bl - 1));
   for (int pl = 1; pl < 3; pl++) {
     const size_t at = (size_t)y * c.stride[pl] + ux * 4;
     if (c.rdz_lambda)
-      ik_quant_row_rd(c, q, c.cw[pl - 1] + at, c.coef[pl] + at, bl - 1, i, c.ctmp[pl - 1] + at);
+      ik_quant_row_rd(c, q, c.cw[pl - 1] + at, c.coef[pl] + at, bl - 1, i, c.ctmp[pl - 1] + at, iscan);
     else
-      c.ctmp[pl - 1][at] = ik_quant_row(c, q, c.cw[pl - 1] + at, c.coef[pl] + at, bl - 1, i);
+      c.ctmp[pl - 1][at] = ik_quant_row(c, q, c.cw[pl - 1] + at, c.coef[pl] + at, bl - 1, i, iscan);
   }
 }
 
@@ -2052,10 +2312,11 @@ AV1C_HD void ik_chroma_inv_row(const InterCtx& c, int ux, int y) {
   if (ux & (s - 1)) return;
   const int oy = qy & ~(s - 1), i = y - oy * 4;
   if (i >= (1 << (bl - 1))) return;
+  const int rk = ik_row_kind(c, ik_uv_type(c, (size_t)oy * c.w8 + ux, bl - 1));
   for (int pl = 1; pl < 3; pl++) {
     if (!c.eob[pl][(size_t)oy * c.w8 + ux]) continue;
     const size_t at = (size_t)oy * 4 * c.stride[pl] + ux * 4;
-    av1c_inv_dct_row(c.cw[pl - 1] + at, c.stride[pl], c.ctmp[pl - 1] + at, c.stride[pl], bl - 1, i);
+    av1c_inv_row(c.cw[pl - 1] + at, c.stride[pl], c.ctmp[pl - 1] + at, c.stride[pl], bl - 1, i, rk);
   }
 }
 
@@ -2066,11 +2327,12 @@ AV1C_HD void ik_chroma_inv_col(const InterCtx& c, int x, int uy) {
   if (uy & (s - 1)) return;
   const int ox = qx & ~(s - 1), j = x - ox * 4;
   if (j >= (1 << (bl - 1))) return;
+  const int type = ik_uv_type(c, (size_t)uy * c.w8 + ox, bl - 1);
   for (int pl = 1; pl < 3; pl++) {
     if (!c.eob[pl][(size_t)uy * c.w8 + ox]) continue;
     const size_t at = (size_t)uy * 4 * c.stride[pl] + ox * 4;
-    av1c_inv_dct_col_add(c.ctmp[pl - 1] + at, c.stride[pl], bl - 1, j, c.rec[pl] + at,
-                         c.stride[pl]);
+    av1c_inv_col_add(c.ctmp[pl - 1] + at, c.stride[pl], bl - 1, j, c.rec[pl] + at, c.stride[pl],
+                     ik_col_kind(c, type), ik_row_kind(c, type));
   }
 }
 // ---- deblocking ---------------------------------------------------------------------
@@ -2196,6 +2458,12 @@ struct IkShareReduce {
   }
 };
 IK_STEP(IkPredict, ik_predict_unit(c, x, y));
+struct IkMfClear {
+  AV1C_HD void operator()(const InterCtx& c, int x, int y) const { c.mf_key[(size_t)y * c.w8 + x] = 0; }
+};
+IK_STEP1(IkMfProject, s, ik_mf_project(c, s, x, y));
+IK_STEP(IkMfResolve, ik_mf_resolve(c, x, y));
+IK_STEP(IkMfSave, ik_mf_save(c, x, y));
 IK_STEP(IkLumaFwdCol, ik_luma_fwd_col(c, x, y));
 IK_STEP(IkLumaFwdRow, ik_luma_fwd_row(c, x, y));
 IK_STEP(IkTxCost, ik_tx_cost(c, 3 + (x & 3), x >> 2, y));
@@ -2210,6 +2478,12 @@ IK_STEP(IkChromaQuantRow, ik_chroma_quant_row(c, x, y));
 IK_STEP(IkChromaEob, ik_chroma_eob(c, x, y));
 IK_STEP(IkChromaInvRow, ik_chroma_inv_row(c, x, y));
 IK_STEP(IkChromaInvCol, ik_chroma_inv_col(c, x, y));
+// Transform types
+IK_STEP(IkTxtPick, ik_txt_pick(c, x, y));
+IK_STEP1(IkTxtCol, k, ik_txt_col(c, k, x, y));
+IK_STEP(IkTxtRow, ik_txt_row(c, x, y));
+IK_STEP(IkTxtDecide, ik_txt_decide(c, x, y));
+IK_STEP(IkTxtFwd, ik_txt_fwd(c, x, y));
 IK_STEP(IkLfMap, ik_lf_map(c, x, y));
 IK_STEP1(IkLfEdge, pass, ik_lf_edge(c, pass, x, y));
 // CDEF
@@ -2224,6 +2498,7 @@ enum {
   IK_PHASE_PYRAMID, IK_PHASE_SEARCH, IK_PHASE_MERGE, IK_PHASE_REFINE, IK_PHASE_SHARE,
   IK_PHASE_RESIDUAL, IK_PHASE_DEBLOCK, IK_PHASE_CDEF,
   IK_PHASE_INTRA,  // intra blocks in inter frames; runs between the residual and deblocking
+  IK_PHASE_LR,     // loop restoration, after CDEF
   IK_PHASES
 };
 
@@ -2253,6 +2528,8 @@ AV1C_HD IkPart<Step> ik_part(Step step, int ew, int eh, int w, int h) {
 
 }  // namespace av1c
 #include "intra_kernels.h"
+#include "lr_kernels.h"
+#include "interp_kernels.h"
 namespace av1c {
 
 // Runs the steps of a frame in order. run(step, w, h) must call
@@ -2261,11 +2538,55 @@ namespace av1c {
 // cell by cell for the cx x cy cells (threads is how many elements of a cell
 // are worth running at once); run.phase(i) marks the end of a set of steps.
 // Without `decide` the block sizes and vectors in c are kept.
+//
+// The frame is in two halves. The first leaves the blocks, their levels and
+// the reconstruction before the loop filters; ik_frame_filters is the rest.
+// With `hold` ik_frame stops between them, so that the caller can change
+// blocks (the encoder's intra decisions by rate and distortion) before it
+// runs the filters itself, with `changed` set.
 template <class Run>
-void ik_frame(const InterCtx& c, int share_passes, bool decide, Run& run) {
+void ik_frame_filters(const InterCtx& c, Run& run, bool changed) {
+  const int sx = c.pw8 >> 3, sy = c.ph8 >> 3;  // superblocks
+  const int w8 = c.w8, h8 = c.h8;
+  if (changed && (c.lf[0].level | c.lf[1].level)) run(IkLfMap{}, w8, h8);
+  if (c.mf_on) run(IkMfSave{}, w8, h8);  // the blocks and their vectors are final
+  if (c.lf[0].level | c.lf[1].level) {
+    // All vertical edges, then all horizontal ones: an edge changes samples
+    // of the units on both sides of it.
+    run(IkLfEdge{0}, w8, h8);
+    run(IkLfEdge{1}, w8, h8);
+  }
+  run.phase(IK_PHASE_DEBLOCK);
+  if (c.cdef_on) {
+    // The filter of a unit reads the deblocked samples around it and writes
+    // another frame. With several strength sets every superblock first takes
+    // the one that leaves the smallest error.
+    run(IkCdefMap{}, w8, h8);
+    if (c.cdef_bits) {
+      run(IkCdefMeasure{}, (w8 + 1) / 2, h8);
+      run(IkCdefPick{}, sx, sy);
+    }
+    run(IkCdefApply{}, w8, h8);
+  }
+  run.phase(IK_PHASE_CDEF);
+  if (c.lr_on) {
+    ik_lr_frame(c, run);
+    run.phase(IK_PHASE_LR);
+  }
+}
+
+template <class Run>
+void ik_frame(const InterCtx& c, int share_passes, bool decide, Run& run, bool hold = false) {
   const int lw = c.pw8 * 8, lh = c.ph8 * 8;    // padded luma plane; chroma is half
   const int sx = c.pw8 >> 3, sy = c.ph8 >> 3;  // superblocks
   const int w8 = c.w8, h8 = c.h8;
+  if (c.mf_on) {
+    // The motion field: every vector the references kept marks where it
+    // lands, then every unit takes the vector whose mark it has.
+    run(IkMfClear{}, w8, h8);
+    for (int s = 0; s < c.mf_n; s++) run(IkMfProject{s}, w8, h8);
+    run(IkMfResolve{}, w8, h8);
+  }
   if (decide) {
     // A sample of a level is the mean of four of the level below it, which
     // are in the same superblock.
@@ -2309,7 +2630,9 @@ void ik_frame(const InterCtx& c, int share_passes, bool decide, Run& run) {
     run.phase(IK_PHASE_MERGE);
     run.group(64, sx, sy, ik_part(IkRefinePiece{4}, 8, 8, w8, h8),
               ik_part(IkRefineReduce{4}, 8, 8, w8, h8), ik_part(IkRefinePiece{2}, 8, 8, w8, h8),
-              ik_part(IkRefineReduce{2}, 8, 8, w8, h8), ik_part(IkSpread{}, 8, 8, w8, h8),
+              ik_part(IkRefineReduce{2}, 8, 8, w8, h8),
+              ik_part(IkRefinePiece{1}, 8, 8, c.hp ? w8 : 0, h8),  // 1/8 sample
+              ik_part(IkRefineReduce{1}, 8, 8, c.hp ? w8 : 0, h8), ik_part(IkSpread{}, 8, 8, w8, h8),
               ik_part(IkSnapshot{0}, 8, 8, share_passes > 0 ? w8 : 0, h8));
     run.phase(IK_PHASE_REFINE);
     // A sharing pass reads the vectors other superblocks had before it.
@@ -2334,11 +2657,19 @@ void ik_frame(const InterCtx& c, int share_passes, bool decide, Run& run) {
     }
     run.phase(IK_PHASE_SHARE);
   }
+  ik_filt_frame_steps(c, run);  // interpolation filters, when the frame chooses them
   // Prediction and residual of a superblock: a transform block is inside a
-  // block, and a block inside a superblock.
+  // block, and a block inside a superblock. With transform types, the type of
+  // each luma transform block follows its size (txtype_kernels.h).
+  const int txt = c.txt ? 1 : 0, txt_search = c.txt && !c.tx_type_fuzz && c.tx_types > 0 ? 1 : 0;
   run.group(256, sx, sy, ik_part(IkPredict{}, 8, 8, c.pw8, c.ph8),
             ik_part(IkLumaFwdCol{}, 64, 8, lw, h8), ik_part(IkLumaFwdRow{}, 8, 64, w8, lh),
             ik_part(IkTxCost{}, 32, 8, w8 * 4, h8), ik_part(IkTxDecide{}, 8, 8, w8, h8),
+            ik_part(IkTxtPick{}, 8, 8, txt * w8, h8), ik_part(IkTxtCol{TX_1D_DCT}, 64, 8, txt * lw, h8),
+            ik_part(IkTxtCol{TX_1D_ADST}, 64, 8, txt * lw, h8), ik_part(IkTxtCol{TX_1D_FLIPADST}, 64, 8, txt * lw, h8),
+            ik_part(IkTxtCol{TX_1D_IDTX}, 64, 8, txt * lw, h8),
+            ik_part(IkTxtRow{}, 8, 64, txt_search * w8, lh), ik_part(IkTxtDecide{}, 8, 8, txt_search * w8, h8),
+            ik_part(IkTxtFwd{}, 8, 64, txt * w8, lh),
             ik_part(IkLumaQuantRow{}, 8, 64, w8, lh), ik_part(IkLumaEob{}, 8, 8, w8, h8),
             ik_part(IkLumaInvRow{}, 8, 64, w8, lh), ik_part(IkLumaInvCol{}, 64, 8, lw, h8),
             ik_part(IkChromaFwdCol{}, 32, 8, lw / 2, h8), ik_part(IkChromaFwdRow{}, 8, 32, w8, lh / 2),
@@ -2347,25 +2678,7 @@ void ik_frame(const InterCtx& c, int share_passes, bool decide, Run& run) {
             ik_part(IkLfMap{}, 8, 8, c.lf[0].level | c.lf[1].level ? w8 : 0, h8));
   run.phase(IK_PHASE_RESIDUAL);
   if (c.intra) ik_intra_frame(c, decide, run);
-  if (c.lf[0].level | c.lf[1].level) {
-    // All vertical edges, then all horizontal ones: an edge changes samples
-    // of the units on both sides of it.
-    run(IkLfEdge{0}, w8, h8);
-    run(IkLfEdge{1}, w8, h8);
-  }
-  run.phase(IK_PHASE_DEBLOCK);
-  if (c.cdef_on) {
-    // The filter of a unit reads the deblocked samples around it and writes
-    // another frame. With several strength sets every superblock first takes
-    // the one that leaves the smallest error.
-    run(IkCdefMap{}, w8, h8);
-    if (c.cdef_bits) {
-      run(IkCdefMeasure{}, (w8 + 1) / 2, h8);
-      run(IkCdefPick{}, sx, sy);
-    }
-    run(IkCdefApply{}, w8, h8);
-  }
-  run.phase(IK_PHASE_CDEF);
+  if (!hold) ik_frame_filters(c, run, false);
 }
 
 }  // namespace av1c

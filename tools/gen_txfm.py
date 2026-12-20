@@ -351,6 +351,44 @@ def emit_perm(op, N, forward, out):
     out.append("  }")
 
 
+IDENTITY_RE = re.compile(
+    r"##### Inverse identity transform (\d+) process.*?~~~~~ c\s*\n(.*?)\n~~~~~", re.S)
+
+
+def load_identity(spec_dir):
+    """The scaling of the inverse identity transforms (sections 7.13.2.11 to
+    7.13.2.14): {N: (multiplier, shift)} with T[i] = Round2(T[i] * m, shift)."""
+    text = (Path(spec_dir) / "08.decoding.process.md").read_text(encoding="utf-8")
+    out = {}
+    for m in IDENTITY_RE.finditer(text):
+        n, line = int(m.group(1)), " ".join(m.group(2).split())
+        r = re.fullmatch(r"T\[ i \] = Round2\( T\[ i \] \* (\d+), (\d+) \)", line)
+        s = re.fullmatch(r"T\[ i \] = T\[ i \] \* (\d+)", line)
+        if r:
+            out[n] = (int(r.group(1)), int(r.group(2)))
+        elif s:
+            out[n] = (int(s.group(1)), 0)
+        else:
+            raise SystemExit(f"identity{n}: unexpected text {line!r}")
+    if sorted(out) != [4, 8, 16, 32]:
+        raise SystemExit(f"identity transforms found: {sorted(out)}")
+    for n, (mul, shift) in out.items():
+        # The gain of the identity is that of the DCT and the ADST: sqrt(N / 2).
+        if abs(mul / (1 << shift) - math.sqrt(n / 2)) > 1e-3:
+            raise SystemExit(f"identity{n}: gain {mul / (1 << shift)}")
+    return out
+
+
+def emit_identity(N, mul, shift, out):
+    # The identity is its own transpose: the forward transform is the same.
+    expr = f"av1c_round2(T[i] * {mul}, {shift})" if shift else f"T[i] * {mul}"
+    for name in (f"av1c_iidentity{N}", f"av1c_fidentity{N}"):
+        out.append(f"AV1C_HD void {name}(int32_t* T) {{")
+        out.append(f"  for (int i = 0; i < {N}; i++) T[i] = {expr};")
+        out.append("}")
+        out.append("")
+
+
 def main():
     spec_dir, out_path = sys.argv[1], Path(sys.argv[2])
     table = load_cos_table(spec_dir)
@@ -370,6 +408,8 @@ def main():
         selfcheck(f"adst{N}", ops, N, adst_closed)
         emit_inverse(f"av1c_iadst{N}", ops, N, table, out)
         emit_forward(f"av1c_fadst{N}", ops, N, table, out)
+    for N, (mul, shift) in sorted(load_identity(spec_dir).items()):
+        emit_identity(N, mul, shift, out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(out), encoding="utf-8")
     print(f"wrote {out_path}")

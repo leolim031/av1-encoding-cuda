@@ -9,7 +9,7 @@
 <p align="center">
   <img alt="codec AV1" src="https://img.shields.io/badge/codec-AV1-2ea44f">
   <img alt="runs on any CUDA GPU" src="https://img.shields.io/badge/runs%20on-any%20CUDA%20GPU-76b900?logo=nvidia&logoColor=white">
-  <img alt="conformance 557/557" src="https://img.shields.io/badge/conformance-557%2F557-2ea44f">
+  <img alt="conformance 965/965" src="https://img.shields.io/badge/conformance-965%2F965-2ea44f">
   <img alt="1080p 267 to 295 fps" src="https://img.shields.io/badge/1080p-267%E2%80%93295%20fps-1f6feb">
   <img alt="4K 93 to 111 fps" src="https://img.shields.io/badge/4K-93%E2%80%93111%20fps-1f6feb">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-97ca00"></a>
@@ -56,8 +56,8 @@ SVT-AV1, libaom and rav1e, the usual AV1 encoders, are software encoders that **
 ## Speed and file size
 
 - **How fast** (measured on an RTX 3090 Ti): over 240 frames per second at 1080p (267–295 once it is running), so one minute of video takes about 7 seconds, about as fast as the card's own HEVC hardware encoder. At 4K it is about 2.7 times as fast as SVT-AV1 preset 10, which runs only on the CPU, though its files are larger.
-- **How small**: the default preset makes files about as large as H.264 (x264 medium). `--preset max` makes them about 15% smaller, on par with the HEVC encoder x265 medium, at about a third of the speed.
-- **Where it falls short**: at the same quality, files are larger than those of the AV1 hardware encoder of RTX 40/50 (about 35–65% larger with the default preset, 7–25% with `max`, estimated from public data) and larger than those of the slower SVT-AV1 presets. The HEVC hardware encoder of the same card is as fast and makes somewhat smaller files, so av1cuda is for when the output has to be AV1. 8-bit only; tested only on Windows and an RTX 3090 Ti, and older or smaller cards will be slower.
+- **How small**: the default preset makes files about as large as H.264 (x264 medium). `--preset max` makes them about 26% smaller, about 15% smaller than those of the HEVC encoder x265 medium, at about one fortieth of the speed.
+- **Where it falls short**: at the same quality, files are larger than those of the AV1 hardware encoder of RTX 40/50 with the default preset (about 35–65% larger, estimated from public data); with `max` they are about level with it. With `max` they are 5% smaller than those of SVT-AV1 preset 8 on the CPU by PSNR and 3% larger by VMAF, at about a twentieth of its speed. The HEVC hardware encoder of the same card is as fast and makes somewhat smaller files, so av1cuda is for when the output has to be AV1. 8-bit only; tested only on Windows and an RTX 3090 Ti, and older or smaller cards will be slower.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/time-en-dark.svg">
@@ -82,7 +82,7 @@ Every measurement comes from one machine: an RTX 3090 Ti with a 16-core Ryzen 9 
 **Not a good fit**
 
 - ❌ An RTX 40/50: the card's own `av1_nvenc` is faster and makes smaller files
-- ❌ The smallest possible files, whatever the time: use SVT-AV1 preset 8 or slower
+- ❌ The smallest possible files, whatever the time: use SVT-AV1 preset 6 or slower
 - ❌ 10-bit or HDR: not supported yet
 - ❌ Live streaming, OBS: not integrated yet
 - ❌ Linux: untested; macOS has no CUDA
@@ -111,7 +111,9 @@ scripts\transcode.ps1 -In movie.mp4 -Out movie_av1.mkv -Bitrate 6000
 - [x] The encoding work on the graphics card, H.264 / HEVC input decoded there too
 - [x] One-command transcode with audio, pipes in and out
 - [x] `max`, a preset that puts compression first
-- [ ] More compression tools (temporal motion vector prediction, skip mode, loop restoration, temporal filtering) to catch up with SVT-AV1 preset 8
+- [x] More compression tools (temporal motion vector prediction, transform types, switchable interpolation filters, 1/8-sample vectors, loop restoration): `max` is level with SVT-AV1 preset 8 by PSNR
+- [x] Intra blocks of inter frames decided by their real bit cost: `max` passes SVT-AV1 preset 8 by PSNR and is within 3% by VMAF
+- [ ] Make those decisions fast (they run on the CPU and hold `max` at 4–6 frames per second), then catch up with preset 6
 - [ ] 1080p at 400 frames per second (now 267–348; 388–396 with GPU-decoded input and `fastest`)
 - [ ] ffmpeg plugin, OBS
 - [ ] 10-bit and other chroma formats
@@ -211,9 +213,9 @@ Extra bitrate av1cuda needs for the same PSNR (BD-rate, 60 frames per clip, lowe
 | `fast` | CDEF, a long-term second reference, B-frames | 292–313 fps | +17.9% | −0.1% |
 | `balanced` (default) | intra blocks in inter frames | 267–295 fps | +16.3% | −1.4% |
 | `quality` | more rounds of intra blocks | 226–290 fps | +13.9% | −3.5% |
-| `max` | motion decisions by cost, 3 B-frames in a pyramid, rate-distortion decisions in key frames, a quantiser per superblock | 64–113 fps | −5.1% | −19.9% |
+| `max` | motion decisions by cost, 3 B-frames in a pyramid, rate-distortion decisions in key frames, a quantiser per superblock, temporal motion vector prediction, transform types, switchable interpolation filters, loop restoration, intra blocks decided by their real bit cost | 4–6 fps | −15.3% | −28.9% |
 
-The first four are ordered by speed. `max` puts compression first: 18% fewer bits than the default preset, 20% fewer than SVT-AV1 preset 10 (level with it by VMAF), 8% more than preset 8. Its inter frames have a single tile and the bitstream is written by one thread, so it slows down as the bitrate goes up.
+The first four are ordered by speed. `max` puts compression first: 26% fewer bits than the default preset, 29% fewer than SVT-AV1 preset 10 (14% fewer by VMAF), 5% fewer than preset 8 (3% more by VMAF). Its time goes to deciding the intra blocks by trial coding on the CPU.
 
 ## Building from source
 
@@ -265,8 +267,8 @@ Run `av1cuda` without arguments for the full list. Threads and tiles are chosen 
 
 ```powershell
 scripts\fetch_testdata.ps1                         # Xiph test clips, 2.7 GB
-.venv\Scripts\python.exe tests\conformance.py      # 544 cases on the CPU path
-.venv\Scripts\python.exe tests\conformance.py --gpu  # 557: GPU against CPU, GPU-decoded input, parallel segments
+.venv\Scripts\python.exe tests\conformance.py      # 948 cases on the CPU path
+.venv\Scripts\python.exe tests\conformance.py --gpu  # 965: GPU against CPU, GPU-decoded input, parallel segments
 python tests\bdsuite.py --refs hevc_nvenc_p,svt10  # BD-rate over six clips (needs numpy)
 ```
 

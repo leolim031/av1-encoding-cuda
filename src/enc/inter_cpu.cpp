@@ -1,5 +1,7 @@
 #include "inter_cpu.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "inter_kernels.h"
@@ -93,6 +95,37 @@ void init_inter_ctx(InterCtx& c, const InterParams& p, const InterGeometry& g, c
   c.comp_share = av1c_max(p.comp_share, 0);
   c.comp_bias_q4 = (int)(p.comp_bias * p.lambda * 16 + 0.5f);
   c.ref2_bias_q4 = (int)(p.ref2_bias * p.lambda * 16 + 0.5f);
+  // The motion field.
+  c.mf_on = p.mf && p.pic_out >= 0;
+  c.mf_n = c.mf_on ? av1c_min(p.mf_n, (int)IK_MF_SOURCES) : 0;
+  for (int s = 0; s < c.mf_n; s++) {
+    c.mf_sign[s] = p.mf_src[s].sign;
+    c.mf_ok[s] = p.mf_src[s].ok;
+    memcpy(c.mf_pos[s], p.mf_src[s].pos, sizeof(c.mf_pos[s]));
+    memcpy(c.mf_dst[s], p.mf_src[s].dst, sizeof(c.mf_dst[s]));
+  }
+  c.mf_save_name[0] = p.mf_save_name[0];
+  c.mf_save_name[1] = p.mf_save_name[1];
+  if (p.lr.enable) lr_init_ctx(c, p.lr, p.lr_types, p.lr_fuzz, p.lr_lambda, p.ac_q);
+  // Transform types; the drivers set txt and the buffers.
+  c.tx_types = av1c_clamp(p.tx_types, 0, 5);
+  c.tx_type_fuzz = p.tx_type_fuzz;
+  const TxTypeTables& tt = tx_type_tables();
+  memcpy(c.txt_mask, tt.inter_mask, sizeof(c.txt_mask));
+  memcpy(c.txt_bits2, tt.inter_bits2, sizeof(c.txt_bits2));
+  for (int t = 0; t < TX_TYPES; t++)
+    c.txt_kinds |= (uint64_t)(tx_type_col(t) | tx_type_row(t) << 2) << (4 * t);
+  // Interpolation filters; the driver sets ifilt and fcost when the frame chooses them.
+  c.filt_fuzz = p.interp_fuzz;
+  c.filt_mode = p.interp_fuzz ? IK_SWITCHABLE : av1c_clamp(p.interp, IK_FILT_EITHER, IK_SWITCHABLE);
+  c.filt = c.filt_mode >= 0 && c.filt_mode < IK_SWITCHABLE ? c.filt_mode : av1c_clamp(p.interp_search, 0, 3);
+  c.filt_bias = (int)(p.interp_bias * 2 + 0.5f);
+  c.hp = p.hp_mv != 0;
+  c.hp_bias_q4 = (int)(p.hp_bias * 16 + 0.5f);
+}
+
+bool inter_filt_chosen(const InterParams& p) {
+  return p.interp_fuzz || p.interp < 0 || p.interp >= IK_SWITCHABLE;
 }
 
 void fill_sbq(const InterParams& p, std::vector<int32_t>& table) {
@@ -123,7 +156,9 @@ void fuzz_block(const InterParams& p, InterData& d, int ux, int uy, int k) {
   }
   int mvr = 0, mvc = 0;
   const uint32_t a = ik_hash(h, 1), b = ik_hash(h, 2);
-  auto pick = [](uint32_t v, int range) { return ((int)(v % (2 * range + 1)) - range) * 2; };
+  // Quarter samples, or with 1/8-sample vectors (hp_mv) eighths.
+  const int odd = p.hp_mv != 0;
+  auto pick = [odd](uint32_t v, int range) { return ((int)(v % (2 * range + 1)) - range) * 2 + (int)(v >> 31) * odd; };
   switch ((h >> 8) % 8) {
     case 0:
     case 1:
@@ -292,12 +327,26 @@ class InterCpu : public InterStage { public:
     isad_.resize(units * 8);
     ucost_.resize(units);
     for (int pl = 0; pl < 3; pl++) ipred_[pl].resize((size_t)layout_.p[pl].stride * layout_.p[pl].rows);
+    // The motion field.
+    for (auto& v : mfs_ref_) v.resize(units);
+    for (auto& v : mfs_mv_) v.resize(units * 2);
+    mf_key_.resize(units);
   }
 
   const char* name() const override { return "cpu"; }
   bool needs_recon() const override { return true; }
 
   void finish(InterData&) override {}
+  void resume(InterData& d, Frame* recon, bool) override {
+    const InterCtx& c = held_;
+    for (int pl = 0; pl < 3; pl++)
+      if (c.rec[pl] != recon->p[pl].data.data())
+        memcpy(c.rec[pl], recon->p[pl].data.data(), recon->p[pl].data.size());
+    CpuRun run{c, held_pool_, held_threads_};
+    ik_frame_filters(c, run, true);
+    if (c.lr_on)
+      for (int pl = 0; pl < 3; pl++) d.lr.p.type[pl] = lr_ftype_[pl];
+  }
   void begin(const Frame& src, const Frame& ref, bool, const InterParams& p, InterData& d,
              Frame* recon) override {
     InterCtx c;
@@ -350,6 +399,29 @@ class InterCpu : public InterStage { public:
         c.cdef[pl] = c.rec[pl];
         c.rec[pl] = deblocked_.p[pl].data.data();
       }
+    // Loop restoration: the frame is built in deblocked_, CDEF writes lr_in_,
+    // and the filter recon.
+    if (c.lr_on) {
+      if (lr_part_.empty()) {
+        lr_in_.alloc(geo_.w[0], geo_.h[0]);
+        lr_part_.resize((size_t)3 * c.w8 * c.h8 * LR_PART);
+        lr_sum_.resize((size_t)3 * lr_units_max(c.width, c.height) * LR_SUM);
+      }
+      for (int pl = 0; pl < 3; pl++) {
+        if (c.cdef_on) {
+          c.lr_dst[pl] = c.cdef[pl];
+          c.cdef[pl] = lr_in_.p[pl].data.data();
+        } else {
+          c.lr_dst[pl] = c.rec[pl];
+          c.rec[pl] = deblocked_.p[pl].data.data();
+        }
+        c.lr_unit[pl] = d.lr.unit[pl].data();
+      }
+      c.lr_ftype = lr_ftype_;
+      c.lr_part = lr_part_.data();
+      c.lr_sum = lr_sum_.data();
+      c.lr_units_max = lr_units_max(c.width, c.height);
+    }
     c.cdef_skip = cdef_skip_.data();
     c.cdef_sse = cdef_sse_.data();
     c.cdef_idx = d.cdef_idx.data();
@@ -372,12 +444,64 @@ class InterCpu : public InterStage { public:
       }
     }
 
+    if (c.mf_on) {  // the motion field
+      for (int s = 0; s < c.mf_n; s++) {
+        c.mf_src_ref[s] = mfs_ref_[p.mf_src[s].pic].data();
+        c.mf_src_mv[s] = mfs_mv_[p.mf_src[s].pic].data();
+      }
+      c.mf_key = mf_key_.data();
+      c.mf = d.mf.data();
+      c.mf_save_ref = mfs_ref_[p.pic_out].data();
+      c.mf_save_mv = mfs_mv_[p.pic_out].data();
+    }
+
+    if (p.any_tx_types()) {  // transform types
+      if (tcost_.empty()) {
+        for (auto& t : tcol_) t.resize(fw_[0].size());
+        tcost_.resize((size_t)layout_.p[0].rows * c.w8 * IK_TXT_MAX);
+      }
+      c.txt = d.txt.data();
+      for (int k = 0; k < 4; k++) c.tcol[k] = tcol_[k].data();
+      c.tcost = tcost_.data();
+      const TxTypeTables& tt = tx_type_tables();
+      for (int n = 2; n <= 4; n++) {
+        c.iscan_mrow[n] = tt.inv_mrow + TxTypeTables::scan_offset(n);
+        c.iscan_mcol[n] = tt.inv_mcol + TxTypeTables::scan_offset(n);
+      }
+    }
+    // Interpolation filters: the frame's, unless it chooses them.
+    const size_t units = (size_t)c.w8 * c.h8;
+    d.filt[units] = (uint8_t)c.filt;
+    if (inter_filt_chosen(p)) {
+      fcost_.resize((((size_t)(c.w8 + 7) >> 3) * ((c.h8 + 7) >> 3) + 1) * IK_FILT_SUMS);
+      c.ifilt = d.filt.data();
+      c.fcost = fcost_.data();
+    }
     if (p.fuzz_seed) {
       fuzz_decisions(p, d);
       memset(d.sad.data(), 0, d.sad.size() * sizeof(uint32_t));
     }
     CpuRun run{c, p.pool, p.threads};
-    ik_frame(c, p.share_passes, p.fuzz_seed == 0, run);
+    ik_frame(c, p.share_passes, p.fuzz_seed == 0, run, p.hold != 0);
+    if (p.hold) {
+      // The caller works on the frame before the filters, in recon.
+      held_ = c;
+      held_pool_ = p.pool;
+      held_threads_ = p.threads;
+      for (int pl = 0; pl < 3; pl++)
+        if (c.rec[pl] != recon->p[pl].data.data())
+          memcpy(recon->p[pl].data.data(), c.rec[pl], recon->p[pl].data.size());
+    } else if (c.lr_on) {
+      for (int pl = 0; pl < 3; pl++) d.lr.p.type[pl] = lr_ftype_[pl];
+    }
+    if (c.ifilt && getenv("AV1C_FILT_STATS")) {  // the sums of the frame's choice
+      const int64_t* t = c.fcost + (fcost_.size() - IK_FILT_SUMS);
+      fprintf(stderr, "filters frame %u: regular %lld smooth %+.2f%% sharp %+.2f%% bilinear %+.2f%% "
+                      "switchable %+.2f%% best %+.2f%% -> %d\n",
+              c.frame_index, (long long)t[0], 100.0 * (t[1] - t[0]) / t[0], 100.0 * (t[2] - t[0]) / t[0],
+              100.0 * (t[3] - t[0]) / t[0], 100.0 * (t[4] - t[0]) / t[0], 100.0 * (t[5] - t[0]) / t[0],
+              d.filt[units]);
+    }
     uint64_t sad = 0;
     for (int uy = 0; uy < c.h8; uy++)
       for (int ux = 0; ux < c.w8; ux++)
@@ -388,6 +512,9 @@ class InterCpu : public InterStage { public:
  private:
   InterGeometry geo_;
   Frame layout_;
+  InterCtx held_;  // the frame that waits for resume()
+  ThreadPool* held_pool_ = nullptr;
+  int held_threads_ = 1;
   std::vector<uint8_t> cur_[5], ref_[5], ref2_[5];
   std::vector<int16_t> lvmv_[5], lvmv2_[5];
   std::vector<IkNode> nodes_[4];
@@ -400,6 +527,7 @@ class InterCpu : public InterStage { public:
   std::vector<int32_t> fw_[4], ftmp_[4], cw_[2], ctmp_[2], topcost_;
   std::vector<uint32_t> colsse_;
   std::vector<int32_t> sbq_;
+  std::vector<int64_t> fcost_;  // InterCtx::fcost
   // CDEF
   Frame deblocked_;  // the frame before the filter
   std::vector<uint8_t> cdef_skip_;
@@ -408,6 +536,17 @@ class InterCpu : public InterStage { public:
   std::vector<uint8_t> icand_, iwave_, inw_, ipred_[3];
   std::vector<uint16_t> isad_;
   std::vector<int64_t> ucost_;
+  // The motion field: what the frame of each picture saved.
+  std::vector<uint8_t> mfs_ref_[INTER_PICS];
+  std::vector<int16_t> mfs_mv_[INTER_PICS];
+  std::vector<uint32_t> mf_key_;
+  // Loop restoration.
+  Frame lr_in_;  // the frame after CDEF
+  std::vector<int64_t> lr_part_, lr_sum_;
+  uint8_t lr_ftype_[4] = {};
+  // Transform types, allocated when first used.
+  std::vector<int32_t> tcol_[4];
+  std::vector<int64_t> tcost_;
 };
 
 }  // namespace

@@ -56,6 +56,11 @@ static void usage() {
           "  --me-lambda X      weight of vector bits in the motion search (default 0.35)\n"
           "  --tx-select N      luma transform size: 0 largest, 1 by cost, 2 smallest\n"
           "  --tx-lambda X      weight of bits in that choice (default 0.06)\n"
+          "  --tx-types N       inter blocks choose the type of each luma transform by cost from\n"
+          "                     1: DCT/ADST, 2: also FLIPADST, 3: also IDTX, 4: all 16 types,\n"
+          "                     5: all but IDTX (default 0: DCT only)\n"
+          "  --tx-type-fuzz N   testing: transform type N-1 wherever allowed (1..16), or\n"
+          "                     random types (above 16)\n"
           "  --repeat 0|1       a frame identical to the one before it shows that one again (default 1)\n"
           "  --inter-round N    quantizer rounding of inter frames in 1/256 (default 70)\n"
           "  --inter-round-high N  the same between two levels that are not zero (default 96)\n"
@@ -70,6 +75,15 @@ static void usage() {
           "  --key-rd N         key frames decide block sizes and modes by rate and distortion,\n"
           "                     trying N luma modes of a block for real (default 0: off)\n"
           "  --key-lambda X     weight of bits in that (default 0.08)\n"
+          "  --intra-rd N       inter frames: the entropy coder decides with the bits it writes\n"
+          "                     which squares become intra blocks, coded as in key frames.\n"
+          "                     1: anchors, 2: and B frames that are referred to, 3: all\n"
+          "                     (default 0: off; the max preset uses 3)\n"
+          "  --intra-rd-modes N, --intra-rd-lambda X   luma modes it codes on trial (3), weight\n"
+          "                     of bits (0.08)\n"
+          "  --intra-rd-prune X, --intra-rd-split X, --intra-rd-min N   it tries no smaller intra\n"
+          "                     blocks where one costs X times the inter block (2.0), has fewer\n"
+          "                     than X bits per 8x8 (0), or is of size N: 8, 16, 32, 64 (8)\n"
           "  --min-block N, --max-block N   block sizes: 8, 16, 32, 64 (default 8, 64)\n"
           "  --partition MODE   key frames: fixed | variance (default variance)\n"
           "  --intra-modes N    0: DC only, 1: non-directional + V/H, 2: all (default 2)\n"
@@ -78,12 +92,25 @@ static void usage() {
           "  --cdef-strength X  its strengths against their default (default 1)\n"
           "  --cdef-bits N      inter frames: 2^N strength sets, one per superblock (default 1)\n"
           "  --cdef-damping N   3..6 (default 0: by the quantizer)\n"
+          "  --restoration N    loop restoration after CDEF, per unit the filter that pays:\n"
+          "                     0 off, 1 Wiener or self-guided, 2 self-guided, 3 Wiener (default 0)\n"
+          "  --lr-unit N        size of its units: 64, 128 or 256 luma samples (default 256)\n"
+          "  --lr-uv-shift 0|1  chroma units half that size (default 0)\n"
+          "  --lr-lambda X      weight of bits in its choices (default 0.1)\n"
           "  --sb-q N           1: key frames and anchors give every superblock a quantizer\n"
           "                     of its own, lower where the frames after it predict more\n"
           "                     from it (default 0; uses --lookahead)\n"
           "  --sb-q-strength X  how far those go (default 1)\n"
           "  --sb-q-res N       they differ from the frame's by multiples of 2^N (default 2)\n"
           "  --sb-q-fuzz N      testing: random ones in every frame, at most N away\n"
+          "  --sb-q-analysis N  what --sb-q looks at: 0 the frame before at 1/8 size; 1 a\n"
+          "                     motion search at 1/2 size along the references the frames\n"
+          "                     get; 2 that, and the middle B frame of a pyramid as well\n"
+          "                     (default 0)\n"
+          "  --tf N             temporal filter: key frames and anchors are coded from a\n"
+          "                     motion-compensated mean of themselves and up to N frames\n"
+          "                     on either side (default 0: off)\n"
+          "  --tf-strength X    how strongly it averages; 1 is libaom's (default 0.35)\n"
           "  --lookahead N      frames read ahead of the one being coded (default 0)\n"
           "  --cdef-fixed A,B,C,D   luma primary, secondary, chroma primary, secondary\n"
           "                     strength for every frame (-1: default)\n"
@@ -104,10 +131,17 @@ static void usage() {
           "  --ref2-search 0|1  the second reference gets a motion search of its own (default 0)\n"
           "  --bframes N        B frames in a row: frames coded after the frame that follows\n"
           "                     them, from that frame, the one before them or the mean of\n"
-          "                     both; no frame refers to them (0 to 3, default 1; 0 also\n"
+          "                     both; no frame refers to them (0 to 15, default 1; 0 also\n"
           "                     means every frame leaves as soon as it has arrived)\n"
-          "  --b-pyramid 0|1    of three B frames in a row the middle one is coded first and\n"
-          "                     the other two refer to it (default 0)\n"
+          "  --b-pyramid 0|1    of three or more B frames in a row the middle one is coded\n"
+          "                     first and the others refer to it, each half in the same way\n"
+          "                     (default 0)\n"
+          "  --order-hint 0|1   frames carry their place in display order (default 0)\n"
+          "  --skip-mode 0|1    B frames: a block that takes both vectors from its neighbours\n"
+          "                     and has no residual is one symbol; sets --order-hint (default 0)\n"
+          "  --ref-mvs 0|1      the vectors of the references, carried along their motion to\n"
+          "                     the frame, predict those of its blocks; sets --order-hint\n"
+          "                     (default 0)\n"
           "  --b-q-offset N     added to the quantizer of B frames (default 30)\n"
           "  --b-mid-q-offset N the same for that middle frame (default 12)\n"
           "  --b-share-passes N passes after the compound decision in which blocks of a B\n"
@@ -117,15 +151,26 @@ static void usage() {
           "  --b-compound 0|1   blocks of B frames may use the mean of both frames (default 1)\n"
           "  --b-comp-bias X    bits that must save in a block (default 2)\n"
           "  --b-ref2-bias X    bits the later frame must save in a block of a B frame (default 0)\n"
+          "  --interp N         interpolation filter of inter frames: 0 regular, 1 smooth,\n"
+          "                     2 sharp, 3 bilinear; -1 each frame chooses one; 4 each block\n"
+          "                     chooses one; -2 each frame chooses between those (default 0)\n"
+          "  --interp-bias X    bits a block is taken to pay for naming its filter (default 1)\n"
+          "  --interp-search N  the filter of the motion decisions when filters are chosen\n"
+          "                     (default 0)\n"
+          "  --hp-mv N          1/8-sample motion vectors in inter frames whose quantizer is\n"
+          "                     below N (default 0: none)\n"
+          "  --hp-bias X        bits a vector must save to take the 1/8-sample step (default 0)\n"
           "testing\n"
           "  --frames N         encode at most N frames\n"
           "  --start N          skip the first N frames (a y4m file)\n"
           "  --recon FILE       write the encoder's reconstruction as raw yuv420p\n"
           "  --gpu-check        --gpu, and compare every frame with the CPU\n"
           "  --fuzz SEED        random partitions and modes, for conformance tests\n"
+          "  --lr-fuzz SEED     random loop restoration types, unit sizes and parameters\n"
           "  --stats, --timing  per-frame statistics, time per stage\n"
           "  --trace FILE       symbol trace\n"
-          "  --intra-force N    make about one block in N of the inter frames an intra block\n");
+          "  --intra-force N    make about one block in N of the inter frames an intra block\n"
+          "  --interp-fuzz 1    blocks of inter frames take interpolation filters at random\n");
 }
 
 // Tiles let the entropy coder use every core; one costs some bits, so small
@@ -226,6 +271,7 @@ static void emit(IvfWriter& ivf, Totals& t, const FrameStats& st, const std::vec
   if (stats && !st.key && (st.ref2 || st.comp || st.gold))
     fprintf(stderr, "       ref2 %d blocks  compound %d blocks%s\n", st.ref2, st.comp,
             st.gold ? "  becomes the long-term reference" : "");
+  if (stats && st.skip_modes) fprintf(stderr, "       skip mode %d blocks\n", st.skip_modes);
   if (st.key) {
     t.ms_key += st.ms_entropy;
   } else {
@@ -401,6 +447,8 @@ int main(int argc, char** argv) {
     else if (a == "--spread-passes") cfg.spread_passes = atoi(next());
     else if (a == "--wide-range") cfg.wide_range = atoi(next());
     else if (a == "--tx-select") cfg.tx_select = atoi(next());
+    else if (a == "--tx-types") cfg.tx_types = atoi(next());
+    else if (a == "--tx-type-fuzz") cfg.tx_type_fuzz = (uint32_t)strtoul(next(), nullptr, 10);
     else if (a == "--tx-lambda") cfg.tx_lambda = (float)atof(next());
     else if (a == "--rd-decide") cfg.rd_decide = atoi(next());
     else if (a == "--mode-lambda") cfg.mode_lambda = (float)atof(next());
@@ -413,9 +461,17 @@ int main(int argc, char** argv) {
     else if (a == "--sb-q-res") cfg.sb_q_res_log2 = atoi(next());
     else if (a == "--sb-q-strength") cfg.sb_q_strength = (float)atof(next());
     else if (a == "--sb-q-fuzz") cfg.sb_q_fuzz = atoi(next());
+    else if (a == "--sb-q-analysis") cfg.sb_q_analysis = atoi(next());
+    else if (a == "--tf") cfg.tf = atoi(next());
+    else if (a == "--tf-strength") cfg.tf_strength = (float)atof(next());
     else if (a == "--lookahead") cfg.lookahead = atoi(next());
     else if (a == "--cdef-damping") cfg.cdef_damping = atoi(next());
     else if (a == "--cdef-fixed") sscanf(next(), "%d,%d,%d,%d", &cfg.cdef_fixed[0], &cfg.cdef_fixed[1], &cfg.cdef_fixed[2], &cfg.cdef_fixed[3]);
+    else if (a == "--restoration") cfg.restoration = atoi(next());
+    else if (a == "--lr-unit") cfg.lr_unit = atoi(next());
+    else if (a == "--lr-uv-shift") cfg.lr_uv_shift = atoi(next());
+    else if (a == "--lr-lambda") cfg.lr_lambda = (float)atof(next());
+    else if (a == "--lr-fuzz") cfg.lr_fuzz = (uint32_t)strtoul(next(), nullptr, 10);
     else if (a == "--gpu") cfg.gpu = true;
     else if (a == "--gpu-check") cfg.gpu_check = true;
     else if (a == "--no-psnr") cfg.host_recon = false;
@@ -453,11 +509,26 @@ int main(int argc, char** argv) {
     else if (a == "--b-share-passes") cfg.b_share_passes = atoi(next());
     else if (a == "--b-pyramid") cfg.b_pyramid = atoi(next()) != 0;
     else if (a == "--b-mid-q-offset") cfg.b_mid_q_offset = atoi(next());
+    else if (a == "--order-hint") cfg.order_hint = atoi(next()) != 0;
+    else if (a == "--skip-mode") cfg.skip_mode = atoi(next()) != 0;
+    else if (a == "--ref-mvs") cfg.ref_mvs = atoi(next()) != 0;
     else if (a == "--key-rd") cfg.key_rd = atoi(next());
+    else if (a == "--intra-rd") cfg.intra_rd = atoi(next());
+    else if (a == "--intra-rd-min") cfg.intra_rd_min = log2_block(atoi(next()));
+    else if (a == "--intra-rd-split") cfg.intra_rd_split = (float)atof(next());
+    else if (a == "--intra-rd-modes") cfg.intra_rd_modes = atoi(next());
+    else if (a == "--intra-rd-lambda") cfg.intra_rd_lambda = (float)atof(next());
+    else if (a == "--intra-rd-prune") cfg.intra_rd_prune = (float)atof(next());
     else if (a == "--key-lambda") cfg.key_lambda = (float)atof(next());
     else if (a == "--key-rd-prune") cfg.key_rd_prune = atoi(next()) != 0;
     else if (a == "--key-satd") cfg.key_satd = atoi(next()) != 0;
     else if (a == "--key-round") cfg.key_round = atoi(next());
+    else if (a == "--interp") cfg.interp = atoi(next());
+    else if (a == "--interp-fuzz") cfg.interp_fuzz = atoi(next());
+    else if (a == "--interp-bias") cfg.interp_bias = (float)atof(next());
+    else if (a == "--interp-search") cfg.interp_search = atoi(next());
+    else if (a == "--hp-mv") cfg.hp_mv = atoi(next());
+    else if (a == "--hp-bias") cfg.hp_bias = (float)atof(next());
     else {
       usage();
       return 2;

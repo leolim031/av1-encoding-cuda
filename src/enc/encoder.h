@@ -71,6 +71,14 @@ struct EncoderConfig {
   int lookahead = 0;         // frames that are read before a frame is coded, beyond those
                              // its group needs: what they predict from it decides sb_q
   int sb_q_fuzz = 0;         // testing: every frame, at random, at most this far
+  int sb_q_analysis = 0;     // what sb_q is decided from: 0 the 1/8-size comparison with the
+                             // frame before (sb_costs); 1 a motion search at 1/2 size along
+                             // the references plan() will give the frames (lookahead.h);
+                             // 2 that, and the middle B frame of a pyramid gets them too
+  // Temporal filter: key frames and anchors are coded from a motion-compensated
+  // weighted mean of themselves and the frames around them (frames on the host only).
+  int tf = 0;                // frames on either side that it takes; 0: off
+  float tf_strength = 0.35f; // how strongly it averages: 1 is the strength of libaom's filter
   // CDEF
   bool cdef = true;            // the constrained directional enhancement filter, after deblocking
   float cdef_strength = 1.0f;  // its strengths against their default, which follows the quantizer
@@ -100,7 +108,7 @@ struct EncoderConfig {
   float ref2_bias = 2.0f;    // bits the long-term reference must save in a block to be chosen
   // B frames: frames no other frame refers to, coded after the frame that
   // follows them. Their blocks choose between the frame before and that one.
-  int bframes = 1;           // the most of them in a row (0 to 3)
+  int bframes = 1;           // the most of them in a row (0 to 15)
   int b_q_offset = 30;       // added to their quantizer
   float b_ref2_bias = 0;     // bits the later frame must save in a block to be chosen
   float b_scene_max = 0.29f; // frames that differ more than this from the frame before them
@@ -113,14 +121,62 @@ struct EncoderConfig {
   bool key_satd = true;      // rank the modes by transformed difference, not by SAD
   int key_round = 96;        // key frames: rounding between level 0 and 1, in 1/256
   bool key_rd_prune = true;  // do not try to split a block that has no residual
-  bool b_pyramid = false;    // three B frames in a row: the middle one is coded first, from
-                             // the frames around the three, and the other two refer to it
-  int b_mid_q_offset = 12;   // added to the quantizer of that middle frame
+  // Inter frames: the entropy coder decides, with the bits it really writes,
+  // which squares become intra blocks, coded as those of key frames are
+  // (every mode, block sizes of their own). 1: anchors, 2: and the B frames
+  // other frames refer to, 3: every inter frame. These frames are coded
+  // between their pixel stage and their loop filters, and their pixel stage
+  // makes no intra blocks.
+  int intra_rd = 0;
+  int intra_rd_modes = 3;        // luma modes it codes on trial
+  float intra_rd_lambda = 0.08f; // weight of bits, in squared quantizer steps
+  float intra_rd_prune = 2.0f;   // no smaller intra blocks where one costs this many times the inter block
+  int intra_rd_min = 3;          // log2 of the smallest intra block it makes
+  float intra_rd_split = 0;      // an intra block with fewer bits than this per 8x8 is not split
+  bool b_pyramid = false;    // three or more B frames in a row: the middle one is coded
+                             // first, from the frames around them, and the frames of each
+                             // half refer to it, halved in the same way
+  int b_mid_q_offset = 12;   // added to the quantizer of that middle frame; the frames
+                             // in between get offsets between this and b_q_offset
   int b_share_passes = 0;    // sharing passes of a B frame after the compound decision, in
                              // which blocks also take the vector pairs of compound neighbours
   bool ref2_search = false;  // the second reference of a frame gets a motion search of its
                              // own; without it a block only tries the zero vector and its
                              // vector into the first reference, stretched to the distance
+  // Order hints: frames carry their place in the order they are shown in,
+  // which the two tools below need.
+  bool order_hint = false;
+  bool skip_mode = false;    // B frames: a compound block that takes both vectors from its
+                             // neighbours and has no residual is a single symbol
+  bool ref_mvs = false;      // the vectors of the references, carried along their motion
+                             // to the frame, predict the vectors of its blocks
+  // Loop restoration, after CDEF.
+  int restoration = 0;       // 0 off; filters the units may use: 1 Wiener and self-guided,
+                             // 2 self-guided only, 3 Wiener only
+  int lr_unit = 256;         // size of a restoration unit in luma samples: 64, 128 or 256
+  int lr_uv_shift = 0;       // 1: chroma units are half that size
+  float lr_lambda = 0.1f;    // weight of bits when the units are chosen, in squared
+                             // quantizer steps
+  uint32_t lr_fuzz = 0;      // testing: random types, unit sizes and parameters (implies
+                             // restoration)
+  // Transform types of inter blocks. With either set, frames have
+  // reduced_tx_set 0 (which also changes how intra blocks code their type).
+  int tx_types = 0;          // the luma transform blocks of inter blocks choose their type by
+                             // cost from 1: DCT/ADST (4), 2: also FLIPADST (9), 3: also IDTX
+                             // (10), 4: all 16, 5: all but IDTX; 0: DCT_DCT only
+  uint32_t tx_type_fuzz = 0; // testing: type N - 1 wherever it is allowed (1..16), or random
+                             // types (above 16, the seed)
+  // Interpolation filters of inter frames: 0 EIGHTTAP, 1 EIGHTTAP_SMOOTH,
+  // 2 EIGHTTAP_SHARP, 3 BILINEAR for every block; -1 every frame chooses one
+  // after its motion decisions; 4 every block chooses one; -2 every frame
+  // chooses between one filter and its blocks choosing.
+  int interp = 0;
+  int interp_fuzz = 0;       // testing: blocks take filters at random (with interp 4)
+  int interp_search = 0;     // when the filters are chosen: the one the motion decisions use
+  float interp_bias = 1.0f;  // bits a block is taken to pay for naming its filter
+  int hp_mv = 0;             // inter frames whose quantizer is below this use 1/8-sample
+                             // motion vectors; 0: none
+  float hp_bias = 0;         // bits a vector must save to take the 1/8-sample step
 };
 
 // For how many calls of encode() after the one that takes it a frame in GPU
@@ -155,6 +211,7 @@ struct FrameStats {
   size_t intra_bits = 0, intra_area = 0;  // their bits; the luma samples they cover
   int ref2 = 0;                      // blocks that use the second reference
   int comp = 0;                      // blocks that use the mean of both
+  int skip_modes = 0;                // of those, skip mode blocks
   bool gold = false;                 // the frame became the long-term reference
 };
 
@@ -162,6 +219,8 @@ struct InterData;
 struct InterParams;
 class InterStage;
 class ThreadPool;
+class Lookahead;
+struct LowRes;
 
 class Encoder {
  public:
@@ -204,16 +263,21 @@ class Encoder {
   // The reconstructions the references are taken from, by the number of
   // the picture (InterParams::pic_ref), and the frame being coded, whose
   // buffer is swapped with that of its picture when it is done.
-  Frame hpic_[5], recon_;  // as many as a stage keeps (INTER_PICS)
+  Frame hpic_[7], recon_;  // as many as a stage keeps (INTER_PICS)
   int shown_pic_ = 0;
   // Per 4x4 unit: log2 of the block side, luma mode, skip flag, reference frame.
   std::vector<uint8_t> mi_bl_, mi_ymode_, mi_skip_, mi_ref_;
   std::vector<uint8_t> mi_ref2_;    // per 4x4 unit: second reference of a compound block, else 0
+  std::vector<uint8_t> mi_skip_mode_;  // per 4x4 unit: the block is a skip mode block
   std::vector<int16_t> mi_mv2_;     // and its vector into it
   std::vector<uint8_t> mi_tx_;      // per 4x4 unit: log2 of the luma transform side (InterTxSizes)
   std::vector<int16_t> mi_mv_;      // per 4x4 unit: row, col in 1/8 sample
+  std::vector<uint8_t> mi_filt_;    // per 4x4 unit: interpolation filter (InterpFilters)
+  bool hp_ = false;                 // the frame being entropy-coded has 1/8-sample vectors
   std::vector<uint32_t> mi_stamp_;  // per 4x4 unit: stamp_ of the frame that wrote it
   uint32_t stamp_ = 0;              // counts the frames written
+  // reduced_tx_set of every frame: 0 when inter blocks have transform types.
+  int reduced_tx_set() const { return cfg_.tx_types > 0 || cfg_.tx_type_fuzz ? 0 : 1; }
   int frame_q(bool key, int base) const;
   int pick_q(bool key, int frames);
   void rate_update(bool key, int q, size_t bytes, bool last);
@@ -241,6 +305,7 @@ class Encoder {
     double scene = 0;
     int repeats = 0;  // frames after it that are the same picture
     std::shared_ptr<SbCost> cost;  // with sb_q
+    std::shared_ptr<LowRes> low;   // with la_, for a frame on the host
   };
   // What is done with it. Jobs run in coding order, one in a call.
   enum JobKind { JOB_KEY, JOB_ANCHOR, JOB_B, JOB_REPEAT };
@@ -253,24 +318,33 @@ class Encoder {
     int span = 1;             // an anchor: frames from the anchor before it
     int back = 1, ahead = 1;  // a B frame: frames from the frame before it that it refers to
                               // and to the one after
-    // A B frame of a pyramid: 1 the middle one, which the others refer to and
-    // which is coded first and shown later, 2 the frame before it, 3 the one after.
-    int role = 0;
+    // A B frame of a pyramid (see plan()): how many times its group was
+    // halved to get to it, from 1; the frames it refers to, 0 for the anchors
+    // around the group, else the depth of a frame of the group; whether frames
+    // of the group refer to it; the depth of the hidden frame of the group
+    // that is shown after it, 0 when none is.
+    int depth = 0, past = 0, future = 0, shows = 0;
+    bool kept = false;
+    int q_offset = 0;         // a B frame: added to the quantizer of its group
     std::vector<float> boost;  // a key frame or anchor, with sb_q: see sb_boost
+    std::vector<Waiting> tf;   // a key frame or anchor, with tf: the frames it is filtered with
   };
   // A frame whose pixel stage has been started: what entropy coding needs.
   struct Coded {
     bool valid = false;
     JobKind kind = JOB_ANCHOR;
     bool hidden = false, last_b = false, gold = false;
-    bool show_mid = false;   // the middle frame of the pyramid is shown after it
+    int depth = 0;           // a B frame of a pyramid: Job::depth
+    int shows = 0;           // and Job::shows
     bool group_last = true;  // the rate control has seen all of its group with it
     uint64_t index = 0;
     int q = 0, rate_q = 0;   // quantizer; the one the rate control relates its bits to
     int pic = 0, slot = 0;   // where its reconstruction is: picture here, slot of the decoder
     int cdf_slot = 0;        // slot of the frame coded before it, whose CDFs it starts from
     FrameParams fp;          // reference slots, refresh_frame_flags, show_frame
+    uint8_t slot_hint[NUM_REF_FRAMES] = {};  // order hints of the slots before the frame
     InterData* data = nullptr;
+    bool ird = false;        // its intra blocks are decided while it is coded (intra_rd)
     const uint8_t* sb_q = nullptr;  // per superblock: its quantizer; null: q for all
     double ms_pixel = 0, scene = 0;
     int repeats = 0;
@@ -288,6 +362,20 @@ class Encoder {
   std::deque<Waiting> ahead_; // the lookahead: frames that have come in and are not planned yet
   std::deque<Waiting> look_;  // frames that wait for the frame that is coded before them
   std::vector<float> sb_boost(const Waiting& f, size_t after) const;
+  // sb_q_analysis > 0 or tf: the lookahead analysis, and the latest key frame
+  // or anchor it was run for.
+  std::unique_ptr<Lookahead> la_;
+  std::shared_ptr<LowRes> la_prev_;
+  uint64_t la_prev_index_ = 0;
+  uint64_t la_gold_index_ = 0;  // of the latest long-term reference
+  Frame la_src_;  // a frame that came in GPU memory, on the host
+  std::vector<float> la_boost(const Waiting& f, int k, std::vector<float>* mid);
+  // tf: the latest frames that were planned, from the latest key frame on;
+  // the filtered frame; the frame before filtering, which the PSNR compares with.
+  std::deque<Waiting> tf_past_;
+  std::vector<Waiting> tf_near(const Waiting& f, int k) const;
+  Frame tf_frame_;
+  const Frame* psnr_src_ = nullptr;
   std::deque<Job> jobs_;
   std::deque<Unit> ready_;
   std::vector<std::shared_ptr<Frame>> copies_;  // of frames on the host; those in use are shared
@@ -296,15 +384,34 @@ class Encoder {
   uint64_t anchor_index_ = 0;     // index of the latest frame that is a key frame or an anchor
   std::vector<uint8_t> held_;     // the coded hidden anchor, which goes out with the next frame
   Shown hidden_, last_shown_;     // that anchor; the latest key frame or anchor that is written
-  Shown hidden_mid_;              // the hidden middle frame of a pyramid
+  Shown hidden_lvl_[4];           // the latest hidden frame of each depth of a pyramid
   int group_q_ = 0;               // quantizer the rate control gave the latest anchor
   // Where the reconstructions are: pictures of the latest anchor (or key
   // frame), of the one before and of the long-term reference; slots of the
   // decoder of the first two and of the frame coded last.
   int pic_a_ = 0, pic_p_ = 0, pic_gold_ = 0;
-  int pic_mid_ = 0;  // picture of the middle frame of the pyramid
+  int pic_lvl_[4] = {};  // pictures of the frames of a pyramid that others refer to, by depth
   int slot_a_ = 0, slot_p_ = 0, slot_coded_ = 0;
-  bool stage_valid_[5] = {};  // the stage has the picture
+  // With order hints: the hint of the frame in each slot of the decoder; of
+  // the frame being entropy-coded, which reference names are of frames shown
+  // after it, and whether its blocks say if they are skip mode blocks.
+  enum { kOrderHintBits = 8 };
+  uint8_t slot_hint_[NUM_REF_FRAMES] = {};
+  uint64_t hint_base_ = 0;  // index of the latest key frame
+  uint8_t sign_bias_[NUM_REF_FRAMES] = {};
+  bool skip_mode_ = false;
+  bool use_mf_ = false;  // its blocks take predictors from the motion field (InterData::mf)
+  // With ref_mvs: what the frame in each slot saved for the motion field of
+  // later frames: its picture in the stage, and the hints its reference names
+  // had (by name); none for a key frame.
+  struct SlotMotion {
+    bool inter = false;
+    int pic = 0;
+    uint8_t hint[NUM_REF_FRAMES] = {};
+  };
+  SlotMotion slot_motion_[NUM_REF_FRAMES];
+  void plan_motion_field(const FrameParams& fp, const uint8_t* slot_hint, InterParams& ip) const;
+  bool stage_valid_[7] = {};  // the stage has the picture
   void accept(const Frame* host, const DeviceFrame* device);
   void plan(bool flushing);
   bool step(bool flushing);
@@ -342,6 +449,12 @@ class Encoder {
   CdefParams cdef_params(int q, bool key) const;
   void cdef_key_frame(const CdefParams& p);
   Frame cdef_in_;  // key frames: the deblocked frame, which the filter reads
+  // Loop restoration
+  LrParams lr_params(uint64_t index) const;
+  void lr_key_frame(const Frame& src, int q, uint64_t index, bool cdef);
+  Frame lr_in_;                   // key frames: the frame after CDEF, which the filter reads
+  LrFrame key_lr_;                // key frames: the units
+  std::vector<int64_t> lr_part_, lr_sum_;  // key frames: what the search sums
   // The CDFs the frame coded last ended with (those of its largest tile).
   std::unique_ptr<struct TileCdfs> saved_cdfs_;
   bool have_saved_cdfs_ = false;

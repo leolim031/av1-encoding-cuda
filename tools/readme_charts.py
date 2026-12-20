@@ -29,7 +29,7 @@ THEMES = {
 # The charts show the seconds one minute of 30 fps video takes (1800 frames).
 FPS = {
     "ours": ((240 + 243) / 2, 80),
-    "ours_max": ((109 + 63) / 2, 27),
+    "ours_max": ((6 + 4) / 2, 2),
     "nvenc": ((264 + 269) / 2, 67),
     "svt10": ((239 + 170) / 2, 29),
     "svt8": ((142 + 81) / 2, 23),
@@ -39,18 +39,18 @@ FPS = {
 # Size at the same VMAF (4 HD clips, 60 frames), x264 medium = 100. From the
 # BD-rates of av1cuda against each encoder in docs/comparison.md: the default
 # preset is -0.6% against x264 medium, so an encoder X is 99.4 / (1 + d_X).
-# The native AV1 of RTX 40/50 is the estimate of that page: --preset max uses
-# 12-25% more than it.
+# The native AV1 of RTX 40/50 is the estimate of that page: --preset max is
+# between 4% less and 5% more than it.
 SIZE_ROWS = [  # key, kind, value or (low, high)
     ("h264_nvenc", "nvenc", 99.4 / 0.922),
     ("x264", "cpu", 100.0),
     ("ours", "ours", 99.4),
     ("nvenc", "nvenc", 99.4 / 1.131),
-    ("ours_max", "ours", 100 * (1 - 0.151)),
     ("x265", "cpu", 99.4 / 1.197),
     ("svt10", "svt", 99.4 / 1.214),
+    ("ours_max", "ours", 100 * (1 - 0.262)),
     ("svt8", "svt", 99.4 / 1.452),
-    ("rtx40", "est", (84.9 / 1.25, 84.9 / 1.12)),
+    ("rtx40", "est", (73.8 / 1.05, 73.8 / 0.96)),
 ]
 
 TEXT = {
@@ -81,8 +81,8 @@ TEXT = {
                    h264_nvenc="H.264 · 显卡硬件编码", rtx40="AV1 · 这台机器没有"),
     ),
 }
-TIME_ORDER = [("nvenc", "nvenc"), ("ours", "ours"), ("svt10", "svt"), ("svt8", "svt"), ("ours_max", "ours"),
-              ("x265", "cpu")]
+TIME_ORDER = [("nvenc", "nvenc"), ("ours", "ours"), ("svt10", "svt"), ("svt8", "svt"), ("x265", "cpu"),
+              ("ours_max", "ours")]
 
 # Frames per second from start to exit of the process, file reading and
 # writing included. 1080p: pedestrian_area, crowd_run, mandelbrot with noise.

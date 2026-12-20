@@ -70,7 +70,7 @@ class InterGpu : public InterStage {
     if (prof_ && frames_) {
       static const char* const names[PHASES] = {"pyramid", "search",  "merge",  "refine",  "share",
                                                 "residual", "deblock", "cdef",   "intra",
-                                                "upload",   "download"};
+                                                "lr",       "upload",  "download"};
       double total = 0;
       for (double v : ms_) total += v;
       fprintf(stderr, "gpu profile, ms per frame over %d frames (total %.3f):\n", frames_,
@@ -85,6 +85,7 @@ class InterGpu : public InterStage {
     for (Out& o : outs_) {
       if (o.computed) cudaEventDestroy(o.computed);
       if (o.fetched) cudaEventDestroy(o.fetched);
+      if (o.lr_ftype_host) cudaFreeHost(o.lr_ftype_host);
     }
     if (uploaded_) cudaEventDestroy(uploaded_);
     if (work_) cudaStreamDestroy(work_);
@@ -169,12 +170,20 @@ class InterGpu : public InterStage {
     sbq_host_.resize(sbs_ * 3);
     // Intra blocks in inter frames.
     for (Out& o : outs_) o.intra = alloc<uint8_t>(units);
+    // Interpolation filters.
+    for (Out& o : outs_) o.filt = alloc<uint8_t>(units + 1);
+    fcost_ = alloc<int64_t>((sbs_ + 1) * IK_FILT_SUMS);
     icand_ = alloc<uint8_t>(units);
     iwave_ = alloc<uint8_t>(units);
     inw_ = alloc<uint8_t>((size_t)(layout_.p[0].stride >> 6) * (layout_.p[0].rows >> 6));
     isad_ = alloc<uint16_t>(units * 8);
     ucost_ = alloc<int64_t>(units);
     for (int pl = 0; pl < 3; pl++) ipred_[pl] = alloc<uint8_t>(plane_bytes_[pl]);
+    // The motion field.
+    for (auto& v : mfs_ref_) v = alloc<uint8_t>(units);
+    for (auto& v : mfs_mv_) v = alloc<int16_t>(units * 2);
+    mf_key_ = alloc<uint32_t>(units);
+    for (Out& o : outs_) o.mf = alloc<int16_t>(units * 4);
     if (failed_) {
       *err = "out of GPU memory";
       return false;
@@ -264,6 +273,39 @@ class InterGpu : public InterStage {
         c.cdef[pl] = c.rec[pl];
         c.rec[pl] = deblocked_[pl];
       }
+    // Loop restoration: CDEF writes a buffer of its own, and the filter the
+    // picture.
+    if (c.lr_on) {
+      if (!lr_part_) {
+        const size_t units = (size_t)lr_units_max(c.width, c.height);
+        for (int pl = 0; pl < 3; pl++) lr_in_[pl] = alloc<uint8_t>(plane_bytes_[pl]);
+        lr_part_ = alloc<int64_t>((size_t)3 * c.w8 * c.h8 * LR_PART);
+        lr_sum_ = alloc<int64_t>(3 * units * LR_SUM);
+        for (Out& s : outs_) {
+          for (int pl = 0; pl < 3; pl++) s.lr_unit[pl] = alloc<LrUnit>(units);
+          s.lr_ftype = alloc<uint8_t>(4);
+          if (cudaMallocHost((void**)&s.lr_ftype_host, 8) != cudaSuccess) failed_ = true;
+        }
+        if (failed_) {
+          fprintf(stderr, "error: out of GPU memory\n");
+          exit(1);
+        }
+      }
+      for (int pl = 0; pl < 3; pl++) {
+        if (c.cdef_on) {
+          c.lr_dst[pl] = c.cdef[pl];
+          c.cdef[pl] = lr_in_[pl];
+        } else {
+          c.lr_dst[pl] = c.rec[pl];
+          c.rec[pl] = deblocked_[pl];
+        }
+        c.lr_unit[pl] = o.lr_unit[pl];
+      }
+      c.lr_ftype = o.lr_ftype;
+      c.lr_part = lr_part_;
+      c.lr_sum = lr_sum_;
+      c.lr_units_max = lr_units_max(c.width, c.height);
+    }
     c.cdef_skip = cdef_skip_;
     c.cdef_sse = cdef_sse_;
     c.cdef_idx = o.cdef_idx;
@@ -286,7 +328,46 @@ class InterGpu : public InterStage {
       }
     }
 
+    if (c.mf_on) {  // the motion field
+      for (int s = 0; s < c.mf_n; s++) {
+        c.mf_src_ref[s] = mfs_ref_[p.mf_src[s].pic];
+        c.mf_src_mv[s] = mfs_mv_[p.mf_src[s].pic];
+      }
+      c.mf_key = mf_key_;
+      c.mf = o.mf;
+      c.mf_save_ref = mfs_ref_[out_];
+      c.mf_save_mv = mfs_mv_[out_];
+    }
+
     const size_t units = (size_t)c.w8 * c.h8;
+    if (p.any_tx_types()) {  // transform types; the buffers are made when first used
+      if (!tcost_) {
+        for (auto& t : tcol_) t = alloc<int32_t>(plane_bytes_[0]);
+        tcost_ = alloc<int64_t>((size_t)layout_.p[0].rows * c.w8 * IK_TXT_MAX);
+        for (Out& s : outs_) s.txt = alloc<uint8_t>(units);
+        txt_scan_ = alloc<uint16_t>(2 * TxTypeTables::SCAN_SIZE);
+        if (failed_) {
+          fprintf(stderr, "error: out of GPU memory\n");
+          exit(1);
+        }
+        const TxTypeTables& tt = tx_type_tables();
+        cudaMemcpy(txt_scan_, tt.inv_mrow, sizeof(tt.inv_mrow), cudaMemcpyHostToDevice);
+        cudaMemcpy(txt_scan_ + TxTypeTables::SCAN_SIZE, tt.inv_mcol, sizeof(tt.inv_mcol), cudaMemcpyHostToDevice);
+      }
+      c.txt = o.txt;
+      for (int k = 0; k < 4; k++) c.tcol[k] = tcol_[k];
+      c.tcost = tcost_;
+      for (int n = 2; n <= 4; n++) {
+        c.iscan_mrow[n] = txt_scan_ + TxTypeTables::scan_offset(n);
+        c.iscan_mcol[n] = txt_scan_ + TxTypeTables::SCAN_SIZE + TxTypeTables::scan_offset(n);
+      }
+    }
+    // Interpolation filters: the frame's, unless it chooses them.
+    d.filt[units] = (uint8_t)c.filt;
+    if (inter_filt_chosen(p)) {
+      c.ifilt = o.filt;
+      c.fcost = fcost_;
+    }
     if (p.fuzz_seed) {
       fuzz_decisions(p, d);
       up(o.blk, d.blk.data(), units);
@@ -299,8 +380,12 @@ class InterGpu : public InterStage {
     cudaEventRecord(uploaded_, work_);
     tock(PH_UPLOAD);
     group_phase_ = p.fuzz_seed == 0 ? 0 : IK_PHASE_RESIDUAL;
-    ik_frame(c, p.share_passes, p.fuzz_seed == 0, *this);
+    ik_frame(c, p.share_passes, p.fuzz_seed == 0, *this, p.hold != 0);
     cudaEventRecord(o.computed, work_);
+    if (p.hold) {
+      held_ = c;
+      held_out_ = &o;
+    }
 
     // The results follow on the other stream once the kernels are done.
     cudaStreamWaitEvent(fetch_, o.computed, 0);
@@ -312,12 +397,17 @@ class InterGpu : public InterStage {
     }
     down(d.tx.data(), o.tx, units);
     down(d.sad.data(), o.sad, units * sizeof(uint32_t));
-    if (c.cdef_on && c.cdef_bits) down(d.cdef_idx.data(), o.cdef_idx, sbs_);
+    if (!p.hold) down_filters(c, o, d);
+    o.lr_on = c.lr_on && !p.hold;
     if (p.intra) down(d.intra.data(), o.intra, units);
+    if (c.mf_on) down(d.mf.data(), o.mf, units * 4 * sizeof(int16_t));
+    if (c.txt) down(d.txt.data(), o.txt, units);
+    if (c.ifilt) down(d.filt.data(), o.filt, units + 1);
     for (int pl = 0; pl < 3; pl++) {
       down(d.coef[pl].data(), o.coef[pl], plane_bytes_[pl] * sizeof(int16_t));
       down(d.eob[pl].data(), o.eob[pl], units * sizeof(uint16_t));
-      if (recon) down(recon->p[pl].data.data(), pic_[out_][pl], plane_bytes_[pl]);
+      // A held frame: the one before the filters.
+      if (recon) down(recon->p[pl].data.data(), p.hold ? c.rec[pl] : pic_[out_][pl], plane_bytes_[pl]);
     }
     cudaEventRecord(o.fetched, fetch_);
     o.d = &d;
@@ -341,6 +431,8 @@ class InterGpu : public InterStage {
     const auto tf = std::chrono::steady_clock::now();
     check(cudaEventSynchronize(o->fetched));
     wait_ms_[2] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count();
+    if (o->lr_on)
+      for (int pl = 0; pl < 3; pl++) d.lr.p.type[pl] = o->lr_ftype_host[pl];
     uint64_t sad = 0;
     for (int uy = 0; uy < d.h8; uy++)
       for (int ux = 0; ux < d.w8; ux++) {
@@ -354,6 +446,44 @@ class InterGpu : public InterStage {
       ms_[PH_DOWNLOAD] += std::chrono::duration<double, std::milli>(t1 - t0_).count();
     }
     frames_++;
+  }
+
+  // What the loop filters leave for the host.
+  template <class O>  // Out, which is declared further down
+  void down_filters(const InterCtx& c, O& o, InterData& d) {
+    if (c.cdef_on && c.cdef_bits) down(d.cdef_idx.data(), o.cdef_idx, sbs_);
+    if (c.lr_on) {
+      for (int pl = 0; pl < 3; pl++)
+        down(d.lr.unit[pl].data(), o.lr_unit[pl], (size_t)c.lr_cols[pl] * c.lr_rows[pl] * sizeof(LrUnit));
+      cudaMemcpyAsync(o.lr_ftype_host, o.lr_ftype, 4, cudaMemcpyDeviceToHost, fetch_);
+    }
+  }
+
+  void resume(InterData& d, Frame* recon, bool keep) override {
+    const InterCtx& c = held_;
+    Out& o = *held_out_;
+    const size_t units = (size_t)c.w8 * c.h8;
+    // What the caller may have changed.
+    up(o.blk, d.blk.data(), units);
+    up(o.tx, d.tx.data(), units);
+    up(o.intra, d.intra.data(), units);
+    for (int pl = 0; pl < 3; pl++) {
+      up(o.eob[pl], d.eob[pl].data(), units * sizeof(uint16_t));
+      up(c.rec[pl], recon->p[pl].data.data(), plane_bytes_[pl]);
+    }
+    ctx_ = &c;
+    group_phase_ = IK_PHASE_RESIDUAL + 1;
+    ik_frame_filters(c, *this, true);
+    cudaEventRecord(o.computed, work_);
+    cudaStreamWaitEvent(fetch_, o.computed, 0);
+    down_filters(c, o, d);
+    if (keep)
+      for (int pl = 0; pl < 3; pl++) down(recon->p[pl].data.data(), pic_[out_][pl], plane_bytes_[pl]);
+    cudaEventRecord(o.fetched, fetch_);
+    cudaStreamQuery(fetch_);
+    check(cudaEventSynchronize(o.fetched));
+    if (c.lr_on)
+      for (int pl = 0; pl < 3; pl++) d.lr.p.type[pl] = o.lr_ftype_host[pl];
   }
 
   bool set_device_source(const uint8_t* const plane[3]) override {
@@ -506,6 +636,14 @@ class InterGpu : public InterStage {
     cudaEvent_t computed = nullptr, fetched = nullptr;
     InterData* d = nullptr;  // where they go, until finish()
     uint8_t* cdef_idx = nullptr;  // CDEF: strength set per superblock
+    int16_t* mf = nullptr;        // InterData::mf
+    // Loop restoration: the units, the types of the planes and where those go.
+    LrUnit* lr_unit[3] = {};
+    uint8_t* lr_ftype = nullptr;
+    uint8_t* lr_ftype_host = nullptr;  // page-locked
+    int lr_on = 0;
+    uint8_t* txt = nullptr;       // transform types: InterData::txt
+    uint8_t* filt = nullptr;      // InterData::filt
   };
   Out outs_[2];
   int set_ = 0;  // index in outs_ of the frame begun last
@@ -526,6 +664,8 @@ class InterGpu : public InterStage {
   int16_t* qmv_ = nullptr;
   uint32_t* colsse_ = nullptr;
   const InterCtx* ctx_ = nullptr;
+  InterCtx held_;            // the frame that waits for resume()
+  Out* held_out_ = nullptr;  // and its results
   uint16_t* scan_ = nullptr;
   // CDEF
   uint8_t* deblocked_[3] = {};  // the frame before the filter
@@ -541,6 +681,19 @@ class InterGpu : public InterStage {
   uint16_t* isad_ = nullptr;
   int64_t* ucost_ = nullptr;
   uint8_t* ipred_[3] = {};
+  // The motion field: what the frame of each picture saved.
+  uint8_t* mfs_ref_[INTER_PICS] = {};
+  int16_t* mfs_mv_[INTER_PICS] = {};
+  uint32_t* mf_key_ = nullptr;
+  // Loop restoration.
+  uint8_t* lr_in_[3] = {};  // the frame after CDEF
+  int64_t* lr_part_ = nullptr;
+  int64_t* lr_sum_ = nullptr;
+  // Transform types, allocated when first used.
+  int32_t* tcol_[4] = {};
+  int64_t* tcost_ = nullptr;
+  uint16_t* txt_scan_ = nullptr;  // TxTypeTables::inv_mrow, then inv_mcol
+  int64_t* fcost_ = nullptr;  // InterCtx::fcost
   std::chrono::steady_clock::time_point t0_;
   double ms_[PHASES] = {};
   double wait_ms_[3] = {};  // host time in begin() before and in its wait, and in finish()

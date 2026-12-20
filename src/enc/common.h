@@ -11,6 +11,7 @@
 #endif
 
 #include "av1c_spec_tables.h"
+#include "../av1/restoration.h"
 
 namespace av1c {
 
@@ -70,9 +71,23 @@ struct InterData {
   // mv into reference 0 and mv2 into reference 1.
   std::vector<uint8_t> ref;
   std::vector<int16_t> mv2;      // per unit: row, col in 1/8 sample (even)
+  // The motion field of the frame, when it has one (InterParams::mf): per
+  // unit row and col of the projected vector into reference 0, then into
+  // reference 1; row -32768: none.
+  std::vector<int16_t> mf;
+  // With transform types (InterParams::any_tx_types): per unit, the type of
+  // the luma transform block that starts there.
+  std::vector<uint8_t> txt;
   // What the encoder says of the frame; the entropy coder reads it.
   int refs = 1;                  // references a block chooses from
   bool comp = false;             // blocks may be compound blocks
+  // Loop restoration: the encoder sets lr.p (enable, unit sizes) and the
+  // grid, the pixel stage the types of the planes and the units.
+  LrFrame lr;
+  // Interpolation filters: per unit the filter of its block, and after the
+  // units (filt[w8 * h8]) the interpolation_filter of the frame, 4 for
+  // SWITCHABLE; the units only count then.
+  std::vector<uint8_t> filt;
 
   void alloc(int mi_cols, int mi_rows, const int stride[3], const int rows[3]) {
     sbw = (mi_cols + 15) >> 4;
@@ -86,6 +101,9 @@ struct InterData {
     tx.assign((size_t)w8 * h8, 3);
     sad.assign((size_t)w8 * h8, 0);
     intra.assign((size_t)w8 * h8, 0);
+    mf.assign((size_t)w8 * h8 * 4, 0);
+    txt.assign((size_t)w8 * h8, 0);
+    filt.assign((size_t)w8 * h8 + 1, 0);
     for (int p = 0; p < 3; p++) {
       coef_stride[p] = stride[p];
       coef[p].assign((size_t)stride[p] * rows[p], 0);

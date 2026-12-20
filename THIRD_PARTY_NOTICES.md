@@ -7,7 +7,10 @@ from other projects, which keep their own terms.
 
 The arithmetic of the range coder in `src/av1/entropy.h` is a port of the
 daala entropy encoder in libaom (`aom_dsp/entenc.c`, `entenc.h`, `prob.h`),
-and `tools/libaom_trace.patch` is a patch against libaom. libaom is subject
+and `tools/libaom_trace.patch` is a patch against libaom. The temporal filter
+in `src/enc/lookahead.cpp` (`Lookahead::filter`, `plane_noise`) follows the
+noise estimate and the sample weights of libaom's (`av1/encoder/temporal_filter.c`).
+libaom is subject
 to the BSD 2-Clause License below and to the Alliance for Open Media Patent
 License 1.0 (https://aomedia.org/license/patent-license/).
 

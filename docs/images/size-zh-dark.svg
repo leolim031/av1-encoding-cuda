@@ -28,25 +28,25 @@
 <text x="202.0" y="230.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">HEVC · 显卡硬件编码</text>
 <path d="M214.0,209.0 h435.0 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-435.0 Z" fill="#e76624"/>
 <text x="661.0" y="223.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="400">88</text>
-<text x="202.0" y="257.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="700">av1cuda --preset max</text>
-<text x="202.0" y="272.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">AV1 · 文件最小的档</text>
-<path d="M214.0,251.0 h420.0 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-420.0 Z" fill="#338ced"/>
-<text x="646.0" y="265.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="700">85</text>
-<text x="202.0" y="299.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="400">x265 medium</text>
-<text x="202.0" y="314.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">HEVC · CPU</text>
-<path d="M214.0,293.0 h410.8 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-410.8 Z" fill="#a371f7"/>
-<text x="636.8" y="307.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="400">83</text>
-<text x="202.0" y="341.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="400">SVT-AV1 preset 10</text>
-<text x="202.0" y="356.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">AV1 · CPU</text>
-<path d="M214.0,335.0 h404.9 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-404.9 Z" fill="#00a888"/>
-<text x="630.9" y="349.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="400">82</text>
+<text x="202.0" y="257.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="400">x265 medium</text>
+<text x="202.0" y="272.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">HEVC · CPU</text>
+<path d="M214.0,251.0 h410.8 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-410.8 Z" fill="#a371f7"/>
+<text x="636.8" y="265.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="400">83</text>
+<text x="202.0" y="299.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="400">SVT-AV1 preset 10</text>
+<text x="202.0" y="314.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">AV1 · CPU</text>
+<path d="M214.0,293.0 h404.9 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-404.9 Z" fill="#00a888"/>
+<text x="630.9" y="307.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="400">82</text>
+<text x="202.0" y="341.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="700">av1cuda --preset max</text>
+<text x="202.0" y="356.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">AV1 · 文件最小的档</text>
+<path d="M214.0,335.0 h364.6 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-364.6 Z" fill="#338ced"/>
+<text x="590.6" y="349.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="700">74</text>
 <text x="202.0" y="383.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="400">SVT-AV1 preset 8</text>
 <text x="202.0" y="398.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">AV1 · CPU，更慢的档</text>
 <path d="M214.0,377.0 h337.9 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-337.9 Z" fill="#00a888"/>
 <text x="563.9" y="391.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="400">68</text>
 <text x="202.0" y="425.0" font-size="12.5" fill="#f0f6fc" text-anchor="end" font-weight="400">RTX 40/50 硬件 AV1</text>
 <text x="202.0" y="440.0" font-size="11" fill="#9198a1" text-anchor="end" font-weight="400">按公开数据推算</text>
-<path d="M214.0,419.0 h374.6 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-374.6 Z" fill="#6e7681" fill-opacity="0.25" stroke="#6e7681" stroke-width="1.5" stroke-dasharray="4 3"/>
-<text x="600.6" y="433.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="400">≈ 68–76</text>
+<path d="M214.0,419.0 h380.0 q4.0,0 4.0,4.0 v10.0 q0,4.0 -4.0,4.0 h-380.0 Z" fill="#6e7681" fill-opacity="0.25" stroke="#6e7681" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="606.0" y="433.0" font-size="12.5" fill="#f0f6fc" text-anchor="start" font-weight="400">≈ 70–77</text>
 <line x1="214.0" y1="74.0" x2="214.0" y2="450.0" stroke="#474747" stroke-width="1"/>
 </svg>

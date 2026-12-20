@@ -44,11 +44,12 @@ def make_clip(name, source, vf, frames):
 
 
 EXTRA = []
+ALWAYS = []  # --extra: options of every encode
 
 
 def check(clip, opts, frames, label):
     ivf, recon = WORK / "t.ivf", WORK / "recon.yuv"
-    out = run([ENC, "-i", clip, "-o", ivf, "--recon", recon, "--frames", frames] + opts + EXTRA)
+    out = run([ENC, "-i", clip, "-o", ivf, "--recon", recon, "--frames", frames] + opts + EXTRA + ALWAYS)
     want = md5(recon)
     ok = True
     for dec in ("libdav1d", "libaom-av1"):
@@ -80,8 +81,8 @@ def check_nvdec(source, codec, opts, frames, label):
     for name, mode in (("checked", EXTRA), ("a frame ahead", ["--gpu", "--no-psnr"])):
         ivf, ref = WORK / "nv.ivf", WORK / "nv_ref.ivf"
         try:
-            run([ENC, "-i", y4m, "-o", ref] + opts + mode)
-            run([ENC, "-i", stream, "--nvdec", codec, "-o", ivf] + opts + mode)
+            run([ENC, "-i", y4m, "-o", ref] + opts + mode + ALWAYS)
+            run([ENC, "-i", stream, "--nvdec", codec, "-o", ivf] + opts + mode + ALWAYS)
             got = "" if md5(ivf) == md5(ref) else "the streams differ"
         except RuntimeError as e:
             got = str(e).strip().splitlines()[-1][:120]
@@ -98,7 +99,7 @@ def check_parallel(clip, opts, frames, segment, label):
     ok = check(clip, opts + key, frames, label)
     ivf, par = WORK / "t.ivf", WORK / "p.ivf"
     run([ENC, "-i", clip, "-o", par, "--frames", frames, "--parallel", 3, "--segment", segment] +
-        opts + key + [e for e in EXTRA if e != "--gpu-check"] + (["--gpu"] if EXTRA else []))
+        opts + key + [e for e in EXTRA if e != "--gpu-check"] + (["--gpu"] if EXTRA else []) + ALWAYS)
     if md5(par) != md5(ivf):
         ok = False
         print(f"  MISMATCH {label}: --parallel writes other bytes")
@@ -112,7 +113,9 @@ def main():
     ap.add_argument("--only", default="", help="run the cases whose name contains this")
     ap.add_argument("--gpu", action="store_true",
                     help="inter frames on the GPU, each one compared with the CPU reference")
+    ap.add_argument("--extra", default="", help="options added to every encode, to test a tool everywhere")
     args = ap.parse_args()
+    ALWAYS.extend(args.extra.split())
     if args.gpu:
         EXTRA.append("--gpu-check")
     WORK.mkdir(parents=True, exist_ok=True)
@@ -128,10 +131,14 @@ def main():
         "tiny72x40": make_clip("tiny72x40", foreman, "crop=72:40:100:100", 6),
         "w8x8": make_clip("w8x8", foreman, "crop=8:8:100:100", 6),
         "w130x66": make_clip("w130x66", foreman, "crop=130:66:60:60", 6),
+        # One row of restoration units over two rows of superblocks.
+        "w200x80": make_clip("w200x80", foreman, "crop=200:80:40:100", 6),
         # Five frames of the face, then the building site: a scene change.
         "cut": make_clip("cut", foreman, "select='lt(n,5)+gte(n,285)',setpts=N/FRAME_RATE/TB", 14),
         # Every frame two or three times.
         "dup": make_clip("dup", foreman, "fps=75", 20),
+        # More frames than order hints count before they start again.
+        "long96x64": make_clip("long96x64", foreman, "crop=96:64:120:100", 280),
     }
     if not args.quick:
         clips["1080p"] = ped
@@ -395,6 +402,26 @@ def main():
     cases.append(("bus", ["--key-tile-cols-log2", 0, "--key-tile-rows-log2", 0, "--tile-cols-log2", 1,
                           "--tile-rows-log2", 1, "--threads", 4, "--keyint", 3], 7, "key frames one tile"))
     cases.append(("cut", ["--key-rd", 3, "--q", 140], 14, "key rd scene change"))
+
+    # Inter frames whose intra blocks the entropy coder decides.
+    for n in (1, 2, 3):
+        for q in (60, 140, 210):
+            cases.append(("cif", ["--intra-rd", n, "--bframes", 3, "--q", q], 10, f"intra rd {n} q{q}"))
+    cases.append(("bus", ["--intra-rd", 3, "--q", 120, "--threads", 1], 8, "intra rd one thread"))
+    cases.append(("bus", ["--intra-rd", 3, "--q", 120, "--tile-cols-log2", 1, "--tile-rows-log2", 1,
+                          "--threads", 4], 8, "intra rd 2x2 tiles"))
+    cases.append(("bus", ["--intra-rd", 3, "--q", 120, "--tile-cols-log2", 0, "--tile-rows-log2", 0], 8,
+                  "intra rd one tile"))
+    cases.append(("cif", ["--intra-rd", 3, "--cdef", 0, "--deblock", 0], 8, "intra rd no filters"))
+    cases.append(("cif", ["--intra-rd", 3, "--restoration", 1, "--bframes", 3], 10, "intra rd restoration"))
+    cases.append(("cif", ["--intra-rd", 3, "--min-block", 16, "--max-block", 32], 8, "intra rd 16 to 32"))
+    cases.append(("cif", ["--intra-rd", 3, "--intra-rd-min", 16, "--intra-rd-split", 4, "--intra-rd-modes", 6,
+                          "--intra-rd-lambda", 0.2, "--intra-rd-prune", 1.1], 8, "intra rd limits"))
+    cases.append(("bus", ["--intra-rd", 2, "--bframes", 7, "--skip-mode", 1, "--q", 170], 18,
+                  "intra rd pyramid skip mode"))
+    cases.append(("cif", ["--intra-rd", 3, "--bitrate", 300], 12, "intra rd bitrate"))
+    cases.append(("cut", ["--intra-rd", 3, "--q", 140, "--bframes", 3], 14, "intra rd scene change"))
+    cases.append(("cif", ["--intra-rd", 3, "--intra-in-inter", 0], 6, "intra rd without gpu intra"))
     cases.append(("cif", ["--key-rd", 3, "--bitrate", 300, "--keyint", 5], 14, "key rd bitrate 300"))
     for name in ("odd351x287", "tiny72x40", "w8x8", "w130x66"):
         cases.append((name, ["--keyint", 2, "--key-rd", 3, "--q", 90, "--key-tile-cols-log2", -2,
@@ -433,6 +460,87 @@ def main():
     cases.append(("bus", pyramid + best + ["--q", 150, "--b-scene-max", 9], 14, "pyramid cost decisions"))
     for name in ("odd351x287", "tiny72x40", "w8x8", "w130x66"):
         cases.append((name, pyramid + ["--q", 110, "--b-scene-max", 9], 10, f"pyramid {name}"))
+    # Deeper pyramids: 7 and 15 B frames in a row, and what is left of a
+    # group before a key frame or at the end.
+    for n, frames in ((7, 18), (15, 34), (5, 14), (4, 12), (10, 24)):
+        deep = ["--bframes", n, "--b-pyramid", 1, "--b-scene-max", 9]
+        cases.append(("cif", deep + ["--q", 60 + 10 * n], frames, f"deep pyramid {n}"))
+        cases.append(("bus", deep + ["--q", 200 - 8 * n, "--fuzz", 120 + n], frames - 5, f"deep pyramid {n} fuzz"))
+        cases.append(("bus", deep + ["--q", 130, "--keyint", n + 4], frames + 3, f"deep pyramid {n} keyint"))
+    deep = ["--bframes", 7, "--b-pyramid", 1, "--b-scene-max", 9]
+    cases.append(("bus", deep + ["--q", 110], 20, "deep pyramid gated by content"))
+    cases.append(("cif", deep + ["--bitrate", 300], 30, "deep pyramid bitrate 300"))
+    cases.append(("cut", deep + ["--q", 120], 14, "deep pyramid scene change"))
+    cases.append(("dup", deep + ["--q", 100], 20, "deep pyramid repeated frames"))
+    cases.append(("dup", deep + ["--bitrate", 200, "--keyint", 11], 20, "deep pyramid repeated frames bitrate"))
+    cases.append(("dup", ["--bframes", 15, "--b-pyramid", 1, "--q", 120, "--lookahead", 6, "--b-scene-max", 9], 20,
+                  "deep pyramid 15 repeated frames lookahead"))
+    cases.append(("cif", deep + ["--refs", 1, "--q", 130], 12, "deep pyramid without long-term reference"))
+    cases.append(("cif", deep + ["--gold-interval", 3, "--q", 100], 20, "deep pyramid long-term reference every 3"))
+    cases.append(("cif", deep + ["--b-compound", 0, "--cdf-update", 0], 12, "deep pyramid one reference a block"))
+    cases.append(("bus", deep + ["--tile-cols-log2", 1, "--tile-rows-log2", 1, "--threads", 4, "--fuzz", 131],
+                  12, "deep pyramid 2x2 tiles fuzz"))
+    cases.append(("bus", deep + best + ["--q", 150], 14, "deep pyramid cost decisions"))
+    cases.append(("bus", ["--preset", "max", "--bframes", 7, "--q", 130], 20, "deep pyramid preset max"))
+    cases.append(("bus", ["--preset", "max", "--bframes", 15, "--bitrate", 200], 36, "deep pyramid 15 preset max bitrate"))
+    for name in ("odd351x287", "tiny72x40", "w8x8", "w130x66"):
+        cases.append((name, deep + ["--q", 110], 6, f"deep pyramid {name}"))
+    # Order hints, and what needs them: skip mode blocks and the motion field.
+    cases.append(("cif", ["--order-hint", 1, "--q", 100, "--bframes", 0], 8, "order hints no b frames"))
+    cases.append(("bus", ["--order-hint", 1, "--q", 120, "--bframes", 2, "--keyint", 7], 16, "order hints b frames"))
+    cases.append(("long96x64", ["--order-hint", 1, "--skip-mode", 1, "--ref-mvs", 1, "--q", 110, "--keyint", 0,
+                                "--scenecut", 0] + pyramid + ["--b-scene-max", 9], 280, "order hints start again"))
+    cases.append(("long96x64", ["--ref-mvs", 1, "--q", 90, "--keyint", 0, "--scenecut", 0, "--bframes", 0,
+                                "--gold-interval", 40], 270, "order hints start again, far long-term reference"))
+    for n in (1, 2, 3):
+        cases.append(("bus", ["--skip-mode", 1, "--bframes", n, "--q", 80 + 40 * n], 10, f"skip mode {n} b frames"))
+        cases.append(("cif", ["--skip-mode", 1, "--bframes", n, "--q", 60 * n, "--fuzz", 140 + n], 9,
+                      f"skip mode {n} b frames fuzz"))
+    for q in (40, 130, 220):
+        cases.append(("cif", pyramid + ["--skip-mode", 1, "--q", q, "--b-scene-max", 9], 14, f"skip mode pyramid q{q}"))
+    cases.append(("bus", deep + ["--skip-mode", 1, "--q", 150], 18, "skip mode deep pyramid"))
+    cases.append(("bus", ["--skip-mode", 1, "--bframes", 2, "--b-compound", 0, "--q", 120], 9,
+                  "skip mode without compound blocks"))
+    cases.append(("bus", ["--skip-mode", 1, "--bframes", 2, "--refs", 1, "--q", 120], 9,
+                  "skip mode without long-term reference"))
+    cases.append(("dup", pyramid + ["--skip-mode", 1, "--q", 110, "--b-scene-max", 9], 20, "skip mode repeated frames"))
+    cases.append(("bus", pyramid + ["--skip-mode", 1, "--sb-q", 1, "--lookahead", 6, "--cdef-bits", 2, "--q", 140],
+                  14, "skip mode quantizer per superblock"))
+    mf = ["--ref-mvs", 1]
+    for n in (0, 1, 2, 3):
+        cases.append(("bus", mf + ["--bframes", n, "--q", 90 + 30 * n], 10, f"motion field {n} b frames"))
+        cases.append(("cif", mf + ["--bframes", n, "--q", 50 + 50 * n, "--fuzz", 150 + n], 9,
+                      f"motion field {n} b frames fuzz"))
+        cases.append(("bus", mf + ["--bframes", n, "--q", 140, "--keyint", 5 + n, "--gold-interval", 3], 14,
+                      f"motion field {n} b frames keyint"))
+    for q in (30, 120, 230):
+        cases.append(("bus", mf + pyramid + ["--q", q, "--b-scene-max", 9], 14, f"motion field pyramid q{q}"))
+    for seed in (161, 162, 163):
+        cases.append(("bus", mf + deep + ["--skip-mode", 1, "--q", seed, "--fuzz", seed], 14,
+                      f"motion field deep pyramid fuzz seed {seed}"))
+    cases.append(("bus", mf + ["--bframes", 15, "--b-pyramid", 1, "--b-scene-max", 9, "--q", 120], 34,
+                  "motion field deep pyramid 15"))
+    cases.append(("cif", mf + ["--refs", 1, "--bframes", 2, "--q", 120], 10, "motion field without long-term reference"))
+    cases.append(("cif", mf + ["--refs", 1, "--bframes", 0, "--q", 120], 8, "motion field one reference"))
+    cases.append(("cif", mf + ["--cdf-update", 0, "--bframes", 2, "--q", 120], 10, "motion field default cdfs"))
+    cases.append(("cif", mf + ["--b-compound", 0, "--bframes", 3, "--q", 140], 10, "motion field one reference a block"))
+    cases.append(("cif", mf + ["--intra-force", 2, "--bframes", 2, "--q", 100], 9, "motion field intra blocks"))
+    cases.append(("cif", mf + ["--intra-in-inter", 0, "--cdef", 0, "--bframes", 1, "--q", 150], 9, "motion field plain"))
+    cases.append(("bus", mf + ["--tile-cols-log2", 1, "--tile-rows-log2", 1, "--threads", 4, "--bframes", 2,
+                               "--q", 110], 10, "motion field 2x2 tiles"))
+    cases.append(("cif", mf + ["--bitrate", 300, "--bframes", 2], 20, "motion field bitrate 300"))
+    cases.append(("cut", mf + pyramid + ["--q", 120, "--b-scene-max", 9], 14, "motion field scene change"))
+    cases.append(("dup", mf + pyramid + ["--q", 100, "--b-scene-max", 9], 20, "motion field repeated frames"))
+    cases.append(("dup", mf + ["--bframes", 1, "--bitrate", 200, "--keyint", 6], 20,
+                  "motion field repeated frames bitrate"))
+    cases.append(("bus", mf + best + ["--bframes", 2, "--q", 130], 10, "motion field cost decisions"))
+    cases.append(("bus", mf + ["--preset", "max", "--skip-mode", 1, "--q", 120], 18, "motion field preset max"))
+    cases.append(("bus", mf + ["--preset", "max", "--skip-mode", 1, "--bframes", 7, "--bitrate", 150], 26,
+                  "motion field preset max deep pyramid bitrate"))
+    for name in ("odd351x287", "tiny72x40", "w8x8", "w130x66"):
+        cases.append((name, mf + pyramid + ["--skip-mode", 1, "--q", 100, "--b-scene-max", 9], 6,
+                      f"motion field {name}"))
+        cases.append((name, mf + ["--bframes", 0, "--q", 80, "--fuzz", 170], 6, f"motion field {name} fuzz"))
     # The preset for the smallest files: all of the above together.
     for q in (40, 130, 220):
         cases.append(("cif", ["--preset", "max", "--q", q], 14, f"preset max q{q}"))
@@ -493,6 +601,116 @@ def main():
                   f"{sbq} no scene detection"))
     for name in ("odd351x287", "tiny72x40", "w8x8", "w130x66"):
         cases.append((name, ["--sb-q", 1, "--lookahead", 4, "--q", 100], 6, f"{sbq} by lookahead {name}"))
+    # The analysis of the lookahead at 1/2 size (--sb-q-analysis), and the
+    # temporal filter of key frames and anchors.
+    lan = "lookahead analysis"
+    sa = ["--sb-q", 1, "--sb-q-analysis"]
+    cases.append(("bus", sa + [1, "--lookahead", 6, "--q", 120], 14, f"{lan} 1"))
+    cases.append(("bus", sa + [2, "--lookahead", 8, "--bframes", 3, "--b-pyramid", 1, "--q", 140], 16,
+                  f"{lan} 2 pyramid"))
+    cases.append(("bus", sa + [1, "--lookahead", 3, "--bframes", 0, "--q", 120], 10, f"{lan} no b frames"))
+    cases.append(("bus", sa + [1, "--bframes", 2, "--q", 120], 12, f"{lan} without lookahead"))
+    cases.append(("dup", sa + [2, "--lookahead", 6, "--bframes", 3, "--b-pyramid", 1, "--q", 110], 20,
+                  f"{lan} repeated frames"))
+    cases.append(("cut", ["--preset", "max", "--sb-q-analysis", 2, "--q", 120], 14, f"{lan} scene change"))
+    cases.append(("bus", sa + [1, "--lookahead", 20, "--q", 130], 9, f"{lan} longer than the clip"))
+    cases.append(("bus", sa + [2, "--lookahead", 5, "--bitrate", 200, "--keyint", 7], 16, f"{lan} bitrate keyint 7"))
+    cases.append(("cif", sa + [1, "--lookahead", 4, "--scenecut", 0, "--refs", 1, "--sb-q-strength", 3,
+                               "--sb-q-res", 0, "--q", 90], 10, f"{lan} strong"))
+    for name in ("odd351x287", "tiny72x40", "w8x8", "w130x66"):
+        cases.append((name, ["--preset", "max", "--sb-q-analysis", 2, "--q", 100], 6, f"{lan} {name}"))
+    tf = "temporal filter"
+    cases.append(("bus", ["--tf", 2, "--q", 120], 14, f"{tf} 2"))
+    cases.append(("bus", ["--tf", 3, "--bframes", 0, "--q", 120], 10, f"{tf} no b frames"))
+    cases.append(("bus", ["--tf", 1, "--lookahead", 4, "--bframes", 3, "--b-pyramid", 1, "--q", 150], 16,
+                  f"{tf} pyramid"))
+    cases.append(("dup", ["--tf", 2, "--lookahead", 4, "--q", 110], 20, f"{tf} repeated frames"))
+    cases.append(("cut", ["--preset", "max", "--tf", 2, "--q", 120], 14, f"{tf} scene change"))
+    cases.append(("bus", ["--tf", 2, "--lookahead", 3, "--bitrate", 200, "--keyint", 7], 16, f"{tf} bitrate keyint 7"))
+    cases.append(("bus", ["--tf", 2, "--tf-strength", 3, "--q", 220], 8, f"{tf} strong"))
+    cases.append(("cif", ["--tf", 2, "--keyint", 1, "--key-rd", 3, "--q", 100], 4, f"{tf} key frames"))
+    cases.append(("bus", ["--preset", "max", "--tf", 2, "--sb-q-analysis", 2, "--q", 60], 14, f"{tf} preset max q60"))
+    for name in ("odd351x287", "tiny72x40", "w8x8", "w130x66"):
+        cases.append((name, ["--preset", "max", "--tf", 2, "--sb-q-analysis", 1, "--q", 100], 6, f"{tf} {name}"))
+    if not args.quick:
+        cases.append(("1080p", ["--preset", "max", "--sb-q-analysis", 2, "--tf", 2, "--q", 150], 10,
+                      f"{tf} {lan} 1080p"))
+        cases.append(("crowd", ["--preset", "max", "--sb-q-analysis", 1, "--tf", 3, "--bitrate", 6000], 10,
+                      f"{tf} {lan} crowd bitrate"))
+    # Interpolation filters: forced for every block, chosen by the frame, by
+    # every block (is_filter_switchable), at random per block.
+    filt = "interpolation filters"
+    for f in range(4):
+        cases.append(("cif", ["--interp", f, "--q", 50 + 40 * f], 6, f"{filt} forced {f}"))
+        cases.append(("bus", ["--interp", f, "--q", 160 - 30 * f, "--bframes", 2, "--refs", 2], 9,
+                      f"{filt} forced {f} b frames"))
+        cases.append(("bus", ["--interp", f, "--preset", "max", "--q", 120], 10, f"{filt} forced {f} preset max"))
+        cases.append(("cif", ["--interp", f, "--fuzz", 40 + f, "--q", 70], 5, f"{filt} forced {f} fuzz"))
+    for mode in (-1, 4, -2):
+        cases.append(("cif", ["--interp", mode, "--q", 100], 8, f"{filt} mode {mode}"))
+        cases.append(("bus", ["--interp", mode, "--preset", "max", "--q", 150], 14, f"{filt} mode {mode} preset max"))
+        cases.append(("bus", ["--interp", mode, "--fuzz", 60 - mode, "--bframes", 1, "--q", 90], 7,
+                      f"{filt} mode {mode} fuzz"))
+        cases.append(("cif", ["--interp", mode, "--bitrate", 300, "--bframes", 2], 14, f"{filt} mode {mode} bitrate"))
+    cases.append(("bus", ["--interp", -2, "--interp-bias", 0, "--q", 60, "--rd-decide", 15], 8,
+                  f"{filt} either no bias"))
+    rnd = ["--interp-fuzz", 1]
+    for q in (20, 130, 240):
+        cases.append(("cif", rnd + ["--q", q], 6, f"{filt} random q{q}"))
+    cases.append(("bus", rnd + ["--fuzz", 71, "--q", 80], 6, f"{filt} random fuzz"))
+    cases.append(("bus", rnd + ["--intra-force", 2, "--q", 110], 6, f"{filt} random intra blocks"))
+    cases.append(("cif", rnd + ["--refs", 2, "--gold-interval", 2, "--bframes", 0, "--q", 100], 8,
+                  f"{filt} random two references"))
+    cases.append(("bus", rnd + pyramid + best + ["--q", 140, "--b-scene-max", 9], 14, f"{filt} random pyramid"))
+    cases.append(("bus", rnd + ["--tile-cols-log2", 1, "--tile-rows-log2", 1, "--threads", 4, "--q", 120], 6,
+                  f"{filt} random 2x2 tiles"))
+    cases.append(("cif", rnd + ["--bitrate", 300, "--bframes", 3], 14, f"{filt} random bitrate"))
+    cases.append(("cut", rnd + ["--q", 120], 14, f"{filt} random scene change"))
+    cases.append(("bus", rnd + ["--preset", "max", "--q", 100], 14, f"{filt} random preset max"))
+    for name in ("odd351x287", "tiny72x40", "w8x8", "w130x66"):
+        cases.append((name, ["--interp", 2, "--q", 60, "--bframes", 2], 8, f"{filt} sharp {name}"))
+        cases.append((name, rnd + ["--q", 90, "--fuzz", 77], 6, f"{filt} random {name} fuzz"))
+        cases.append((name, ["--interp", -2, "--preset", "max", "--q", 110], 10, f"{filt} either {name} preset max"))
+    # 1/8-sample motion vectors: in every inter frame, or in those below a
+    # quantizer (which the rate control moves across).
+    hp = "eighth sample vectors"
+    for q in (1, 40, 120, 220):
+        cases.append(("cif", ["--hp-mv", 256, "--q", q], 6, f"{hp} q{q}"))
+    for seed in (121, 122, 123):
+        cases.append(("bus", ["--hp-mv", 256, "--fuzz", seed, "--bframes", seed % 4, "--q", seed - 60], 7,
+                      f"{hp} fuzz seed {seed}"))
+    cases.append(("cif", ["--hp-mv", 256, "--fuzz", 124, "--refs", 2, "--gold-interval", 2, "--bframes", 0], 7,
+                  f"{hp} fuzz two references"))
+    cases.append(("bus", ["--hp-mv", 256, "--preset", "max", "--q", 100], 14, f"{hp} preset max"))
+    cases.append(("bus", ["--hp-mv", 256] + pyramid + best + ["--q", 60, "--b-scene-max", 9], 14, f"{hp} pyramid"))
+    cases.append(("cif", ["--hp-mv", 120, "--bitrate", 600, "--bframes", 2], 20, f"{hp} below q120 bitrate"))
+    cases.append(("cif", ["--hp-mv", 90, "--bframes", 3, "--q", 70, "--b-pyramid", 1, "--b-scene-max", 9], 14,
+                  f"{hp} below q90 pyramid"))
+    cases.append(("bus", ["--hp-mv", 256, "--tile-cols-log2", 1, "--tile-rows-log2", 1, "--threads", 4,
+                          "--intra-force", 3, "--q", 80], 6, f"{hp} 2x2 tiles intra blocks"))
+    cases.append(("bus", ["--hp-mv", 256, "--interp-fuzz", 1, "--fuzz", 125, "--q", 90], 6, f"{hp} random filters fuzz"))
+    cases.append(("bus", ["--hp-mv", 256, "--interp", -2, "--preset", "max", "--q", 70], 10, f"{hp} filters chosen"))
+    cases.append(("cut", ["--hp-mv", 256, "--q", 110], 14, f"{hp} scene change"))
+    for name in ("odd351x287", "tiny72x40", "w8x8", "w130x66"):
+        cases.append((name, ["--hp-mv", 256, "--q", 50, "--bframes", 2], 8, f"{hp} {name}"))
+        cases.append((name, ["--hp-mv", 256, "--fuzz", 126, "--interp-fuzz", 1, "--q", 80], 6, f"{hp} {name} fuzz"))
+    # The motion decisions made with another filter than EIGHTTAP, then chosen.
+    fs = "filter of the search"
+    for s, mode in ((1, -1), (2, -2), (3, 4), (2, 4)):
+        cases.append(("bus", ["--interp", mode, "--interp-search", s, "--interp-bias", 4, "--preset", "max",
+                              "--q", 90 + 20 * s], 10, f"{fs} {s} mode {mode} preset max"))
+        cases.append(("odd351x287", ["--interp", mode, "--interp-search", s, "--hp-mv", 128, "--hp-bias", 1,
+                                     "--bframes", 2, "--q", 100], 8, f"{fs} {s} mode {mode} eighths odd"))
+    if not args.quick:
+        cases.append(("1080p", ["--interp", -2, "--interp-search", 2, "--interp-bias", 4, "--hp-mv", 128,
+                                "--hp-bias", 1, "--preset", "max", "--q", 110], 8, f"{fs} 1080p preset max"))
+    if not args.quick:
+        cases.append(("1080p", ["--hp-mv", 256, "--preset", "max", "--q", 100], 8, f"{hp} 1080p preset max"))
+        cases.append(("crowd", ["--hp-mv", 256, "--fuzz", 127, "--threads", 16, "--q", 60], 4, f"{hp} crowd fuzz"))
+    if not args.quick:
+        cases.append(("1080p", ["--interp", -2, "--preset", "max", "--q", 140], 8, f"{filt} 1080p preset max"))
+        cases.append(("crowd", rnd + ["--q", 120, "--threads", 16], 4, f"{filt} random crowd"))
+        cases.append(("1080p", ["--interp", 2, "--q", 100, "--threads", 16, "--bframes", 2], 6, f"{filt} sharp 1080p"))
     if not args.quick:
         cases.append(("1080p", ["--preset", "max", "--sb-q-fuzz", 40, "--q", 140], 8, f"{sbq} 1080p"))
         cases.append(("crowd", ["--sb-q-fuzz", 60, "--q", 170, "--threads", 16], 6, f"{sbq} crowd"))
@@ -504,6 +722,102 @@ def main():
         cases.append(("1080p", pyramid + ["--q", 150, "--threads", 16, "--b-scene-max", 9], 10, "pyramid 1080p"))
         cases.append(("1080p", ["--preset", "max", "--q", 150], 10, "preset max 1080p"))
         cases.append(("crowd", ["--preset", "max", "--bitrate", 6000], 10, "preset max crowd bitrate"))
+        cases.append(("1080p", ["--preset", "max", "--bframes", 7, "--q", 150], 12, "deep pyramid 1080p"))
+        cases.append(("crowd", ["--preset", "max", "--bframes", 15, "--ref-mvs", 1, "--skip-mode", 1, "--q", 170],
+                      18, "motion field deep pyramid crowd"))
+        cases.append(("1080p", mf + ["--preset", "max", "--skip-mode", 1, "--q", 140], 10, "motion field 1080p"))
+        cases.append(("crowd", mf + ["--q", 120, "--threads", 16, "--fuzz", 171], 6, "motion field crowd fuzz"))
+    # Loop restoration: random types, unit sizes and parameters (--lr-fuzz),
+    # then the units the search chooses.
+    lr = "restoration"
+    for seed in range(1, 4 if args.quick else 9):
+        cases.append(("cif", ["--keyint", 1, "--lr-fuzz", seed, "--q", 20 + 25 * seed], 3, f"{lr} fuzz key frames {seed}"))
+        cases.append(("bus", ["--lr-fuzz", seed, "--q", 40 + 20 * seed, "--bframes", seed % 4], 8,
+                      f"{lr} fuzz inter {seed}"))
+    for name in ("odd351x287", "tiny72x40", "w8x8", "w130x66", "w200x80"):
+        cases.append((name, ["--lr-fuzz", 3, "--q", 90], 6, f"{lr} fuzz {name}"))
+        cases.append((name, ["--lr-fuzz", 7, "--q", 150, "--keyint", 1], 3, f"{lr} fuzz {name} key frames"))
+        cases.append((name, ["--restoration", 1, "--q", 120], 6, f"{lr} {name}"))
+    cases.append(("cif", ["--lr-fuzz", 11, "--tile-cols-log2", 2, "--tile-rows-log2", 2, "--threads", 8,
+                          "--key-tile-cols-log2", 1, "--key-tile-rows-log2", 0], 6, f"{lr} fuzz 4x4 tiles"))
+    cases.append(("bus", ["--lr-fuzz", 12, "--tile-cols-log2", 1, "--tile-rows-log2", 1, "--threads", 4,
+                          "--fuzz", 5], 6, f"{lr} fuzz 2x2 tiles block fuzz"))
+    cases.append(("cif", ["--lr-fuzz", 13, "--cdef", 0], 6, f"{lr} fuzz without cdef"))
+    cases.append(("cif", ["--lr-fuzz", 14, "--deblock", 0, "--cdef-strength", 2], 6, f"{lr} fuzz without deblocking"))
+    cases.append(("cif", ["--lr-fuzz", 15, "--cdef", 0, "--deblock", 0], 6, f"{lr} fuzz without other filters"))
+    cases.append(("cif", ["--lr-fuzz", 16, "--key-rd", 3, "--keyint", 3], 7, f"{lr} fuzz key rd"))
+    cases.append(("cif", ["--lr-fuzz", 17, "--bitrate", 300], 14, f"{lr} fuzz bitrate 300"))
+    cases.append(("cut", ["--lr-fuzz", 18, "--q", 120], 14, f"{lr} fuzz scene change"))
+    cases.append(("dup", ["--lr-fuzz", 19, "--q", 100, "--bframes", 2], 20, f"{lr} fuzz repeated frames"))
+    cases.append(("cif", ["--lr-fuzz", 20, "--refs", 2, "--gold-interval", 2, "--bframes", 0], 10,
+                  f"{lr} fuzz long-term reference"))
+    cases.append(("bus", pyramid + ["--lr-fuzz", 21, "--q", 130, "--b-scene-max", 9], 12, f"{lr} fuzz pyramid"))
+    cases.append(("bus", ["--preset", "max", "--lr-fuzz", 22, "--q", 120], 12, f"{lr} fuzz preset max"))
+    cases.append(("cif", ["--lr-fuzz", 23, "--sb-q-fuzz", 40, "--q", 110], 6, f"{lr} fuzz superblock quantizers"))
+    for mode in (1, 2, 3):
+        for unit in (64, 128, 256):
+            cases.append(("bus", ["--restoration", mode, "--lr-unit", unit, "--lr-uv-shift", unit // 128 % 2,
+                                  "--q", 60 + unit // 2], 6, f"{lr} {mode} unit {unit}"))
+    cases.append(("cif", ["--restoration", 1, "--keyint", 1, "--q", 140], 3, f"{lr} key frames"))
+    cases.append(("cif", ["--restoration", 1, "--q", 30, "--lr-lambda", 0], 6, f"{lr} no weight of bits"))
+    cases.append(("cif", ["--restoration", 1, "--q", 230, "--lr-lambda", 2], 6, f"{lr} heavy bits"))
+    cases.append(("bus", ["--restoration", 1, "--tile-cols-log2", 1, "--tile-rows-log2", 1, "--threads", 4,
+                          "--q", 100], 6, f"{lr} 2x2 tiles"))
+    cases.append(("cif", ["--restoration", 1, "--cdef", 0, "--q", 150], 6, f"{lr} without cdef"))
+    cases.append(("cif", ["--restoration", 1, "--bitrate", 300], 14, f"{lr} bitrate 300"))
+    cases.append(("bus", ["--preset", "max", "--restoration", 1, "--q", 120], 12, f"{lr} preset max"))
+    cases.append(("cut", ["--preset", "max", "--restoration", 1, "--q", 140], 14, f"{lr} preset max scene change"))
+    cases.append(("dup", ["--restoration", 1, "--q", 110, "--bframes", 3], 20, f"{lr} repeated frames"))
+    if not args.quick:
+        cases.append(("1080p", ["--lr-fuzz", 31, "--q", 120, "--threads", 16], 4, f"{lr} fuzz 1080p"))
+        cases.append(("1080p", ["--preset", "max", "--restoration", 1, "--q", 150], 6, f"{lr} preset max 1080p"))
+        cases.append(("crowd", ["--restoration", 1, "--lr-unit", 128, "--q", 170, "--threads", 16], 4,
+                      f"{lr} crowd"))
+    # Transform types of inter blocks (reduced_tx_set 0). Every type forced
+    # wherever its set allows it, on random block and transform sizes (with
+    # intra blocks among them); random types with other tools; the decision.
+    txt = "transform types"
+    for t in range(1, 17):
+        cases.append(("cif", ["--tx-type-fuzz", t, "--fuzz", 30 + t, "--q", 40 + 12 * t], 4, f"{txt} forced {t - 1}"))
+    for t in (10, 11, 13, 15, 16):  # the one-dimensional classes on the decided block sizes
+        cases.append(("bus", ["--tx-type-fuzz", t, "--q", 90, "--bframes", 0], 4, f"{txt} forced {t - 1} decided"))
+    for q in (1, 255):
+        cases.append(("cif", ["--tx-type-fuzz", 100 + q, "--fuzz", 3, "--q", q], 5, f"{txt} random q{q}"))
+    for name in ("odd351x287", "tiny72x40", "w8x8", "w130x66"):
+        cases.append((name, ["--tx-type-fuzz", 77, "--fuzz", 7, "--q", 60], 6, f"{txt} random {name}"))
+        cases.append((name, ["--tx-types", 4, "--q", 90], 6, f"{txt} decided {name}"))
+    cases.append(("bus", ["--tx-type-fuzz", 41, "--tile-cols-log2", 1, "--tile-rows-log2", 1, "--threads", 4,
+                          "--q", 120], 6, f"{txt} random 2x2 tiles"))
+    cases.append(("cif", ["--tx-type-fuzz", 42, "--bitrate", 300], 14, f"{txt} random bitrate"))
+    cases.append(("bus", ["--tx-type-fuzz", 43, "--fuzz", 5, "--sb-q-fuzz", 60, "--sb-q-res", 0, "--q", 128], 8,
+                  f"{txt} random superblock quantizers"))
+    cases.append(("cif", ["--tx-type-fuzz", 44, "--intra-force", 3, "--q", 110], 6, f"{txt} random intra blocks"))
+    cases.append(("cif", pyramid + ["--tx-type-fuzz", 45, "--q", 140, "--b-scene-max", 9], 10,
+                  f"{txt} random pyramid compound"))
+    cases.append(("cif", ["--keyint", 1, "--tx-type-fuzz", 46, "--q", 70], 2, f"{txt} key frames"))
+    cases.append(("cif", ["--keyint", 1, "--tx-type-fuzz", 47, "--fuzz", 8, "--q", 50], 2, f"{txt} key frames fuzz"))
+    cases.append(("cif", ["--keyint", 1, "--tx-types", 4, "--key-rd", 3, "--q", 90], 2, f"{txt} key frames key rd"))
+    for level in (1, 2, 3, 4, 5):
+        cases.append(("cif", ["--tx-types", level, "--q", 60 + 30 * level], 6, f"{txt} level {level}"))
+        cases.append(("bus", ["--tx-types", level, "--q", 150, "--bframes", 0, "--tx-select", 2], 5,
+                      f"{txt} level {level} smallest transforms"))
+    cases.append(("bus", ["--tx-types", 4, "--q", 1], 4, f"{txt} q1"))
+    cases.append(("bus", ["--tx-types", 4, "--q", 255], 6, f"{txt} q255"))
+    cases.append(("bus", ["--tx-types", 4, "--bitrate", 200, "--keyint", 7], 16, f"{txt} bitrate keyint 7"))
+    cases.append(("bus", ["--tx-types", 4, "--tile-cols-log2", 2, "--tile-rows-log2", 1, "--threads", 8,
+                          "--q", 100], 6, f"{txt} 4x2 tiles"))
+    cases.append(("cut", ["--tx-types", 4, "--q", 120], 14, f"{txt} scene change"))
+    cases.append(("bus", ["--tx-types", 4, "--sb-q-fuzz", 50, "--q", 140], 8, f"{txt} superblock quantizers"))
+    for q in (40, 130, 220):
+        cases.append(("cif", ["--preset", "max", "--tx-types", 4, "--q", q], 14, f"{txt} preset max q{q}"))
+    cases.append(("bus", ["--preset", "max", "--tx-types", 4, "--bitrate", 150], 22, f"{txt} preset max bitrate"))
+    cases.append(("dup", ["--preset", "max", "--tx-types", 2, "--q", 110], 20, f"{txt} preset max repeated frames"))
+    for name in ("odd351x287", "w8x8"):
+        cases.append((name, ["--preset", "max", "--tx-types", 4, "--q", 100], 10, f"{txt} preset max {name}"))
+    if not args.quick:
+        cases.append(("1080p", ["--preset", "max", "--tx-types", 4, "--q", 150], 6, f"{txt} preset max 1080p"))
+        cases.append(("crowd", ["--tx-type-fuzz", 48, "--q", 90, "--threads", 16], 4, f"{txt} random crowd"))
+        cases.append(("1080p", ["--tx-types", 4, "--bitrate", 2500, "--threads", 16], 6, f"{txt} 1080p bitrate"))
     parallel = [("cif", ["--q", 150, "--cdef-bits", 2, "--threads", 6], 12, 4, "cdef parallel segments"),
                 ("bus", ["--refs", 2, "--q", 140, "--gold-interval", 3, "--threads", 6], 12, 4,
                  "two references parallel segments"),
@@ -511,7 +825,14 @@ def main():
                 ("bus", ["--q", 110, "--bframes", 2, "--threads", 6], 14, 5, "b frames parallel segments"),
                 ("bus", ["--preset", "max", "--q", 130, "--threads", 6], 18, 6, "preset max parallel segments"),
                 ("bus", ["--sb-q", 1, "--lookahead", 9, "--bframes", 2, "--q", 120, "--threads", 6], 15, 5,
-                 "lookahead parallel segments")]
+                 "lookahead parallel segments"),
+                ("bus", ["--preset", "max", "--bframes", 7, "--ref-mvs", 1, "--skip-mode", 1, "--q", 130,
+                         "--threads", 6], 27, 9, "motion field deep pyramid parallel segments"),
+                ("bus", ["--restoration", 1, "--q", 120, "--threads", 6], 12, 4, "restoration parallel segments"),
+                ("bus", ["--preset", "max", "--sb-q-analysis", 2, "--q", 130, "--threads", 6], 18, 6,
+                 "lookahead analysis parallel segments"),
+                ("bus", ["--tf", 2, "--sb-q", 1, "--sb-q-analysis", 1, "--lookahead", 9, "--bframes", 2, "--q", 120,
+                         "--threads", 6], 15, 5, "temporal filter parallel segments")]
     parallel = [p for p in parallel if args.only in p[-1]]
 
     # B frames are on by default. The inter cases that do not say how many
@@ -541,6 +862,11 @@ def main():
         nvdec.append(("cif", "h264", ["--preset", "max", "--q", 120], 14, "nvdec h264 preset max"))
         nvdec.append(("dup", "hevc", ["--sb-q", 1, "--lookahead", 6, "--q", 100], 20,
                       "nvdec hevc lookahead repeated frames"))
+        nvdec.append(("cif", "h264", ["--restoration", 1, "--q", 110], 12, "nvdec h264 restoration"))
+        nvdec.append(("cif", "hevc", ["--lr-fuzz", 42, "--q", 90], 12, "nvdec hevc restoration fuzz"))
+        nvdec.append(("dup", "hevc", ["--preset", "max", "--sb-q-analysis", 2, "--tf", 2, "--q", 100], 20,
+                      "nvdec hevc lookahead analysis temporal filter"))
+        nvdec.append(("cut", "h264", ["--tf", 2, "--bframes", 0, "--q", 110], 14, "nvdec h264 temporal filter"))
         if not args.quick:
             nvdec.append(("1080p", "h264", ["--q", 120, "--threads", 16], 8, "nvdec h264 1080p"))
             nvdec.append(("crowd", "hevc", ["--bitrate", 4000, "--threads", 16], 8, "nvdec hevc 1080p"))

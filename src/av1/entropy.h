@@ -63,6 +63,10 @@ class SymbolEncoder {
       dry_bits_ += 256;
       return;
     }
+    if (rec_) {
+      record(b, half, 2, true);
+      return;
+    }
     if (trace_) fprintf(trace_, "B %d 128\n", b);
     encode_cdf(st, b, half, 2);
   }
@@ -82,6 +86,7 @@ class SymbolEncoder {
   // they are, and add up what the symbols would cost instead, in 1/256 bit.
   // For trying out a choice before it is coded.
   void set_dry(bool on) { dry_ = on; }
+  bool dry() const { return dry_; }
   uint64_t dry_bits() const { return dry_bits_; }
   // Cost of symbol s with the given inverse CDF, in 1/256 bit.
   static unsigned cost_q8(const uint16_t* icdf, int s) {
@@ -118,6 +123,10 @@ class SymbolEncoder {
     static const uint16_t half[3] = {16384, 0, 0};
     if (dry_) {
       dry_bits_ += 256;
+      return;
+    }
+    if (rec_) {
+      record(b, half, 2, true);
       return;
     }
     if (trace_) fprintf(trace_, "B %d 128\n", b);
@@ -157,7 +166,56 @@ class SymbolEncoder {
   // Bits written so far, rounded up (for rate estimates).
   size_t bits_used() const { return buf_.size() * 8 + (size_t)(st_.cnt + 10); }
 
+  // Recording: the symbols are kept with what coding them takes instead of
+  // being coded, while the CDFs adapt as usual. replay() codes them later,
+  // so that other symbols can go in between (key frames with loop
+  // restoration, whose parameters are known only after the frame is).
+  struct Rec {
+    uint16_t fl, fh;        // the inverse CDF below and at the symbol
+    uint8_t ns, flags;      // symbols above it; 1: not the first symbol, 2: an L(1) bit
+    uint8_t s, n;           // for the trace: the symbol, the size of its alphabet
+    uint32_t sum;           // and the sum of the CDF
+  };
+  void start_recording(std::vector<Rec>* log) {
+    rec_ = log;
+    rec_trace_ = trace_;
+    trace_ = nullptr;
+  }
+  void stop_recording() {
+    rec_ = nullptr;
+    trace_ = rec_trace_;
+  }
+  void replay(const Rec* r, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+      if (trace_) {
+        if (r[i].flags & 2) fprintf(trace_, "B %d 128\n", r[i].s);
+        else fprintf(trace_, "S %d %d %u\n", r[i].s, r[i].n, r[i].sum);
+      }
+      const unsigned rng = st_.rng, r8 = rng >> 8, fl = r[i].fl;
+      const unsigned pu = r8 * (fl >> 6) >> 1, pv = r8 * (r[i].fh >> 6) >> 1;
+      const unsigned rk = rng - 4 * (unsigned)r[i].ns;
+      const unsigned um = ((r[i].flags & 1) && fl < 32768) ? pu + 4 : rk;
+      normalize(st_, st_.low + (rk - um), um - pv);
+    }
+  }
+
  private:
+  void record(int s, const uint16_t* icdf, int nsyms, bool is_bit) {
+    Rec r;
+    r.fl = icdf[s - (s > 0)];
+    r.fh = icdf[s];
+    r.ns = (uint8_t)(nsyms - 1 - s);
+    r.flags = (uint8_t)((s > 0) | (is_bit ? 2 : 0));
+    r.s = (uint8_t)s;
+    r.n = (uint8_t)nsyms;
+    r.sum = 0;
+    if (rec_trace_)
+      for (int i = 0; i < nsyms - 1; i++) r.sum += icdf[i];
+    rec_->push_back(r);
+  }
+  std::vector<Rec>* rec_ = nullptr;
+  FILE* rec_trace_ = nullptr;
+
   // -log2 of a probability in 1/2048, in 1/256 bit.
   struct CostTable {
     uint16_t v[2049];
@@ -213,6 +271,10 @@ class SymbolEncoder {
   }
 
   AV1C_EC_INLINE void encode_cdf(State& st, int s, const uint16_t* icdf, int nsyms) {
+    if (rec_) {
+      record(s, icdf, nsyms, false);
+      return;
+    }
     const unsigned r = st.rng;
     const int N = nsyms - 1;
     const unsigned fl = icdf[s - (s > 0)];

@@ -53,10 +53,30 @@ AV1C_HD void av1c_fadst4(int32_t* T) {
   T[3] = (int32_t)av1c_round2_64(S2 * x0 - S4 * x1 + S3 * x2 - S1 * x3, 12);
 }
 
-// Inverse 1D transform of length 1 << n. kind is TX_1D_DCT or TX_1D_ADST
-// (FLIPADST uses the ADST kernel; the flip is applied by the caller).
+// Identity transforms of length 1 << n (n = 2..5).
+AV1C_HD void av1c_inv_identity(int32_t* T, int n) {
+  switch (n) {
+    case 2: av1c_iidentity4(T); break;
+    case 3: av1c_iidentity8(T); break;
+    case 4: av1c_iidentity16(T); break;
+    default: av1c_iidentity32(T); break;
+  }
+}
+AV1C_HD void av1c_fwd_identity(int32_t* T, int n) {
+  switch (n) {
+    case 2: av1c_fidentity4(T); break;
+    case 3: av1c_fidentity8(T); break;
+    case 4: av1c_fidentity16(T); break;
+    default: av1c_fidentity32(T); break;
+  }
+}
+
+// Inverse 1D transform of length 1 << n. kind is TX_1D_DCT, TX_1D_ADST or
+// TX_1D_IDTX (FLIPADST uses the ADST kernel; the flip is applied by the caller).
 AV1C_HD void av1c_inv_1d(int32_t* T, int n, int kind, int r) {
-  if (kind == TX_1D_DCT) {
+  if (kind == TX_1D_IDTX) {
+    av1c_inv_identity(T, n);
+  } else if (kind == TX_1D_DCT) {
     switch (n) {
       case 2: av1c_idct4(T, r); break;
       case 3: av1c_idct8(T, r); break;
@@ -74,7 +94,9 @@ AV1C_HD void av1c_inv_1d(int32_t* T, int n, int kind, int r) {
 }
 
 AV1C_HD void av1c_fwd_1d(int32_t* T, int n, int kind) {
-  if (kind == TX_1D_DCT) {
+  if (kind == TX_1D_IDTX) {
+    av1c_fwd_identity(T, n);
+  } else if (kind == TX_1D_DCT) {
     switch (n) {
       case 2: av1c_fdct4(T); break;
       case 3: av1c_fdct8(T); break;
@@ -90,6 +112,9 @@ AV1C_HD void av1c_fwd_1d(int32_t* T, int n, int kind) {
     }
   }
 }
+
+// The 1D kernel of a 1D transform kind: FLIPADST runs the ADST.
+AV1C_HD int av1c_kernel_kind(int kind) { return kind == TX_1D_FLIPADST ? TX_1D_ADST : kind; }
 
 // Transform_Row_Shift for square sizes 4..64.
 AV1C_HD int av1c_row_shift(int n) { return n == 2 ? 0 : (n == 3 ? 1 : 2); }
@@ -114,7 +139,7 @@ AV1C_HD void av1c_fwd_txfm2d(const int16_t* resid, int rs, int32_t* coef, int cs
     } else {
       for (int i = 0; i < N; i++) T[i] = (int32_t)resid[i * rs + j] << pre;
     }
-    av1c_fwd_1d(T, n, ckind == TX_1D_DCT ? TX_1D_DCT : TX_1D_ADST);
+    av1c_fwd_1d(T, n, av1c_kernel_kind(ckind));
     for (int i = 0; i < N; i++) tmp[i * ts + j] = av1c_round2(T[i], mid);
   }
   for (int i = 0; i < tw; i++) {
@@ -123,7 +148,7 @@ AV1C_HD void av1c_fwd_txfm2d(const int16_t* resid, int rs, int32_t* coef, int cs
     } else {
       for (int j = 0; j < N; j++) T[j] = tmp[i * ts + j];
     }
-    av1c_fwd_1d(T, n, rkind == TX_1D_DCT ? TX_1D_DCT : TX_1D_ADST);
+    av1c_fwd_1d(T, n, av1c_kernel_kind(rkind));
     for (int j = 0; j < tw; j++) coef[i * cs + j] = av1c_round2(T[j], post);
   }
 }
@@ -155,13 +180,13 @@ AV1C_HD void av1c_inv_txfm2d_add(const int32_t* dq, int ds, int32_t* tmp, int ts
       continue;
     }
     for (int j = 0; j < N; j++) T[j] = j < tw ? dq[i * ds + j] : 0;
-    av1c_inv_1d(T, n, rkind == TX_1D_DCT ? TX_1D_DCT : TX_1D_ADST, row_clamp);
+    av1c_inv_1d(T, n, av1c_kernel_kind(rkind), row_clamp);
     for (int j = 0; j < N; j++) tmp[i * ts + j] = av1c_clamp(av1c_round2(T[j], row_shift), lo, hi);
   }
   const int flip_ud = ckind == TX_1D_FLIPADST, flip_lr = rkind == TX_1D_FLIPADST;
   for (int j = 0; j < N; j++) {
     for (int i = 0; i < N; i++) T[i] = tmp[i * ts + j];
-    av1c_inv_1d(T, n, ckind == TX_1D_DCT ? TX_1D_DCT : TX_1D_ADST, col_clamp);
+    av1c_inv_1d(T, n, av1c_kernel_kind(ckind), col_clamp);
     const int xx = flip_lr ? N - 1 - j : j;
     for (int i = 0; i < N; i++) {
       const int yy = flip_ud ? N - 1 - i : i;
@@ -241,6 +266,89 @@ AV1C_HD void av1c_inv_dct_col_add(const int32_t* tmp, int ts, int n, int j, uint
   av1c_inv_1d(T, n, TX_1D_DCT, 16);
   for (int i = 0; i < N; i++) {
     uint8_t* p = dst + i * stride + j;
+    *p = (uint8_t)av1c_clamp(*p + av1c_round2(T[i], 4), 0, 255);
+  }
+}
+
+// ---- any transform type by lines ------------------------------------------------
+//
+// The same passes for every 1D kind (tx_type_col, tx_type_row): column kind
+// `ck` of the forward column pass and the inverse column pass, row kind `rk`
+// of the row passes. A FLIPADST column reads its samples bottom up and a
+// FLIPADST row right to left; the inverse writes them back that way (section
+// 7.12.3). With DCT these are the functions above.
+
+// Column j of the forward transform of src - pred. Returns the squared error
+// of the column.
+AV1C_HD uint32_t av1c_fwd_col(const uint8_t* src, const uint8_t* pred, int ps, int32_t* tmp, int ts,
+                              int n, int j, int ck) {
+  if (ck == TX_1D_DCT) return av1c_fwd_dct_col(src, pred, ps, tmp, ts, n, j);
+  const int N = 1 << n;
+  const int pre = n == 6 ? 0 : 2;
+  const int mid = n == 2 ? 0 : (n == 3 ? 1 : (n == 4 ? 2 : (n == 5 ? 4 : 2)));
+  int32_t T[64];
+  uint32_t sse = 0;
+  for (int i = 0; i < N; i++) {
+    const int r = ck == TX_1D_FLIPADST ? N - 1 - i : i;
+    const int e = src[r * ps + j] - pred[r * ps + j];
+    sse += (uint32_t)(e * e);
+    T[i] = (int32_t)e << pre;
+  }
+  av1c_fwd_1d(T, n, av1c_kernel_kind(ck));
+  for (int i = 0; i < N; i++) tmp[i * ts + j] = av1c_round2(T[i], mid);
+  return sse;
+}
+
+// Row i of the forward transform, after all columns.
+AV1C_HD void av1c_fwd_row(const int32_t* tmp, int ts, int32_t* coef, int cs, int n, int i, int rk) {
+  if (rk == TX_1D_DCT) {
+    av1c_fwd_dct_row(tmp, ts, coef, cs, n, i);
+    return;
+  }
+  const int N = 1 << n;
+  const int tw = N > 32 ? 32 : N;
+  const int post = n == 6 ? 2 : 0;
+  int32_t T[64];
+  for (int j = 0; j < N; j++) T[j] = tmp[i * ts + (rk == TX_1D_FLIPADST ? N - 1 - j : j)];
+  av1c_fwd_1d(T, n, av1c_kernel_kind(rk));
+  for (int j = 0; j < tw; j++) coef[i * cs + j] = av1c_round2(T[j], post);
+}
+
+// Row i of the inverse transform.
+AV1C_HD void av1c_inv_row(const int32_t* dq, int ds, int32_t* tmp, int ts, int n, int i, int rk) {
+  if (rk == TX_1D_DCT) {
+    av1c_inv_dct_row(dq, ds, tmp, ts, n, i);
+    return;
+  }
+  const int N = 1 << n;
+  const int tw = N > 32 ? 32 : N;
+  if (i >= tw) {
+    for (int j = 0; j < N; j++) tmp[i * ts + j] = 0;
+    return;
+  }
+  const int32_t lo = -(1 << 15), hi = (1 << 15) - 1;
+  int32_t T[64];
+  for (int j = 0; j < N; j++) T[j] = j < tw ? dq[i * ds + j] : 0;
+  av1c_inv_1d(T, n, av1c_kernel_kind(rk), 16);
+  for (int j = 0; j < N; j++)
+    tmp[i * ts + j] = av1c_clamp(av1c_round2(T[j], av1c_row_shift(n)), lo, hi);
+}
+
+// Sample column j of the inverse transform, after all rows: adds the residual
+// to dst. With a FLIPADST row kind that is transform column N - 1 - j.
+AV1C_HD void av1c_inv_col_add(const int32_t* tmp, int ts, int n, int j, uint8_t* dst, int stride, int ck,
+                              int rk) {
+  if (ck == TX_1D_DCT && rk != TX_1D_FLIPADST) {
+    av1c_inv_dct_col_add(tmp, ts, n, j, dst, stride);
+    return;
+  }
+  const int N = 1 << n;
+  const int tj = rk == TX_1D_FLIPADST ? N - 1 - j : j;
+  int32_t T[64];
+  for (int i = 0; i < N; i++) T[i] = tmp[i * ts + tj];
+  av1c_inv_1d(T, n, av1c_kernel_kind(ck), 16);
+  for (int i = 0; i < N; i++) {
+    uint8_t* p = dst + (ck == TX_1D_FLIPADST ? N - 1 - i : i) * stride + j;
     *p = (uint8_t)av1c_clamp(*p + av1c_round2(T[i], 4), 0, 255);
   }
 }

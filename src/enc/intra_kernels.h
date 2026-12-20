@@ -392,7 +392,7 @@ AV1C_HD void ik_intra_decide(const InterCtx& c, int ux, int uy, int wave) {
     for (int pl = 1; pl < 3; pl++) intra += ik_intra_chroma_cost(c, pl, ux, uy, bl - 1);
     // The inter block: its units, and the bits of its vector as the sharing
     // passes count them.
-    int cand[7][5];
+    int cand[IK_SHARE_CANDS][5];
     const int nc = ik_share_cands(c, c.mv, c.refi, nullptr, ux, uy, cand);
     const int ri = c.refs > 1 ? c.refi[u] : 0;
     int rate = 1 << 20;

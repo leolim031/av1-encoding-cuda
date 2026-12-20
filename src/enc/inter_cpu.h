@@ -74,6 +74,26 @@ struct InterParams {
   int search2 = 0;             // reference 1 gets a motion search of its own
   int comp_share = 0;          // sharing passes after the compound decision, in which
                                // blocks also take the vector pairs of compound neighbours
+  // Loop restoration (lr_kernels.h), when lr.enable is set: the unit sizes
+  // are those of lr; the stage chooses the types (InterData::lr).
+  LrParams lr;
+  int lr_types = 3;            // what it may use: 1 the Wiener filter, 2 the self-guided one
+  float lr_lambda = 0.1f;      // weight of bits, in squared quantizer steps
+  uint32_t lr_fuzz = 0;        // testing: random units of the types lr.type instead
+  // Transform types of inter blocks (txtype_kernels.h); with either set the
+  // frame has reduced_tx_set 0 and InterData::txt the types.
+  int tx_types = 0;            // candidates of the decision by cost (ik_txt_level_mask); 0: DCT_DCT
+  uint32_t tx_type_fuzz = 0;   // test: type tx_type_fuzz - 1 where allowed (1..16), else random
+  bool any_tx_types() const { return tx_types > 0 || tx_type_fuzz != 0; }
+  // Interpolation filters (interp_kernels.h): 0 to 3 every block uses that
+  // filter; -1 the frame chooses one; 4 every block chooses one
+  // (is_filter_switchable); -2 the frame chooses between those two.
+  int interp = 0;
+  int interp_fuzz = 0;         // testing: blocks take filters at random (with interp 4)
+  int interp_search = 0;       // when the filters are chosen: the one the motion decisions use
+  float interp_bias = 1.0f;    // bits a block is taken to pay for naming its filter
+  int hp_mv = 0;               // motion vectors in 1/8 sample (allow_high_precision_mv)
+  float hp_bias = 0;           // bits a vector must save to take the 1/8-sample step
   // A stage that keeps its pictures (the CUDA driver) has INTER_PICS of them
   // and the encoder names those of the frame: reference 0 is in pic_ref
   // (begin() uploads it there unless ref_is_last_output, which then means
@@ -81,8 +101,30 @@ struct InterParams {
   // goes to pic_out. With pic_out < 0 the stage alternates between two
   // pictures.
   int pic_ref = 0, pic_ref2 = 0, pic_out = -1;
+
+  // The frame stops before its loop filters (ik_frame with hold): after
+  // finish() the reconstruction the caller gave is the one before the
+  // filters and d has no CDEF sets or restoration units yet. The caller may
+  // then turn blocks into intra blocks of its own - in d their sizes (blk),
+  // intra, tx and eob, in the reconstruction their samples - and calls
+  // resume(), which filters the frame.
+  int hold = 0;
+
+  // The motion field (see InterCtx; needs pic_out >= 0). A stage keeps what
+  // the frame of each picture saved; a source names the picture of a frame
+  // whose vectors are projected.
+  int mf = 0;                  // the frame has one and saves its vectors
+  int mf_n = 0;                // sources, in order (at most MF_SOURCES)
+  enum { MF_SOURCES = 3 };
+  struct MfSource {
+    int pic = 0, sign = 1;
+    uint32_t ok = 0;           // bit per reference name: its vectors are projected
+    int32_t pos[8] = {};       // per name: multiplier to the position
+    int32_t dst[8][2] = {};    // and to the vector into reference 0 and reference 1
+  } mf_src[MF_SOURCES];
+  int mf_save_name[2] = {0, 0};
 };
-enum { INTER_PICS = 5 };
+enum { INTER_PICS = 7 };
 
 class InterStage {
  public:
@@ -100,6 +142,10 @@ class InterStage {
   virtual void begin(const Frame& src, const Frame& ref, bool ref_is_last_output,
                      const InterParams& p, InterData& d, Frame* recon) = 0;
   virtual void finish(InterData& d) = 0;
+  // The rest of a frame begun with InterParams::hold, after finish(): the
+  // loop filters. recon is the frame begin() got, with what the caller
+  // changed; it receives the filtered frame when keep is set.
+  virtual void resume(InterData& d, Frame* recon, bool keep) = 0;
   void run(const Frame& src, const Frame& ref, bool ref_is_last_output, const InterParams& p,
            InterData& d, Frame* recon) {
     begin(src, ref, ref_is_last_output, p, d, recon);
@@ -135,6 +181,9 @@ struct InterGeometry {
 
 // Sets the parameters and sizes of c; the caller sets the buffer pointers.
 void init_inter_ctx(InterCtx& c, const InterParams& p, const InterGeometry& g, const Frame& layout);
+
+// The frame chooses its interpolation filters (InterCtx::ifilt is needed).
+bool inter_filt_chosen(const InterParams& p);
 
 // The table InterCtx::sbq points to, for the quantizers p.sb_q.
 void fill_sbq(const InterParams& p, std::vector<int32_t>& table);

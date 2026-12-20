@@ -47,6 +47,7 @@ endif()
 add_library(av1c STATIC
   src/common/frame.cpp
   src/enc/encoder.cpp
+  src/enc/lookahead.cpp
   src/enc/inter_cpu.cpp
   ${AV1C_CUDA_SOURCES})
 if(AV1C_CUDA_SOURCES)

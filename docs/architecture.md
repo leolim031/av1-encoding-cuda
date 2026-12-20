@@ -2,19 +2,24 @@
 
 ## 码流范围
 
-- 8-bit 4:2:0，方形块 64/32/16/8，`reduced_tx_set=1`，IVF 容器。
+- 8-bit 4:2:0，方形块 64/32/16/8，IVF 容器。`reduced_tx_set` 默认 1，开了变换类型（`tx_types`）的流是 0。
 - 关键帧：全部帧内块，方向和非方向预测模式，按模式选 DCT/ADST。
 - 帧间帧的块：
-  - 帧间块：1/4 像素向量，EIGHTTAP 滤波，`TX_MODE_SELECT`（亮度变换尺寸每块统一，从块尺寸、它的 1/2、1/4 里选，最小 8x8），色度变换 = 块的一半，只用 DCT。
+  - 帧间块：1/4 像素向量（`hp_mv` 时 q 低于它的帧用 1/8 像素，`allow_high_precision_mv`），`TX_MODE_SELECT`（亮度变换尺寸每块统一，从块尺寸、它的 1/2、1/4 里选，最小 8x8），色度变换 = 块的一半。
+  - 插值滤波（`interp`）：默认全用 EIGHTTAP；0–3 是整流固定一种（EIGHTTAP、SMOOTH、SHARP、BILINEAR），−1 每帧选一种，4 每块自己选（`is_filter_switchable`，`enable_dual_filter` 仍是 0），−2 每帧在这两者里选。
+  - 变换类型（`tx_types`）：默认只用 DCT_DCT；打开后帧间块的每个亮度变换块按代价选类型（8x8 是 16 种的集合，16x16 是 12 种，32x32 只有 DCT 和 IDTX），色度跟块原点那个亮度变换块；一维类型（V_*、H_*）用自己的扫描顺序和上下文。
   - 帧内块：尺寸沿用运动搜索给的块，一个与块同大的亮度变换块；亮度模式 7 种（DC、V、H、PAETH、三种 SMOOTH），都只读上一行、左一列和角上的样本。
 - 参考帧：两个名字，LAST_FRAME 和 GOLDEN_FRAME。P 帧里 LAST 是前一个 anchor，GOLDEN 是长期参考（关键帧，之后每 `gold_interval` 帧换成一个低 q 的 P 帧）。B 帧里 LAST 是它前面的 anchor，GOLDEN 是它后面的 anchor，块可以用其中一个或两者的平均（compound，`reference_select=1`，参考对是 LAST+GOLDEN 的单向组合，`COMPOUND_AVERAGE`）。
-- B 帧金字塔（`b_pyramid`，一组正好 3 个 B 帧时）：中间那帧先编、隐藏，参考前后两个 anchor；它前面的 B 帧参考前一个 anchor 和它，它后面的参考它和后一个 anchor。
-- 帧类型：关键帧、P 帧（anchor）、B 帧（只有金字塔的中间帧被别的帧参考）。有 B 帧时它后面的 anchor 先编成隐藏帧（`show_frame=0`），B 帧显示完再用 `show_existing_frame` 显示。与前一帧完全相同的输入帧也用 `show_existing_frame`，不编码。
-- 解码器槽位：anchor 在 0 和 2 之间轮换（不开 B 帧时固定用 0），1 是长期参考，3 是最近的 B 帧，4 是金字塔的中间帧。
+- B 帧金字塔（`b_pyramid`，一组 3 个以上 B 帧时，`bframes` 最多 15）：两个 anchor 之间的一段递归对半，中间那帧先编、隐藏，参考这一段两头的帧；再编它前面的一半、后面的一半。3 个 B 帧是两层，7 个是三层，15 个是四层。
+- 帧类型：关键帧、P 帧（anchor）、B 帧（只有金字塔里不在最底层的帧被别的帧参考）。有 B 帧时它后面的 anchor 先编成隐藏帧（`show_frame=0`），B 帧显示完再用 `show_existing_frame` 显示。与前一帧完全相同的输入帧也用 `show_existing_frame`，不编码。
+- 解码器槽位：anchor 在 0 和 2 之间轮换（不开 B 帧时固定用 0），1 是长期参考，3 是最近的 B 帧，4、5、6 是金字塔第 1、2、3 层的中间帧。
 - 帧间帧从「上一个编码的帧」结束时的 CDF 开始（`primary_ref_frame` 指向它所在槽位的名字：LAST、GOLDEN，或专门指过去的 LAST2），每帧结束时取最大的那个 tile 的 CDF；关键帧用默认 CDF。
 - 量化：每帧一个 q。`sb_q` 打开时关键帧和 anchor 的每个超级块有自己的 q（`delta_q_present`，与帧的 q 相差 2^`sb_q_res` 的整数倍；每个超级块的第一个块在 skip 标志和 CDEF 组之后写与前一个超级块的差，整个超级块是一个跳过块时不写）；去块和 CDEF 的强度仍按帧的 q。
-- 环路滤波：去块（每帧四个强度，sharpness 0，不用 delta）和 CDEF（关键帧一组强度，帧间帧 2^`cdef_bits` 组，每个超级块选一组）。没有环路恢复。
-- 没有用的：order hint、skip mode、时域向量预测、全局运动、OBMC、可切换插值滤波、矩形块和 4x4 块、调色板、分段。
+- 环路滤波：去块（每帧四个强度，sharpness 0，不用 delta）、CDEF（关键帧一组强度，帧间帧 2^`cdef_bits` 组，每个超级块选一组）和环路恢复（`restoration`，在 CDEF 之后：每个平面的每个单元选不滤、Wiener 或自导滤波，单元 64/128/256，参数对每个 tile 里的前一个单元做差分编码）。
+- order hint（`order_hint`）：8 位，从最近的关键帧数起。它是下面两项的前提，打开其中一项就会打开它。
+  - 时域向量预测（`ref_mvs`，`use_ref_frame_mvs`）：参考帧保存的向量沿运动投影到当前帧（规范 7.9 的 motion field），作为块的向量预测候选。B 帧里 BWDREF、ALTREF2 指向后面的 anchor（和 GOLDEN 同一个槽），LAST2 指向上一个编码的帧。
+  - skip mode（`skip_mode`）：B 帧里两个参考的向量都等于预测栈的第一项、又没有残差的 compound 块只写一个符号；逐块选滤波的帧里这种块必须是 EIGHTTAP。
+- 没有用的：全局运动、OBMC、双向不同的插值滤波、矩形块和 4x4 块、调色板、分段。
 - 输入输出：y4m 进、IVF 出，`-i -`、`-o -` 走标准输入输出；`--nvdec` 时输入是 H.264 / HEVC 的 Annex B 流。
 
 ## 帧流程
@@ -25,8 +30,8 @@
 
 | 步骤 | 函数 | 做什么 |
 |---|---|---|
-| 入队 | `accept` | 场景切换检测、定关键帧、识别重复帧；帧的样本拷进自己的缓冲（`keep_source`），因为它可能晚几帧才编；帧进前瞻队列 `ahead_`。`sb_q` 时同一次 1/8 图比较还留下每个 32x32 区域的帧内、帧间代价和位移（`sb_costs`） |
-| 分组 | `plan` | 一帧在前瞻队列里等到后面来了 `lookahead` 帧（或这么多次调用）才进 `look_`。一组 = 一个 anchor + 它前面最多 `bframes` 个 B 帧。遇到关键帧、冲刷，或组里有帧与前一帧差得太多（`scene > b_scene_max`）时提前收组。`sb_q` 时给关键帧和 anchor 算每个超级块被后面的帧依赖多少（`sb_boost`） |
+| 入队 | `accept` | 场景切换检测、定关键帧、识别重复帧；帧的样本拷进自己的缓冲（`keep_source`），因为它可能晚几帧才编；帧进前瞻队列 `ahead_`。`sb_q` 时同一次 1/8 图比较还留下每个 32x32 区域的帧内、帧间代价和位移（`sb_costs`）；`sb_q_analysis` 或 `tf` 打开时改由 `Lookahead`（`lookahead.h`）留下 1/2、1/4、1/8 的亮度图和每个 16x16 块的帧内代价，NVDEC 的帧这时要拷回主机 |
+| 分组 | `plan` | 一帧在前瞻队列里等到后面来了 `lookahead` 帧（或这么多次调用）才进 `look_`。一组 = 一个 anchor + 它前面最多 `bframes` 个 B 帧。遇到关键帧、冲刷，或组里有帧与前一帧差得太多（`scene > b_scene_max`）时提前收组。`sb_q` 时给关键帧和 anchor 算每个超级块被后面的帧依赖多少（`sb_boost`，或 `sb_q_analysis` 时的 `la_boost`）；`tf` 时给它们配好要一起做时域滤波的邻帧（`tf_near`） |
 | 编码 | `run_job` | 每次调用跑一个 job，按编码顺序：anchor（有 B 帧时隐藏）→ 各 B 帧（金字塔时中间帧在前）。定 q 和各超级块的 q（`sb_quantizers`）、给参考和输出图片编号、调像素阶段 |
 | 收尾 | `finish_frame`、`settle` | 熵编码，把 OBU 拼成 temporal unit 放进 `ready_`；隐藏 anchor 的字节并进第一个 B 帧的 temporal unit，最后一个 B 帧之后加 `show_existing_frame` |
 
@@ -37,10 +42,10 @@
 | 段 | 做什么 | 在哪 |
 |---|---|---|
 | A 运动决策 | 金字塔整像素搜索（含宽范围搜索、向量扩散）→ 块大小决策（同时决定用哪个参考）→ 亚像素细化 → 邻块向量复用 →（B 帧）compound 决策 →（`comp_share`）成对向量复用 | 像素阶段 |
-| B 残差和滤波 | 预测 → 亮度变换尺寸选择 → 变换、量化、反变换、重建 → 帧内块 → 去块 → CDEF | 像素阶段 |
+| B 残差和滤波 | （选滤波的帧）插值滤波选择 → 预测 → 亮度变换尺寸选择 →（`tx_types`）变换类型选择 → 变换、量化、反变换、重建 → 帧内块 → 去块 → CDEF →（`restoration`）环路恢复的搜索和滤波 | 像素阶段 |
 | C 熵编码 | 读 `InterData`，按 tile 并行写码流 | CPU，`TileEncoder` |
 
-A、B 合称像素阶段，接口是 `InterStage`（`inter_cpu.h`）：`make_inter_cpu` 是 CPU 实现，`make_inter_gpu` 是 CUDA 实现，两者输出逐位相同。图片由编码器点名：`InterParams` 的 `pic_ref`、`pic_ref2`、`pic_out` 是 0–4 的编号（`INTER_PICS` 张），像素阶段在自己的内存里按编号保存重建。输出是 `InterData`（`common.h`）：每个 8x8 单元的块尺寸 `blk`、向量 `mv`、参考 `ref`（0、1，或 2 = 两者平均，这时 `mv2` 是指向参考 1 的向量）、亮度变换尺寸 `tx`、帧内模式 `intra`，按平面布局存放的量化系数 `coef`，每个变换块的 `eob`，每个块的亮度 SAD `sad`，每个超级块的 CDEF 组 `cdef_idx` 和（`sb_q` 时）量化索引 `sb_q`。系数缓冲里变换块以外的位置是旧帧残留，没有意义。
+A、B 合称像素阶段，接口是 `InterStage`（`inter_cpu.h`）：`make_inter_cpu` 是 CPU 实现，`make_inter_gpu` 是 CUDA 实现，两者输出逐位相同。图片由编码器点名：`InterParams` 的 `pic_ref`、`pic_ref2`、`pic_out` 是 0–6 的编号（`INTER_PICS` 张），像素阶段在自己的内存里按编号保存重建。输出是 `InterData`（`common.h`）：每个 8x8 单元的块尺寸 `blk`、向量 `mv`、参考 `ref`（0、1，或 2 = 两者平均，这时 `mv2` 是指向参考 1 的向量）、亮度变换尺寸 `tx`、帧内模式 `intra`，按平面布局存放的量化系数 `coef`，每个变换块的 `eob`，每个块的亮度 SAD `sad`，每个超级块的 CDEF 组 `cdef_idx` 和（`sb_q` 时）量化索引 `sb_q`。系数缓冲里变换块以外的位置是旧帧残留，没有意义。
 
 ## 像素阶段的写法（`inter_kernels.h`）
 
@@ -56,6 +61,7 @@ A、B 合称像素阶段，接口是 `InterStage`（`inter_cpu.h`）：`make_int
 
 ### 步骤
 
+0. 运动场（`ref_mvs`，`ik_mf_*`）：清空 → 每个来源帧（最多 3 个）把它保存的向量投影到当前帧（`ik_mf_project`，多个向量落到同一个单元时用原子取最大定胜负，键里带来源的序号和单元号，结果与执行顺序无关）→ `ik_mf_resolve` 换算成指向参考 0 和参考 1 的向量，写进 `InterData::mf`。帧的最后 `ik_mf_save` 保存自己的向量给后面的帧。哪些帧投影、顺序和各个比例因子由 `Encoder::plan_motion_field` 在 CPU 上算好。
 1. 金字塔：每层是下一层 2x2 平均。宽度 ≤ 640 用 3 层，≤ 1920 用 4 层，更大用 5 层。
 2. 整像素搜索（参考 0；`search2` 时参考 1 也照样搜一遍，结果在 `lv2mv`）：
    - 顶层对 ±8 内的每个向量算代价再取最小。
@@ -64,15 +70,18 @@ A、B 合称像素阶段，接口是 `InterStage`（`inter_cpu.h`）：`make_int
    - 向量扩散（`spread_passes` 轮，最底层）：每块试自己和周围 20 个块（距离 1、2、4、8）的向量，再试最好那个周围 8 个；代价 = SAD + 与四邻块里最接近的向量之差的比特。
 3. 块大小决策：自底向上，每个 16/32/64 方块试四个子块的向量和对应金字塔层的向量，再试最好那个周围 8 个；整块还是四分由两者 SAD 之比查表决定（`block_model.h`，见 [quality.md](quality.md)）。有两个参考时，最底层先让每个单元试参考 1（`ik_merge0_ref2`）：零向量、「参考 0 的向量按时间距离缩放」（`ref2_scale / ref2_den`，B 帧里参考 1 在后面，比值为负）和（`search2` 时）它自己搜到的向量，比参考 0 省出 `ref2_bias` 才换。
    - 按代价决策（`rd_decide` 的各位：1 块大小，2 向量复用，4 亚像素细化，8 compound）：对应的步骤不比 SAD，比 `ik_unit_cost`：每个 8x8 单元的预测残差做 8x8 DCT、照正式量化的舍入取级别，代价 = 量化误差 + `mode_lambda`·估计比特；块大小决策里整块再加 `mode_block_bits`，四分的每个象限加它的向量与整块向量之差的比特。
-4. 亚像素细化：1/2 像素一步、1/4 像素一步，每步试周围 8 个向量，按 SAD 取最好。
-5. 向量复用：`share_passes` 轮，每个块试它上边和左边 6 个单元的向量和零向量，采用邻块向量更省就换。第 2 轮起，上一轮里自己和邻居的向量都没变的块直接跳过。compound 决策之后还可以再跑 `comp_share` 轮，这时候选是邻块的整套预测（参考、向量，compound 邻块的一对向量）。
+4. 亚像素细化：1/2 像素一步、1/4 像素一步，每步试周围 8 个向量，按 SAD 取最好。帧用 1/8 像素向量时（`c.hp`）再多一步，1/8 的候选要多省 `hp_bias` 比特才采用。
+5. 向量复用：`share_passes` 轮，每个块试它上边和左边 6 个单元的向量、零向量和（有运动场时）运动场在块内 3 个位置的向量，采用邻块向量更省就换。第 2 轮起，上一轮里自己和邻居的向量都没变的块直接跳过。compound 决策之后还可以再跑 `comp_share` 轮，这时候选是邻块的整套预测（参考、向量，compound 邻块的一对向量）。
 6. compound 决策（只在 B 帧，`c.comp`）：每个块把自己的向量当作指向所选参考的，另一个参考的向量取它按时间距离缩放取反的那个（`ik_comp_partner`），算两个预测平均后的 SAD（`ik_predict_piece16` 保留 16 倍精度，`ik_comp_mean` 按规范舍入）；比单参考省出 `comp_bias` 就变成 compound 块。
-7. 预测，写进重建平面。
-8. 亮度变换尺寸选择：每个候选尺寸做正变换，按「量化误差 + λ·估计比特」取最小。
-9. 亮度、色度：量化、反变换、加回预测。超级块有自己的 q 时（`InterCtx::sbq`，每个超级块的 DC 步长、AC 步长和 λ 的倍数），量化步长和所有按步长平方定的 λ 都按单元所在的超级块取（`ik_q`、`ik_lam`）；运动搜索的 λ、去块和 CDEF 仍按帧的 q。量化的舍入分两档（0 和 1 之间用 `inter_round`，更高的级别之间用 `inter_round_high`）；`rd_zero > 0` 时每个变换块再比较「全部置零的误差」和「保留的误差 + λ·比特」，置零更省就清空。
-10. 帧间帧里的帧内块（`ik_intra_frame`，见下）。
-11. 去块滤波：先定每个单元在滤波器眼里的变换尺寸（没有残差的块只滤外轮廓），再全部竖边、全部横边各一步。同一步里各单元互不影响。
-12. CDEF：从去块后的帧读，写到另一组平面。每个超级块对每组强度各滤一遍、算与源的误差，取最小的那组；帧的输出是每个超级块选中那组的结果。
+7. 插值滤波选择（`interp_kernels.h`，只在帧自己选滤波时）：每个单元算四种滤波下预测的代价（`ik_unit_cost`）→ 每个块在 EIGHTTAP / SMOOTH / SHARP 里选（用搜索时的那种算半个比特，换一种算 `interp_bias` 比特；向量是整像素的块不选）→ 按超级块求和 → 一个元素定帧的滤波（某一种，或逐块）。运动决策全程用 `c.filt` 这一种滤波（`interp_search`）；SHARP 的首尾抽头不为 0，走通用的 8 抽头路径，没有按列的快路径。
+8. 预测，写进重建平面。
+9. 亮度变换尺寸选择：每个候选尺寸做正变换，按「量化误差 + λ·估计比特」取最小。
+   - 变换类型选择（`txtype_kernels.h`，`tx_types` 时）：选定的尺寸上，候选用到的每种列变换（DCT、ADST、FLIPADST、IDTX）各做一遍列变换 → 每行对每个候选做行变换并算代价 → 每个变换块取「各行之和 + λ·类型符号的比特」最小的（平手取 DCT_DCT）→ 用选中的类型重做行变换。类型写在 `InterData::txt`。量化找 eob 时用该类型的扫描顺序。内核代码不读函数内的 static 表（CUDA 12.8 会把这种读法和运行时的变换尺寸一起编错），一维类型打包在 `InterCtx::txt_kinds` 里。
+10. 亮度、色度：量化、反变换、加回预测。超级块有自己的 q 时（`InterCtx::sbq`，每个超级块的 DC 步长、AC 步长和 λ 的倍数），量化步长和所有按步长平方定的 λ 都按单元所在的超级块取（`ik_q`、`ik_lam`）；运动搜索的 λ、去块和 CDEF 仍按帧的 q。量化的舍入分两档（0 和 1 之间用 `inter_round`，更高的级别之间用 `inter_round_high`）；`rd_zero > 0` 时每个变换块再比较「全部置零的误差」和「保留的误差 + λ·比特」，置零更省就清空。
+11. 帧间帧里的帧内块（`ik_intra_frame`，见下）。
+12. 去块滤波：先定每个单元在滤波器眼里的变换尺寸（没有残差的块只滤外轮廓），再全部竖边、全部横边各一步。同一步里各单元互不影响。
+13. CDEF：从去块后的帧读，写到另一组平面。每个超级块对每组强度各滤一遍、算与源的误差，取最小的那组；帧的输出是每个超级块选中那组的结果。
+14. 环路恢复（`lr_kernels.h`，`restoration` 时）：元素还是一个 8x8 亮度单元加它的色度；条带边界和单元边界不会切开元素。搜索：每个元素为 16 组自导滤波参数和 Wiener 的水平抽头累加最小二乘统计 → 按恢复单元求和、求解（Wiener 再交替解竖直、水平各一遍）→ 每个元素量出不滤、Wiener、自导三种的真实误差 → 每个平面一个元素按编码顺序走一遍单元，用「误差 + λ·比特」定每个单元的类型和平面的类型。拟合用双精度，但只通过 `lr_mul/add/sub/div`（设备上是不带 FMA 的 `__dmul_rn` 等），所以 CPU 和 GPU 结果相同。然后滤波写进最终的重建。关键帧在 CPU 上：tile 先把符号录下来（`SymbolEncoder::start_recording`），去块和 CDEF 之后跑同一套搜索，再把单元的符号插进去重放（`TileEncoder::lr_replay`）。
 
 各步的参数和默认值见 [quality.md](quality.md)。
 
@@ -86,6 +95,18 @@ A、B 合称像素阶段，接口是 `InterStage`（`inter_cpu.h`）：`make_int
 - 候选要读别的超级块的样本时，得等那个超级块定下来，所以整个过程跑 `intra_rounds` 轮；最后一轮还在等的候选保持帧间块。
 - `intra_rounds` × `intra_waves` 决定花多少时间：默认 1 轮 2 波，`--preset quality` 是 2 轮 15 波。
 
+### 熵编码器按真实比特定帧内块（`intra_rd`）
+
+`intra_rd` 打开的帧（1：anchor，2：加上被别的帧参考的 B 帧，3：全部帧间帧）不走上面那套，帧内块由 CPU 上的 `TileEncoder` 决定，编法和关键帧一样（全部帧内模式、自己的块尺寸、SATD 排序后试编）：
+
+1. 像素阶段不做帧内块（`InterParams::intra = 0`），并在环路滤波之前停下（`InterParams::hold`，`ik_frame` 的 `hold`）：`finish()` 之后主机拿到 `InterData` 和滤波前的重建。
+2. 决策（`write_frame`）：每个 tile 的每个超级块行有一个只计比特的 `TileEncoder` 副本（`ird_decide_start`、`ird_decide_next`），各行同时跑，一行至少落后上一行两个超级块（它要读上边和右上的重建、块信息和系数上下文）。线程从互斥锁保护的调度里领「哪一行的下一个超级块可以做」，所以结果和线程数无关。各行的 CDF 都是 tile 起始时的那份。
+3. 每个超级块由 `ird_node` 递归决定：一个方块保持像素阶段给的帧间块（干跑 `encode_inter_block` 数真实比特，误差取像素阶段的重建）、变成一个帧内块（`ird_block`：试编 `intra_rd_modes` 个亮度模式）、或四分；比较「误差 + λ·比特」。帧间块没有残差时不再试。帧间块只能整块保留或整块换掉：它内部的小方块只能是帧内块。
+4. 决定存进 tile 的 `ird_bl`、`ird_kind`、`ird_choice`，`stamp_` 加一（决策时写进块信息数组的内容不算已编码），然后各 tile 照决定正式编码（`encode_intra_cpu` 写帧间帧的帧内块语法，同时把块尺寸、变换尺寸、帧内标记和 eob 写回 `InterData`，把重建写进主机的图）。符号先录下来。
+5. `InterStage::resume` 把改过的重建和 `InterData` 交回像素阶段，跑剩下的环路滤波（`ik_frame_filters`）；之后 `ird_replay` 把录下的符号连同滤波才定下来的 CDEF 组和环路恢复单元（`ird_marks` 记着位置）编成码流。
+
+这些帧同步编码（先 `settle` 上一帧，不走一帧延迟的流水），NVDEC 输入时源帧要拷回主机。`--gpu-check` 时两个驱动在 `hold` 处比一次，用同一份决定各自 `resume`，再比滤波结果。
+
 ## GPU 驱动（`inter_cuda.cu`）
 
 - 一步是一次 `grid_kernel<Step>` 启动，8x8 的线程块，每个元素一个线程；一组（`run.group`）是一次 `group_kernel<Steps...>` 启动，线程块之间不通信。`AV1C_GPU_SPLIT` 的各位把对应阶段的组拆回单步（用来排查）。
@@ -93,12 +114,12 @@ A、B 合称像素阶段，接口是 `InterStage`（`inter_cpu.h`）：`make_int
 - 重建留在设备上：5 张图片（`pic_`），编码器用编号指定哪张是参考、哪张是输出；只有关键帧之后才从主机上传参考。
 - 源帧可以直接来自设备内存（`set_device_source`，NVDEC 输入时用），不经过主机。
 - 主机缓冲第一次用到时用 `cudaHostRegister` 锁页，否则异步拷贝会阻塞。
-- 接口约定：`begin()` 把一帧排进队列，等上传完成就返回（之后调用方可以改 `src`）；`finish(d)` 等这一帧的结果到达主机。可以在上一帧 `finish` 之前 `begin` 下一帧，但同时最多两帧在途。
+- 接口约定：`begin()` 把一帧排进队列，等上传完成就返回（之后调用方可以改 `src`）；`finish(d)` 等这一帧的结果到达主机。可以在上一帧 `finish` 之前 `begin` 下一帧，但同时最多两帧在途。带 `hold` 的帧在 `finish` 之后还要 `resume(d, recon, keep)`：上传调用方改过的 `blk`、`tx`、`intra`、`eob` 和重建，跑环路滤波，取回 CDEF 组和环路恢复单元（`keep` 时也取回滤波后的重建）；它 `resume` 之前不能 `begin` 下一帧。
 - Windows（WDDM）下排队的工作要有人询问流状态才开工，所以 `begin()` 末尾调 `cudaStreamQuery`。
 
 ## 一帧延迟的流水
 
-用 `--gpu --no-psnr`（且没有 `--fuzz`、`--trace`）时编码器走流水模式：`run_job` 把当前帧交给 GPU 后，才去熵编码上一帧（`settle`），所以输出比输入晚一个 job。两套 `InterData` 轮换。关键帧在 CPU 上同步编码。固定 q 时流水模式和同步模式的码流逐字节相同；码控模式下流水模式定 q 时少知道一帧的大小，两者的 q 不同。
+用 `--gpu --no-psnr`（且没有 `--fuzz`、`--trace`）时编码器走流水模式：`run_job` 把当前帧交给 GPU 后，才去熵编码上一帧（`settle`），所以输出比输入晚一个 job。两套 `InterData` 轮换。关键帧和 `intra_rd` 的帧在 CPU 上同步编码。固定 q 时流水模式和同步模式的码流逐字节相同；码控模式下流水模式定 q 时少知道一帧的大小，两者的 q 不同。
 
 帧级决策也在 `Encoder`：`pick_q`、`rate_update`（码控，按组累计）、`scene_change`（场景切换 → 关键帧）、`filter_levels`（去块强度）、`cdef_params`（CDEF 强度）、`refs_q`（长期参考的替换和它的 q）、帧间帧的 CDF 继承（`saved_cdfs_`）。说明见 [quality.md](quality.md)。
 
@@ -117,7 +138,7 @@ A、B 合称像素阶段，接口是 `InterStage`（`inter_cpu.h`）：`make_int
 
 ## 校验手段
 
-- `--gpu-check`：每帧同时跑 CPU 和 GPU，比较块尺寸、向量、参考、变换尺寸、帧内模式、每个变换块的 eob 和系数、CDEF 组、可见区域的重建，不一致就报错退出。
-- `tests/conformance.py`：编码器自己的重建要与 `libdav1d` 和 `libaom-av1` 的解码输出逐字节一致。用例覆盖帧内、帧间、码控、场景切换、重复帧、各工具开关（CDEF、帧内块、双参考、量化、B 帧和金字塔、按代价决策、关键帧的率失真决策、超级块的 q、前瞻、`max` 预设），帧间类用例开和不开 B 帧各跑一遍；带 `--gpu` 时还检查 NVDEC 输入和 `--parallel` 写出的字节与单个编码器相同。`--fuzz SEED` 用随机的块划分、向量、参考（含 compound）和帧内模式覆盖平时走不到的语法，`--sb-q-fuzz N` 给每个超级块随机的 q。`--only 文本` 只跑名字里含这段文本的用例。
+- `--gpu-check`：每帧同时跑 CPU 和 GPU，比较块尺寸、向量、参考、变换尺寸和类型、帧内模式、每个变换块的 eob 和系数、CDEF 组、插值滤波、运动场、环路恢复的单元、可见区域的重建，不一致就报错退出。
+- `tests/conformance.py`：编码器自己的重建要与 `libdav1d` 和 `libaom-av1` 的解码输出逐字节一致。用例覆盖帧内、帧间、码控、场景切换、重复帧、各工具开关（CDEF、帧内块、双参考、量化、B 帧和金字塔、按代价决策、关键帧的率失真决策、超级块的 q、前瞻和它的分析、时域滤波、深金字塔、order hint、skip mode、运动场、变换类型、插值滤波、1/8 像素向量、环路恢复、`max` 预设），帧间类用例开和不开 B 帧各跑一遍；带 `--gpu` 时还检查 NVDEC 输入和 `--parallel` 写出的字节与单个编码器相同。`--fuzz SEED` 用随机的块划分、向量、参考（含 compound）和帧内模式覆盖平时走不到的语法，`--sb-q-fuzz N` 给每个超级块随机的 q。`--only 文本` 只跑名字里含这段文本的用例。
 - 只改速度、不该改结果的优化：改前改后各编几段，比较 IVF 的 MD5。
 - 码流与解码器对不上时：`--trace FILE` 写出编码器的符号序列，`build/libaom/aomdec.exe`（打了 `tools/libaom_trace.patch`）写出解码器的，逐符号对比找第一个分歧。
