@@ -23,6 +23,11 @@
   <img src="docs/images/card_zh.jpg" alt="问题：显卡不支持 AV1 编码，只能交给 CPU 编；解决：av1cuda 用显卡编 AV1，任何一代支持 CUDA 的 NVIDIA 显卡都行，1 分钟 1080p 视频 7 秒编完，1189 组测试解码逐像素一致" width="100%">
 </p>
 
+<p align="center">
+  <a href="https://youtu.be/4h9LeKzUVRs"><img src="docs/images/video_zh.jpg" alt="在 YouTube 看 97 秒的解说视频：没有 RTX 40，老显卡照样能编 AV1" width="70%"></a><br>
+  <a href="https://youtu.be/4h9LeKzUVRs">▶ 在 YouTube 看 97 秒的解说视频（英文旁白，中英字幕）</a>
+</p>
+
 ## 解决什么问题
 
 <p align="center">

@@ -23,6 +23,11 @@
   <img src="docs/images/card.jpg" alt="Problem: the card has no AV1 encoder, so AV1 falls back to the CPU. Solution: av1cuda encodes AV1 on the GPU, on any NVIDIA generation that runs CUDA; one minute of 1080p in 7 seconds; 1189 test streams decode pixel-exact" width="100%">
 </p>
 
+<p align="center">
+  <a href="https://youtu.be/4h9LeKzUVRs"><img src="docs/images/video.jpg" alt="Watch the 97-second explainer on YouTube: no RTX 40? No problem, an older card encodes AV1 too" width="70%"></a><br>
+  <a href="https://youtu.be/4h9LeKzUVRs">▶ Watch the 97-second explainer on YouTube</a>
+</p>
+
 ## The problem it solves
 
 <p align="center">
