@@ -295,6 +295,7 @@ struct IkQ {
   int dc, ac;  // the steps of the DC and of the other coefficients
   int scale;   // 256 times the square of ac over that of the frame: the Lagrange
                // multipliers, which follow the squared step, are scaled by it
+  float rdc, rac;  // 1 / dc and 1 / ac (ik_div)
 };
 AV1C_HD IkQ ik_q(const InterCtx& c, int ux, int uy) {
   IkQ q;
@@ -307,6 +308,8 @@ AV1C_HD IkQ ik_q(const InterCtx& c, int ux, int uy) {
     q.ac = s[1];
     q.scale = s[2];
   }
+  q.rdc = 1.0f / (float)q.dc;
+  q.rac = 1.0f / (float)q.ac;
   return q;
 }
 // A Lagrange multiplier of the frame as it is in that superblock.
@@ -1939,13 +1942,23 @@ AV1C_HD void ik_predict_unit(const InterCtx& c, int ux, int uy) {
   }
 }
 
+// a / q from 1 / q as a float. The device has no instruction for the
+// division, and a quantizer does one for every coefficient. The product is off
+// by less than one while a is below 1 << 24 and q at least 4, which holds for
+// every coefficient and step there is; the remainder puts it right.
+AV1C_HD uint32_t ik_div(uint32_t a, uint32_t q, float rq) {
+  const uint32_t l = (uint32_t)((float)a * rq);
+  const int32_t r = (int32_t)(a - l * q);
+  return l + (r >= (int32_t)q) - (r < 0);
+}
+
 // The level of a coefficient. Going from zero to one costs far more bits than
 // going from one level to the next, so the two round differently: with
 // round_q8 below one, with round_hi_q8 above.
 AV1C_HD int ik_level(const InterCtx& c, const IkQ& sq, int32_t coef, int k, int shift) {
   const uint32_t q = (uint32_t)(k ? sq.ac : sq.dc);
   const uint32_t a = (uint32_t)av1c_abs(coef) << shift;
-  uint32_t level = a / q;
+  uint32_t level = ik_div(a, q, k ? sq.rac : sq.rdc);
   const uint32_t rest = a - level * q;
   if (rest + ((q * (uint32_t)(level ? c.round_hi_q8 : c.round_q8)) >> 8) >= q) level++;
   level = level > 32767 ? 32767 : level;

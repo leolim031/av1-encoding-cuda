@@ -29,7 +29,7 @@ THEMES = {
 # The charts show the seconds one minute of 30 fps video takes (1800 frames).
 FPS = {
     "ours": ((240 + 243) / 2, 80),
-    "ours_max": ((1.6 + 0.8) / 2, 0.6),
+    "ours_smallest": ((154 + 132) / 2, 44),
     "nvenc": ((264 + 269) / 2, 67),
     "svt10": ((239 + 170) / 2, 29),
     "svt8": ((142 + 81) / 2, 23),
@@ -39,20 +39,22 @@ FPS = {
 # Size at the same VMAF (4 HD clips, 60 frames), x264 medium = 100. From the
 # BD-rates of av1cuda against each encoder in docs/comparison.md: the default
 # preset is -2.1% against x264 medium, so an encoder X is 97.9 / (1 + d_X).
-# --preset max is measured against x264 medium itself (-42.8%), and the slow
-# presets of SVT-AV1 against --preset max. The native AV1 of RTX 40/50 is the
-# estimate of that page: --preset max is between 25% and 18% less than it.
+# --preset smallest is measured against x264 medium itself (-12.1%). So is the
+# configuration with every tool on (-42.8%, 57.2; no preset, not in the chart),
+# and the slow presets of SVT-AV1 are measured against that one. The native AV1
+# of RTX 40/50 is the estimate of that page: 57.2 is between 25% and 18% less
+# than it.
 SIZE_ROWS = [  # key, kind, value or (low, high)
     ("h264_nvenc", "nvenc", 97.9 / 0.907),
     ("x264", "cpu", 100.0),
     ("ours", "ours", 97.9),
     ("nvenc", "nvenc", 97.9 / 1.113),
+    ("ours_smallest", "ours", 100 * (1 - 0.121)),
     ("x265", "cpu", 97.9 / 1.178),
     ("svt10", "svt", 97.9 / 1.196),
     ("rtx40", "est", (57.2 / 0.82, 57.2 / 0.75)),
     ("svt8", "svt", 57.2 / 0.800),
     ("svt6", "svt", 57.2 / 0.926),
-    ("ours_max", "ours", 100 * (1 - 0.428)),
     ("svt4", "svt", 57.2 / 1.047),
 ]
 
@@ -63,10 +65,10 @@ TEXT = {
         size_title="How big the file is at the same picture quality",
         size_sub="Same VMAF, H.264 (x264 medium) = 100 · 4 HD clips · shorter is better",
         sec="s", est_note="estimate from public data",
-        names=dict(ours="av1cuda", ours_max="av1cuda --preset max", nvenc="hevc_nvenc p5", svt10="SVT-AV1 preset 10",
+        names=dict(ours="av1cuda", ours_smallest="av1cuda smallest", nvenc="hevc_nvenc p5", svt10="SVT-AV1 preset 10",
                    svt8="SVT-AV1 preset 8", svt6="SVT-AV1 preset 6", svt4="SVT-AV1 preset 4", x265="x265 medium", x264="x264 medium", h264_nvenc="h264_nvenc p7",
                    rtx40="RTX 40/50 AV1 hardware"),
-        notes=dict(ours="AV1 · CUDA on the GPU", ours_max="AV1 · smallest files", nvenc="HEVC · hardware encoder",
+        notes=dict(ours="AV1 · CUDA on the GPU", ours_smallest="AV1 · smallest files", nvenc="HEVC · hardware encoder",
                    svt10="AV1 · CPU", svt8="AV1 · CPU, slower", svt6="AV1 · CPU, slower still", svt4="AV1 · CPU, slowest here",
                    x265="HEVC · CPU", x264="H.264 · CPU",
                    h264_nvenc="H.264 · hardware encoder", rtx40="AV1 · not on this machine"),
@@ -77,17 +79,16 @@ TEXT = {
         size_title="同样画质，文件有多大",
         size_sub="同 VMAF，H.264（x264 medium）= 100 · 4 个高清片段 · 越短越好",
         sec=" 秒", est_note="按公开数据推算",
-        names=dict(ours="av1cuda", ours_max="av1cuda --preset max", nvenc="hevc_nvenc p5", svt10="SVT-AV1 preset 10",
+        names=dict(ours="av1cuda", ours_smallest="av1cuda smallest", nvenc="hevc_nvenc p5", svt10="SVT-AV1 preset 10",
                    svt8="SVT-AV1 preset 8", svt6="SVT-AV1 preset 6", svt4="SVT-AV1 preset 4", x265="x265 medium", x264="x264 medium", h264_nvenc="h264_nvenc p7",
                    rtx40="RTX 40/50 硬件 AV1"),
-        notes=dict(ours="AV1 · 显卡 CUDA 计算", ours_max="AV1 · 文件最小的档", nvenc="HEVC · 显卡硬件编码",
+        notes=dict(ours="AV1 · 显卡 CUDA 计算", ours_smallest="AV1 · 文件最小的档", nvenc="HEVC · 显卡硬件编码",
                    svt10="AV1 · CPU", svt8="AV1 · CPU，更慢的档", svt6="AV1 · CPU，再慢一档", svt4="AV1 · CPU，这里最慢的档",
                    x265="HEVC · CPU", x264="H.264 · CPU",
                    h264_nvenc="H.264 · 显卡硬件编码", rtx40="AV1 · 这台机器没有"),
     ),
 }
-# --preset max (about 1 fps) is left out: at tens of minutes per minute of video it would flatten every other bar.
-TIME_ORDER = [("nvenc", "nvenc"), ("ours", "ours"), ("svt10", "svt"), ("svt8", "svt"), ("x265", "cpu")]
+TIME_ORDER = [("nvenc", "nvenc"), ("ours", "ours"), ("svt10", "svt"), ("ours_smallest", "ours"), ("svt8", "svt"), ("x265", "cpu")]
 
 # Frames per second from start to exit of the process, file reading and
 # writing included. 1080p: pedestrian_area, crowd_run, mandelbrot with noise.

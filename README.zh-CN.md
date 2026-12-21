@@ -9,7 +9,7 @@
 <p align="center">
   <img alt="codec AV1" src="https://img.shields.io/badge/codec-AV1-2ea44f">
   <img alt="能跑 CUDA 的显卡都能用" src="https://img.shields.io/badge/runs%20on-any%20CUDA%20GPU-76b900?logo=nvidia&logoColor=white">
-  <img alt="一致性 1156/1156" src="https://img.shields.io/badge/conformance-1156%2F1156-2ea44f">
+  <img alt="一致性 1189/1189" src="https://img.shields.io/badge/conformance-1189%2F1189-2ea44f">
   <img alt="1080p 267 到 295 fps" src="https://img.shields.io/badge/1080p-267%E2%80%93295%20fps-1f6feb">
   <img alt="4K 93 到 111 fps" src="https://img.shields.io/badge/4K-93%E2%80%93111%20fps-1f6feb">
   <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/license-MIT-97ca00"></a>
@@ -20,7 +20,7 @@
 **显卡不支持 AV1 编码，就只能用 CPU 编？av1cuda 让任何一代支持 CUDA 的 NVIDIA 显卡，都能直接用显卡编 AV1。**
 
 <p align="center">
-  <img src="docs/images/card_zh.jpg" alt="问题：显卡不支持 AV1 编码，只能交给 CPU 编；解决：av1cuda 用显卡编 AV1，任何一代支持 CUDA 的 NVIDIA 显卡都行，1 分钟 1080p 视频 7 秒编完，1156 组测试解码逐像素一致" width="100%">
+  <img src="docs/images/card_zh.jpg" alt="问题：显卡不支持 AV1 编码，只能交给 CPU 编；解决：av1cuda 用显卡编 AV1，任何一代支持 CUDA 的 NVIDIA 显卡都行，1 分钟 1080p 视频 7 秒编完，1189 组测试解码逐像素一致" width="100%">
 </p>
 
 ## 解决什么问题
@@ -56,8 +56,8 @@ SVT-AV1、libaom、rav1e 这些常用的 AV1 编码器都是软件编码器，**
 ## 速度和文件大小
 
 - **多快**（RTX 3090 Ti 上实测）：1080p 每秒 240 帧以上（编码稳定后 267–295 帧），1 分钟的视频约 7 秒编完，和显卡自带的 HEVC 硬件编码差不多快；4K 比只能用 CPU 的 SVT-AV1 preset 10 快约 2.7 倍，但文件比它大。
-- **文件多大**：默认档和 H.264（x264 medium）差不多大；`--preset max` 档小约 43%，比 HEVC 的 x265 medium 还小约 34%，但速度不到默认档的百分之一（1 分钟 1080p 视频要 20–40 分钟，所以下面的速度图里没有它）。
-- **还差在哪**：同样画质，默认档的文件比 RTX 40/50 自带的 AV1 硬件编码大（约大 35–65%，按公开数据推算），`max` 档推算下来比它小（按 VMAF 小 18–25%）。`max` 档按 PSNR 比 CPU 上的 SVT-AV1 preset 6 小 14%，按 VMAF 小 7%；和 preset 4 持平（按 PSNR 小 3%，按 VMAF 大 5%），但 preset 4 快二三十倍。同一张卡自带的 HEVC 硬件编码和默认档一样快、文件还小一些，所以 av1cuda 是给一定要 AV1 的场合用的。只支持 8-bit；只在 Windows 和 RTX 3090 Ti 上测过，更老、更弱的显卡会慢一些。
+- **文件多大**：默认档和 H.264（x264 medium）差不多大；`--preset smallest` 档小约 15%，和 HEVC（x265 medium、显卡自带的硬件编码）差不多大，速度是默认档的六成。
+- **还差在哪**：同样画质，默认档的文件比 RTX 40/50 自带的 AV1 硬件编码大（约大 35–65%，按公开数据推算），`smallest` 档推算下来仍比它大 20–30%。和 CPU 上的 SVT-AV1 比：`smallest` 档比 preset 10 小 17%、比 preset 8 大 12%（按 VMAF 大 26%），1080p 的速度在 preset 8 的 0.9–1.6 倍之间，4K 快 1.9 倍。同一张卡自带的 HEVC 硬件编码和默认档一样快、文件还小一些，所以 av1cuda 是给一定要 AV1 的场合用的。只支持 8-bit；只在 Windows 和 RTX 3090 Ti 上测过，更老、更弱的显卡会慢一些。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/time-zh-dark.svg">
@@ -82,7 +82,7 @@ SVT-AV1、libaom、rav1e 这些常用的 AV1 编码器都是软件编码器，**
 **不适合**
 
 - ❌ 有 RTX 40/50：直接用显卡自带的 `av1_nvenc`，更快、文件更小
-- ❌ 想要小文件又不想等：SVT-AV1 preset 4 的文件和 `max` 档差不多大，快二三十倍
+- ❌ 只要文件最小：SVT-AV1 的慢档（preset 6 以下）文件更小；CPU 核心多、只编 1080p 时，preset 8 的文件也比 `smallest` 档小一成，速度差不多
 - ❌ 10-bit、HDR：还不支持
 - ❌ 直播推流、OBS：还没接入
 - ❌ Linux：没测过；macOS 没有 CUDA
@@ -103,20 +103,18 @@ SVT-AV1、libaom、rav1e 这些常用的 AV1 编码器都是软件编码器，**
 scripts\transcode.ps1 -In movie.mp4 -Out movie_av1.mkv -Bitrate 6000
 ```
 
-`-Bitrate 6000` 是平均每秒 6000 kbit，数字越大画质越好、文件越大；也可以改用 `-Q 120` 固定画质。要文件更小、愿意多等很久（`max` 档 1 分钟 1080p 要 20–40 分钟），加 `-EncoderArgs '--preset max'`。H.264 和 HEVC 的源由显卡直接解码。
+`-Bitrate 6000` 是平均每秒 6000 kbit，数字越大画质越好、文件越大；也可以改用 `-Q 120` 固定画质。要文件更小，加 `-EncoderArgs '--preset smallest'`（小约 15%，速度是默认的六成）。H.264 和 HEVC 的源由显卡直接解码。
 
 ## 进度
 
 - [x] 完整的 AV1 编码：关键帧、帧间帧、B 帧、环路滤波、码率控制、场景切换
 - [x] 编码的计算都在显卡上，H.264 / HEVC 输入由显卡解码
 - [x] 一条命令转码并保留音频，支持管道输入输出
-- [x] 压缩优先的 `max` 档
-- [x] 更多压缩工具（时域向量预测、变换类型、可选插值滤波、1/8 像素向量、环路恢复滤波）：`max` 档按 PSNR 追平 SVT-AV1 preset 8
-- [x] 帧间帧里的帧内块按真实比特决策：`max` 档按 PSNR 超过 SVT-AV1 preset 8，按 VMAF 差 3% 以内
-- [x] CPU 上按率失真量化、帧间块的变换类型和尺寸按真实代价选、色度由亮度预测：`max` 档按 VMAF 也超过 SVT-AV1 preset 8，决策快了约一倍（AVX2、按超级块并行）
-- [x] 主机上的运动补偿，帧间块也由熵编码器按真实代价决策（换向量和参考、合并、再分、2:1 矩形块、OBMC、带遮罩的双向预测），7 个 B 帧的金字塔，去块强度逐帧试：`max` 档超过 SVT-AV1 preset 6，按 PSNR 和 preset 4 持平
-- [ ] 把 `max` 档做快（决策在 CPU 上，现在每秒只有 1 帧左右）
-- [ ] 更多的块形状、参考帧和运动模型：按 VMAF 和在长片段上超过 preset 4
+- [x] 更多压缩工具：三层 B 帧金字塔、时域向量预测、变换类型、1/8 像素向量、按代价决策、关键帧按率失真决策、按超级块定量化
+- [x] `small` 和 `smallest` 档：`smallest` 比默认档小 15%、比 SVT-AV1 preset 10 小 17%，速度是默认档的六成
+- [x] CPU 上按真实比特做决策的一组实验选项（`--intra-rd`、`--inter-rd` 等）：全部打开时文件比 SVT-AV1 preset 6 还小，但只有约 1 fps，不在任何预设里
+- [ ] 把这组决策做快到能放进预设
+- [ ] 更多的块形状、参考帧和运动模型
 - [ ] 1080p 每秒 400 帧（现在 267–348，显卡解码输入加 `fastest` 档时 388–396）
 - [ ] ffmpeg 插件、OBS
 - [ ] 10-bit 和其他色度格式
@@ -131,7 +129,7 @@ scripts\transcode.ps1 -In movie.mp4 -Out movie_av1.mkv -Bitrate 6000
   <img src="docs/images/gpu-cpu.jpg" alt="显卡把每一帧分成许多小块同时处理，CPU 把结果写成 AV1 码流" width="100%">
 </p>
 
-运动搜索、预测、变换、量化、重建和环路滤波都是普通的 CUDA 内核，跑在显卡上；CPU 只做熵编码（把结果写成码流），每个 tile 一个线程。`--preset max` 是例外：这一档里 CPU 还要拿着真实的比特代价把每个超级块再过一遍（试编别的帧间块、重新量化、选变换类型和尺寸、定哪些块改成帧内块），用 AVX2 并按超级块并行，它的时间就花在这里。
+运动搜索、预测、变换、量化、重建和环路滤波都是普通的 CUDA 内核，跑在显卡上；CPU 只做熵编码（把结果写成码流），每个 tile 一个线程。另有一组不在预设里的实验选项（`--intra-rd`、`--inter-rd` 等）：打开后 CPU 还要拿着真实的比特代价把每个超级块再过一遍（试编别的帧间块、重新量化、选变换类型和尺寸、定哪些块改成帧内块），用 AVX2 并按超级块并行；文件能再小三成，但速度只有约 1 fps。
 
 ```mermaid
 flowchart TB
@@ -157,7 +155,7 @@ flowchart TB
 - **提前一帧的流水线。** GPU 处理第 *n+1* 帧时，CPU 在写第 *n* 帧的码流，第 *n* 帧的结果走另一条流传回主机。参考帧一直留在显存里。
 - **B 帧就是带两个参考的同一套像素阶段。** 每个块用前一帧、后一帧或两者的平均。后一帧先编码，轮到它之前不显示。
 - **依赖邻居的步骤分波次跑。** 帧内块要读它上边和左边的重建，所以候选块在每个超级块里按波次试，真的更省才换成帧内块。
-- **按真实代价的决策放在 CPU 上，而且一个比特都不能变。** `max` 档里熵编码器知道每个符号要花多少比特，所以由它回头改超级块：一个超级块的左边和右上做完就可以开始，结果和一个一个顺序做完全相同。AVX2 版的变换、量化、帧内和帧间预测与普通 C++ 版输出逐位相同，由 `simd_check` 核对。
+- **按真实代价的决策放在 CPU 上，而且一个比特都不能变。** 上面那组实验选项里，熵编码器知道每个符号要花多少比特，所以由它回头改超级块：一个超级块的左边和右上做完就可以开始，结果和一个一个顺序做完全相同。AVX2 版的变换、量化、帧内和帧间预测与普通 C++ 版输出逐位相同，由 `simd_check` 核对。
 - **内层循环只用寄存器。** 样本按 64 位整字一次读 8 个，亚像素 SAD 内核把一整列滤波结果放在寄存器里。最慢的几个内核因此最多快了一倍。
 - **不手抄常量。** 码流用到的表和变换在构建时从 AV1 规范生成。
 
@@ -216,10 +214,10 @@ av1cuda 的第一个数是稳态速度，括号里是从进程启动到退出的
 | `fastest` | 去块滤波、按率失真量化 | 322–348 fps | +36.0% | +16.9% |
 | `fast` | CDEF、长期的第二参考帧、B 帧 | 292–313 fps | +17.2% | −0.6% |
 | `balanced`（默认） | 帧间帧里的帧内块 | 267–295 fps | +15.8% | −1.8% |
-| `quality` | 帧内块多试几轮 | 226–290 fps | +13.3% | −3.9% |
-| `max` | 运动决策按代价、7 个 B 帧排成金字塔、关键帧按率失真决策、按超级块定量化、时域向量预测、变换类型、可选插值滤波、环路恢复滤波、帧内块和帧间块在 CPU 上按真实比特决策（换向量和参考、合并、再分、2:1 矩形块、OBMC、带遮罩的双向预测）、帧间块重新量化并按真实代价选变换类型和尺寸、色度由亮度预测、filter-intra、去块强度逐帧试 | 0.8–1.6 fps | −33.0% | −43.4% |
+| `small` | 3 个 B 帧排成金字塔、块大小和双向预测按代价决策、1/8 像素向量、时域向量预测、两组 CDEF 强度、关键帧按率失真决策（含色度由亮度预测、filter-intra） | 203–223 fps | +7.7% | −8.7% |
+| `smallest` | 向量的决策都按代价、变换类型、按超级块定量化（带前瞻）、tile 数减半 | 138–167 fps | −1.4% | −16.7% |
 
-前四档按速度排。`max` 是压缩优先的一档：比默认预设少用 41% 码率，比 SVT-AV1 preset 10 少 43%（按 VMAF 少 33%），比 preset 6 少 14%（按 VMAF 少 7%），比 preset 4 少 3%（按 VMAF 多 5%）。它慢在 CPU 上逐块试编码来做决策。
+五档的计算都在显卡上，从最快排到文件最小（`small` 和 `smallest` 的速度是在默认预设 238–265 fps 的那一轮里量的）。`smallest` 比默认预设少用 15% 码率，比 SVT-AV1 preset 10 少 17%（按 VMAF 多 5%），比 preset 8 多 12%（按 VMAF 多 26%）；差距主要在纹理少、大物体运动的画面上。
 
 ## 从源码构建
 
@@ -260,8 +258,8 @@ timing: inter frames 373  pixel 2.481 ms  entropy 0.688 ms  | key frames 2  14.8
 | `--keyint N` | 关键帧的最大间隔（默认 250） |
 | `--scenecut 0\|1` | 场景切换处插关键帧（默认 1） |
 | `--gpu --no-psnr` | 像素阶段跑在 GPU 上，并且比输出提前一帧工作：最快的模式 |
-| `--preset NAME` | `fastest`、`fast`、`balanced`（默认）、`quality` 或 `max`：开哪些工具 |
-| `--bframes N` | 连续的 B 帧数，0 到 15（默认 1，`max` 是 7） |
+| `--preset NAME` | `fastest`、`fast`、`balanced`（默认）、`small` 或 `smallest`：开哪些工具，从最快到文件最小 |
+| `--bframes N` | 连续的 B 帧数，0 到 15（默认 1，`small` 和 `smallest` 是 3） |
 | `--nvdec h264\|hevc` | 输入是 H.264 或 HEVC 的基本流（Annex B），由 GPU 解码 |
 | `-i -`、`-o -` | 从标准输入读 y4m，向标准输出写 IVF |
 
@@ -271,8 +269,8 @@ timing: inter frames 373  pixel 2.481 ms  entropy 0.688 ms  | key frames 2  14.8
 
 ```powershell
 scripts\fetch_testdata.ps1                         # Xiph 测试片源，2.7 GB
-.venv\Scripts\python.exe tests\conformance.py      # CPU 路径的 1139 组
-.venv\Scripts\python.exe tests\conformance.py --gpu  # 1156 组：GPU 与 CPU 对比、GPU 解码输入、分段并行
+.venv\Scripts\python.exe tests\conformance.py      # CPU 路径的 1172 组
+.venv\Scripts\python.exe tests\conformance.py --gpu  # 1189 组：GPU 与 CPU 对比、GPU 解码输入、分段并行
 python tests\bdsuite.py --refs hevc_nvenc_p,svt10  # 6 个片段的 BD-rate（需要 numpy）
 ```
 

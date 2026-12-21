@@ -61,6 +61,8 @@ struct EncoderConfig {
   int share_passes = 3;      // passes of motion vector sharing between neighbours
   int tx_select = 1;         // luma transform size: 0 largest, 1 by estimated cost, 2 smallest
   float tx_lambda = 0.06f;   // Lagrange multiplier of that estimate, in squared quantizer steps
+  int leaf_light = 0;        // 1: B frames that nothing refers to (half the frames of a pyramid) share
+                             // vectors in one pass and refine them by SAD
   int rd_decide = 0;         // which decisions of the motion stage compare what a candidate
                              // costs to code after an 8x8 transform instead of its SAD:
                              // 1 block size, 2 vector sharing, 4 sub-sample refinement,
@@ -227,8 +229,8 @@ struct EncoderConfig {
 int frames_held(const EncoderConfig& cfg);
 
 // Sets the tools of a preset: "fastest", "fast", "balanced" (what an
-// EncoderConfig starts with) or "quality". False when there is none of that
-// name.
+// EncoderConfig starts with), "small" or "smallest". False when there is none
+// of that name.
 bool apply_preset(EncoderConfig& cfg, const char* name);
 
 struct FrameStats {

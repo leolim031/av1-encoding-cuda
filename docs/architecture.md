@@ -78,12 +78,13 @@ A、B 合称像素阶段，接口是 `InterStage`（`inter_cpu.h`）：`make_int
    - 按代价决策（`rd_decide` 的各位：1 块大小，2 向量复用，4 亚像素细化，8 compound）：对应的步骤不比 SAD，比 `ik_unit_cost`：每个 8x8 单元的预测残差做 8x8 DCT、照正式量化的舍入取级别，代价 = 量化误差 + `mode_lambda`·估计比特；块大小决策里整块再加 `mode_block_bits`，四分的每个象限加它的向量与整块向量之差的比特。
 4. 亚像素细化：1/2 像素一步、1/4 像素一步，每步试周围 8 个向量，按 SAD 取最好。帧用 1/8 像素向量时（`c.hp`）再多一步，1/8 的候选要多省 `hp_bias` 比特才采用。
 5. 向量复用：`share_passes` 轮，每个块试它上边和左边 6 个单元的向量、零向量和（有运动场时）运动场在块内 3 个位置的向量，采用邻块向量更省就换。第 2 轮起，上一轮里自己和邻居的向量都没变的块直接跳过。compound 决策之后还可以再跑 `comp_share` 轮，这时候选是邻块的整套预测（参考、向量，compound 邻块的一对向量）。
+   - `leaf_light` 时，没有帧引用的 B 帧（金字塔里一半的帧）只做 1 轮，亚像素细化也改回按 SAD：这些帧的决策不影响别的帧。
 6. compound 决策（只在 B 帧，`c.comp`）：每个块把自己的向量当作指向所选参考的，另一个参考的向量取它按时间距离缩放取反的那个（`ik_comp_partner`），算两个预测平均后的 SAD（`ik_predict_piece16` 保留 16 倍精度，`ik_comp_mean` 按规范舍入）；比单参考省出 `comp_bias` 就变成 compound 块。
 7. 插值滤波选择（`interp_kernels.h`，只在帧自己选滤波时）：每个单元算四种滤波下预测的代价（`ik_unit_cost`）→ 每个块在 EIGHTTAP / SMOOTH / SHARP 里选（用搜索时的那种算半个比特，换一种算 `interp_bias` 比特；向量是整像素的块不选）→ 按超级块求和 → 一个元素定帧的滤波（某一种，或逐块）。运动决策全程用 `c.filt` 这一种滤波（`interp_search`）；SHARP 的首尾抽头不为 0，走通用的 8 抽头路径，没有按列的快路径。
 8. 预测，写进重建平面。
 9. 亮度变换尺寸选择：每个候选尺寸做正变换，按「量化误差 + λ·估计比特」取最小。
    - 变换类型选择（`txtype_kernels.h`，`tx_types` 时）：选定的尺寸上，候选用到的每种列变换（DCT、ADST、FLIPADST、IDTX）各做一遍列变换 → 每行对每个候选做行变换并算代价 → 每个变换块取「各行之和 + λ·类型符号的比特」最小的（平手取 DCT_DCT）→ 用选中的类型重做行变换。类型写在 `InterData::txt`。量化找 eob 时用该类型的扫描顺序。内核代码不读函数内的 static 表（CUDA 12.8 会把这种读法和运行时的变换尺寸一起编错），一维类型打包在 `InterCtx::txt_kinds` 里。
-10. 亮度、色度：量化、反变换、加回预测。超级块有自己的 q 时（`InterCtx::sbq`，每个超级块的 DC 步长、AC 步长和 λ 的倍数），量化步长和所有按步长平方定的 λ 都按单元所在的超级块取（`ik_q`、`ik_lam`）；运动搜索的 λ、去块和 CDEF 仍按帧的 q。量化的舍入分两档（0 和 1 之间用 `inter_round`，更高的级别之间用 `inter_round_high`）；`rd_zero > 0` 时每个变换块再比较「全部置零的误差」和「保留的误差 + λ·比特」，置零更省就清空。
+10. 亮度、色度：量化、反变换、加回预测。超级块有自己的 q 时（`InterCtx::sbq`，每个超级块的 DC 步长、AC 步长和 λ 的倍数），量化步长和所有按步长平方定的 λ 都按单元所在的超级块取（`ik_q`、`ik_lam`）；运动搜索的 λ、去块和 CDEF 仍按帧的 q。量化的舍入分两档（0 和 1 之间用 `inter_round`，更高的级别之间用 `inter_round_high`）；`rd_zero > 0` 时每个变换块再比较「全部置零的误差」和「保留的误差 + λ·比特」，置零更省就清空。 量化里的除法（`ik_div`）是乘步长的浮点倒数再修正一步，结果和整数除法相同（被除数小于 2^24）：显卡上整数除法比它慢得多。
 11. 帧间帧里的帧内块（`ik_intra_frame`，见下）。
 12. 去块滤波：先定每个单元在滤波器眼里的变换尺寸（没有残差的块只滤外轮廓），再全部竖边、全部横边各一步。同一步里各单元互不影响。
 13. CDEF：从去块后的帧读，写到另一组平面。每个超级块对每组强度各滤一遍、算与源的误差，取最小的那组；帧的输出是每个超级块选中那组的结果。
@@ -99,7 +100,7 @@ A、B 合称像素阶段，接口是 `InterStage`（`inter_cpu.h`）：`make_int
 - 每个块用源图当邻居估一遍各帧内模式的 SAD；比帧间 SAD 好到一定程度（`intra_gate`）才成为候选。
 - 候选按波次试：一个候选上边和左边没有别的候选时是第 1 波，否则排在它们之后。一个超级块的各波在同一次内核启动里依次跑（`run.waves`）。真的预测（从重建读）、变换、量化，代价（误差 + λ·比特）比原来的帧间块低才替换。
 - 候选要读别的超级块的样本时，得等那个超级块定下来，所以整个过程跑 `intra_rounds` 轮；最后一轮还在等的候选保持帧间块。
-- `intra_rounds` × `intra_waves` 决定花多少时间：默认 1 轮 2 波，`--preset quality` 是 2 轮 15 波。
+- `intra_rounds` × `intra_waves` 决定花多少时间：默认 1 轮 2 波，全开配置是 3 轮 15 波。
 
 ### 熵编码器按真实比特定帧内块（`intra_rd`）
 
@@ -150,7 +151,7 @@ A、B 合称像素阶段，接口是 `InterStage`（`inter_cpu.h`）：`make_int
 ## 命令行和转码脚本
 
 - `main.cpp`：不指定时线程数取全部核心，tile 按画面大小定（宽或高达到 480、960、1920 时该方向分 2、4、8 个）。`-o -` 时结果行改写到标准错误。
-- `--preset fastest|fast|balanced|quality|max` 设一组工具开关（`apply_preset`，`encoder.cpp`），各档的数字见 [quality.md](quality.md)。
+- `--preset fastest|fast|balanced|small|smallest` 设一组工具开关（`apply_preset`，`encoder.cpp`），各档的数字见 [quality.md](quality.md)。
 - `--parallel N --segment S`：把 y4m 文件切成每段 S 帧，N 个编码器各编一段（每段从关键帧开始），按顺序拼起来；结果和单个编码器用 `--keyint S --scenecut 0` 逐字节相同。
 - `scripts\transcode.ps1 -In a.mp4 -Out b.mkv -Bitrate 6000`（或 `-Q 120`）：`-Decode auto`（默认）在源是 8-bit 4:2:0、逐行、恒定帧率的 H.264 / HEVC 时让 ffmpeg 只拆出 Annex B 流、由 `--nvdec` 解码，否则 ffmpeg 解码成 y4m 管道（`-Decode ffmpeg` 强制走后者）；编码后 ffmpeg 封装并拷贝音频。视频变成 8-bit 4:2:0、恒定帧率、limited range；色彩标签从源文件带到容器。
 
@@ -159,7 +160,7 @@ A、B 合称像素阶段，接口是 `InterStage`（`inter_cpu.h`）：`make_int
 ## 校验手段
 
 - `--gpu-check`：每帧同时跑 CPU 和 GPU，比较块尺寸、向量、参考、变换尺寸和类型、帧内模式、每个变换块的 eob 和系数、CDEF 组、插值滤波、运动场、环路恢复的单元、可见区域的重建，不一致就报错退出。
-- `tests/conformance.py`：编码器自己的重建要与 `libdav1d` 和 `libaom-av1` 的解码输出逐字节一致。用例覆盖帧内、帧间、码控、场景切换、重复帧、各工具开关（CDEF、帧内块、双参考、量化、B 帧和金字塔、按代价决策、关键帧的率失真决策、CPU 上的按率失真量化、变换类型搜索和 CfL、帧间块的重新量化和变换类型 / 尺寸重选、帧间块按真实代价重决策（矩形块、OBMC、带遮罩的 compound、一维类的量化）、filter-intra 和帧内边缘滤波、去块强度搜索、超级块的 q、前瞻和它的分析、时域滤波、深金字塔、order hint、skip mode、运动场、变换类型、插值滤波、1/8 像素向量、环路恢复、`max` 预设），帧间类用例开和不开 B 帧各跑一遍；带 `--gpu` 时还检查 NVDEC 输入和 `--parallel` 写出的字节与单个编码器相同。`--fuzz SEED` 用随机的块划分、向量、参考（含 compound）和帧内模式覆盖平时走不到的语法，`--sb-q-fuzz N` 给每个超级块随机的 q。`--only 文本` 只跑名字里含这段文本的用例。
+- `tests/conformance.py`：编码器自己的重建要与 `libdav1d` 和 `libaom-av1` 的解码输出逐字节一致。用例覆盖帧内、帧间、码控、场景切换、重复帧、各工具开关（CDEF、帧内块、双参考、量化、B 帧和金字塔、按代价决策、关键帧的率失真决策、CPU 上的按率失真量化、变换类型搜索和 CfL、帧间块的重新量化和变换类型 / 尺寸重选、帧间块按真实代价重决策（矩形块、OBMC、带遮罩的 compound、一维类的量化）、filter-intra 和帧内边缘滤波、去块强度搜索、超级块的 q、前瞻和它的分析、时域滤波、深金字塔、order hint、skip mode、运动场、变换类型、插值滤波、1/8 像素向量、环路恢复、`leaf_light`，`small`、`smallest` 两个预设和全部工具一起开的 `ALL_TOOLS`），帧间类用例开和不开 B 帧各跑一遍；带 `--gpu` 时还检查 NVDEC 输入和 `--parallel` 写出的字节与单个编码器相同。`--fuzz SEED` 用随机的块划分、向量、参考（含 compound）和帧内模式覆盖平时走不到的语法，`--sb-q-fuzz N` 给每个超级块随机的 q。`--only 文本` 只跑名字里含这段文本的用例。
 - `build\av1cuda\simd_check.exe`（`tests/simd_check.cpp`）：AVX2 的变换（含矩形）、量化、反量化、帧内预测、帧间预测对标量版，帧间预测的标量版再对像素阶段的内核，随机输入逐个比较。改了 `txfm_avx2.h`、`intra_avx2.h`、`inter_avx2.h` 或 `gen_txfm.py` 后跑；编码器层面用 `--simd 0` 和默认各编一遍比 MD5。
 - 只改速度、不该改结果的优化：改前改后各编几段，比较 IVF 的 MD5。
 - 码流与解码器对不上时：`--trace FILE` 写出编码器的符号序列，`build/libaom/aomdec.exe`（打了 `tools/libaom_trace.patch`）写出解码器的，逐符号对比找第一个分歧。

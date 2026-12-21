@@ -32,12 +32,13 @@ static void usage() {
           "  --scenecut 0|1     key frame where the scene changes (default 1)\n"
           "  --key-q-offset N   quantizer of key frames against inter frames (default -30)\n"
           "speed\n"
-          "  --preset NAME      fastest, fast, balanced (default), quality or max: which\n"
-          "                     tools are on (CDEF, long-term reference, B frames, intra blocks\n"
-          "                     in inter frames); max is for the smallest files and hundreds\n"
-          "                     of times slower (the CPU decides the blocks by coding them on\n"
-          "                     trial, a pyramid of 7 B frames, quantizers per superblock from\n"
-          "                     a lookahead, one tile);\n"
+          "  --preset NAME      fastest, fast, balanced (default), small or smallest: which\n"
+          "                     tools are on, from the fastest encode to the smallest file.\n"
+          "                     Up to balanced: CDEF, long-term reference, B frames, intra\n"
+          "                     blocks in inter frames; small adds a pyramid of 3 B frames, a\n"
+          "                     wider search, 1/8-sample vectors and decisions by cost;\n"
+          "                     smallest adds more of those, transform types and quantizers\n"
+          "                     per superblock from a lookahead;\n"
           "                     options after it change what it set\n"
           "  --gpu              run the pixel stages of inter frames with CUDA\n"
           "  --no-psnr          do not fetch the reconstruction of inter frames (GPU); the\n"
@@ -46,13 +47,15 @@ static void usage() {
           "                     a y4m file, and every segment starts with a key frame\n"
           "  --segment N        frames per segment with --parallel (default: --keyint)\n"
           "  --threads N        threads for tiles (default: all cores)\n"
-          "  --tile-cols-log2 N, --tile-rows-log2 N   (default: by picture size)\n"
+          "  --tile-cols-log2 N, --tile-rows-log2 N   (default -1: by picture size; -2: half\n"
+          "                     as many each way, which smallest uses since tiles cost bits)\n"
           "  --key-tile-cols-log2 N, --key-tile-rows-log2 N   tiles of key frames (default -1:\n"
           "                     as the other frames; -2: a few, by picture size)\n"
           "tools\n"
           "  --deblock X        strength of the deblocking filter against its default; 0: off\n"
           "  --top-range N      range of the motion search at the smallest size of the frame,\n"
-          "                     in its samples (default 8; max: 16; at most 24)\n"
+          "                     in its samples (default 8; small and smallest: 16; at most\n"
+          "                     24)\n"
           "  --wide-range N     range of the wide motion search (default 16; 0: off)\n"
           "  --spread-passes N  passes spreading vectors between blocks (default 1)\n"
           "  --share-passes N   passes sharing vectors between neighbours (default 3)\n"
@@ -61,7 +64,7 @@ static void usage() {
           "  --tx-lambda X      weight of bits in that choice (default 0.06)\n"
           "  --tx-types N       inter blocks choose the type of each luma transform by cost from\n"
           "                     1: DCT/ADST, 2: also FLIPADST, 3: also IDTX, 4: all 16 types,\n"
-          "                     5: all but IDTX (default 0: DCT only)\n"
+          "                     5: all but IDTX (default 0: DCT only; smallest: 5)\n"
           "  --tx-type-fuzz N   testing: transform type N-1 wherever allowed (1..16), or\n"
           "                     random types (above 16)\n"
           "  --repeat 0|1       a frame identical to the one before it shows that one again (default 1)\n"
@@ -72,16 +75,20 @@ static void usage() {
           "  --cdf-update 0|1   inter frames inherit symbol statistics (default 1)\n"
           "  --rd-decide N      inter frames decide by what a choice costs to code, not by\n"
           "                     SAD; sum of 1 block sizes, 2 vector sharing, 4 sub-sample\n"
-          "                     vectors, 8 compound prediction (default 0)\n"
+          "                     vectors, 8 compound prediction (default 0; small: 9,\n"
+          "                     smallest: 15)\n"
+          "  --leaf-light 0|1   B frames that nothing refers to share vectors in one pass and\n"
+          "                     refine them by SAD (default 0; small and smallest: 1)\n"
           "  --mode-lambda X    weight of bits in those decisions (default 0.08)\n"
           "  --mode-block-bits N  bits a block is taken to cost by itself (default 6)\n"
           "  --key-rd N         key frames decide block sizes and modes by rate and distortion,\n"
-          "                     trying N luma modes of a block for real (default 0: off)\n"
+          "                     trying N luma modes of a block for real (default 0: off;\n"
+          "                     small and smallest: 2)\n"
           "  --key-lambda X     weight of bits in that (default 0.08)\n"
           "  --intra-rd N       inter frames: the entropy coder decides with the bits it writes\n"
           "                     which squares become intra blocks, coded as in key frames.\n"
           "                     1: anchors, 2: and B frames that are referred to, 3: all\n"
-          "                     (default 0: off; the max preset uses 3)\n"
+          "                     (default 0: off)\n"
           "  --intra-rd-modes N, --intra-rd-lambda X   luma modes it codes on trial (3), weight\n"
           "                     of bits (0.08)\n"
           "  --intra-rd-prune X, --intra-rd-split X, --intra-rd-min N   it tries no smaller intra\n"
@@ -95,49 +102,51 @@ static void usage() {
           "                     the mode decision (default 1; 0: fixed rounding)\n"
           "  --intra-rdoq-trials 0|1   the trials that choose modes quantize that way too (1)\n"
           "  --inter-rdoq X     with --intra-rd: the levels of inter blocks are chosen again\n"
-          "                     the same way (default 0: off; the max preset uses 1)\n"
+          "                     the same way (default 0: off)\n"
           "  --inter-tx-rd N    with --inter-rdoq: 1: the luma transform types of inter blocks\n"
           "                     (the two-dimensional ones) are chosen by quantizing each for\n"
-          "                     real, 2: and the transform sizes (default 0; max: 2)\n"
+          "                     real, 2: and the transform sizes (default 0)\n"
           "  --inter-rd N       with --intra-rd: the entropy coder also decides the inter blocks\n"
           "                     by the bits it writes: it predicts on the CPU and codes on trial\n"
           "                     the vectors of the blocks around, merged and split blocks.\n"
-          "                     1: anchors, 2: and B frames (default 0: off; max: 2)\n"
+          "                     1: anchors, 2: and B frames (default 0: off)\n"
           "  --inter-rd-search N, --inter-rd-gate X   those candidates are refined to 1/8 sample:\n"
           "                     0 no, 1 with one reference, 2 and pairs (2); a square is left\n"
           "                     alone when it already costs under X bits per 8x8 (1.1)\n"
           "  --obmc 0|1         with --inter-rd: blocks may blend their prediction with those of\n"
-          "                     the vectors above and to the left (default 0; max: 1)\n"
+          "                     the vectors above and to the left (default 0)\n"
           "  --rect N           with --inter-rd: squares may be cut in two blocks, one above the\n"
           "                     other or side by side; each half codes N candidates on trial\n"
-          "                     (default 0: off; max: 2)\n"
+          "                     (default 0: off)\n"
           "  --masked-comp N    with --inter-rd: blocks with two references may blend them by a\n"
           "                     mask: 1 from how far the predictions are apart, 2 or along a\n"
-          "                     wedge (default 0: off; max: 2)\n"
+          "                     wedge (default 0: off)\n"
           "  --p-compound 0|1   with --inter-rd: frames that are not B frames may have blocks\n"
           "                     with two references too (default 0)\n"
           "  --tx-1d N          with --inter-tx-rd: the one-dimensional transform types are\n"
-          "                     tried too. 1: the DCT ones, 2: all (default 0; max: 2)\n"
+          "                     tried too. 1: the DCT ones, 2: all (default 0)\n"
           "  --p-lambda X, --bref-lambda X, --b-lambda X   --intra-rd-lambda counts X times in\n"
           "                     anchors, B frames that are referred to, the other B frames (1)\n"
           "  --filter-intra 0|1, --intra-edge 0|1   those blocks: luma up to 32x32 may be\n"
           "                     predicted by a recursive filter; directional modes predict\n"
           "                     from filtered edges (with it the GPU makes no intra blocks)\n"
-          "                     (default 0; max: the filter alone)\n"
+          "                     (default 0; small and smallest: the filter\n"
+          "                     alone)\n"
           "  --lf-search 0|1    key frames and frames with --intra-rd: the deblocking levels\n"
           "                     that leave the least error, of a few around the default\n"
-          "                     (default 0; max: 1)\n"
+          "                     (default 0)\n"
           "  --intra-tx-search 0|1   those blocks, up to 16x16: the transform type of luma by\n"
-          "                     trial (default 0; max: 1)\n"
+          "                     trial (default 0)\n"
           "  --cfl 0|1          those blocks, up to 32x32: chroma from luma prediction (default\n"
-          "                     0; max: 1)\n"
+          "                     0; small and smallest: 1)\n"
           "  --min-block N, --max-block N   block sizes: 8, 16, 32, 64 (default 8, 64)\n"
           "  --partition MODE   key frames: fixed | variance (default variance)\n"
           "  --intra-modes N    0: DC only, 1: non-directional + V/H, 2: all (default 2)\n"
           "  --adst 0|1         mode dependent luma transform type (default 1)\n"
           "  --cdef 0|1         directional enhancement filter after deblocking (default 1)\n"
           "  --cdef-strength X  its strengths against their default (default 1)\n"
-          "  --cdef-bits N      inter frames: 2^N strength sets, one per superblock (default 1)\n"
+          "  --cdef-bits N      inter frames: 2^N strength sets, one per superblock (default 1;\n"
+          "                     small and smallest: 2)\n"
           "  --cdef-damping N   3..6 (default 0: by the quantizer)\n"
           "  --restoration N    loop restoration after CDEF, per unit the filter that pays:\n"
           "                     0 off, 1 Wiener or self-guided, 2 self-guided, 3 Wiener (default 0)\n"
@@ -146,7 +155,7 @@ static void usage() {
           "  --lr-lambda X      weight of bits in its choices (default 0.1)\n"
           "  --sb-q N           1: key frames and anchors give every superblock a quantizer\n"
           "                     of its own, lower where the frames after it predict more\n"
-          "                     from it (default 0; uses --lookahead)\n"
+          "                     from it (default 0; smallest: 1; uses --lookahead)\n"
           "  --sb-q-strength X  how far those go (default 1)\n"
           "  --sb-q-res N       they differ from the frame's by multiples of 2^N (default 2)\n"
           "  --sb-q-fuzz N      testing: random ones in every frame, at most N away\n"
@@ -158,7 +167,8 @@ static void usage() {
           "                     motion-compensated mean of themselves and up to N frames\n"
           "                     on either side (default 0: off)\n"
           "  --tf-strength X    how strongly it averages; 1 is libaom's (default 0.35)\n"
-          "  --lookahead N      frames read ahead of the one being coded (default 0)\n"
+          "  --lookahead N      frames read ahead of the one being coded (default 0;\n"
+          "                     smallest: 16)\n"
           "  --cdef-fixed A,B,C,D   luma primary, secondary, chroma primary, secondary\n"
           "                     strength for every frame (-1: default)\n"
           "  --intra-in-inter 0|1  intra blocks in inter frames (default 1)\n"
@@ -178,17 +188,18 @@ static void usage() {
           "  --ref2-search 0|1  the second reference gets a motion search of its own (default 0)\n"
           "  --bframes N        B frames in a row: frames coded after the frame that follows\n"
           "                     them, from that frame, the one before them or the mean of\n"
-          "                     both; no frame refers to them (0 to 15, default 1, max: 7;\n"
-          "                     0 also means every frame leaves as soon as it has arrived)\n"
+          "                     both; no frame refers to them (0 to 15, default 1; small\n"
+          "                     and smallest: 3; 0 also means every frame leaves as soon as\n"
+          "                     it has arrived)\n"
           "  --b-pyramid 0|1    of three or more B frames in a row the middle one is coded\n"
           "                     first and the others refer to it, each half in the same way\n"
-          "                     (default 0)\n"
+          "                     (default 0; small and smallest: 1)\n"
           "  --order-hint 0|1   frames carry their place in display order (default 0)\n"
           "  --skip-mode 0|1    B frames: a block that takes both vectors from its neighbours\n"
           "                     and has no residual is one symbol; sets --order-hint (default 0)\n"
           "  --ref-mvs 0|1      the vectors of the references, carried along their motion to\n"
           "                     the frame, predict those of its blocks; sets --order-hint\n"
-          "                     (default 0)\n"
+          "                     (default 0; small and smallest: 1)\n"
           "  --b-q-offset N     added to the quantizer of B frames (default 30)\n"
           "  --b-mid-q-offset N the same for that middle frame (default 12)\n"
           "  --b-share-passes N passes after the compound decision in which blocks of a B\n"
@@ -205,8 +216,10 @@ static void usage() {
           "  --interp-search N  the filter of the motion decisions when filters are chosen\n"
           "                     (default 0)\n"
           "  --hp-mv N          1/8-sample motion vectors in inter frames whose quantizer is\n"
-          "                     below N (default 0: none)\n"
-          "  --hp-bias X        bits a vector must save to take the 1/8-sample step (default 0)\n"
+          "                     below N (default 0: none; small and smallest:\n"
+          "                     128)\n"
+          "  --hp-bias X        bits a vector must save to take the 1/8-sample step (default 0;\n"
+          "                     small and smallest: 1)\n"
           "testing\n"
           "  --frames N         encode at most N frames\n"
           "  --start N          skip the first N frames (a y4m file)\n"
@@ -228,6 +241,13 @@ static int auto_tile_log2(int samples) {
   int k = 0;
   while (k < 3 && (480 << k) <= samples) k++;
   return k;
+}
+// A setting of the tiles one way: -1 is by the picture size, -2 that with
+// half as many where there are four or more.
+static int tiles_by_setting(int setting, int samples) {
+  if (setting >= 0) return setting;
+  const int k = auto_tile_log2(samples);
+  return setting == -2 && k > 1 ? k - 1 : k;
 }
 static int log2_block(int n) { return n >= 64 ? 6 : (n >= 32 ? 5 : (n >= 16 ? 4 : 3)); }
 
@@ -481,7 +501,7 @@ int main(int argc, char** argv) {
     else if (a == "--keyint") cfg.keyint = atoi(next());
     else if (a == "--preset") {
       if (!apply_preset(cfg, next())) {
-        fprintf(stderr, "--preset: fastest, fast, balanced, quality or max\n");
+        fprintf(stderr, "--preset: fastest, fast, balanced, small or smallest\n");
         return 2;
       }
     }
@@ -524,6 +544,7 @@ int main(int argc, char** argv) {
     else if (a == "--tx-type-fuzz") cfg.tx_type_fuzz = (uint32_t)strtoul(next(), nullptr, 10);
     else if (a == "--tx-lambda") cfg.tx_lambda = (float)atof(next());
     else if (a == "--rd-decide") cfg.rd_decide = atoi(next());
+    else if (a == "--leaf-light") cfg.leaf_light = atoi(next()) != 0;
     else if (a == "--mode-lambda") cfg.mode_lambda = (float)atof(next());
     else if (a == "--mode-block-bits") cfg.mode_block_bits = atoi(next());
     else if (a == "--me-lambda") cfg.me_lambda = (float)atof(next());
@@ -657,8 +678,8 @@ int main(int argc, char** argv) {
     cfg.fps_num = fps_num;
     cfg.fps_den = fps_den;
   }
-  if (cfg.tile_cols_log2 < 0) cfg.tile_cols_log2 = auto_tile_log2(cfg.width);
-  if (cfg.tile_rows_log2 < 0) cfg.tile_rows_log2 = auto_tile_log2(cfg.height);
+  cfg.tile_cols_log2 = tiles_by_setting(cfg.tile_cols_log2, cfg.width);
+  cfg.tile_rows_log2 = tiles_by_setting(cfg.tile_rows_log2, cfg.height);
   if (start > 0 && !reader.seek_frame(start)) {
     fprintf(stderr, "error: --start needs a y4m file with at least that many frames\n");
     return 1;

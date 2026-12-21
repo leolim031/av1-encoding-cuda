@@ -53,7 +53,7 @@
 |---|---|
 | 配置（一次） | `cmake -S . -B build\av1cuda -G Ninja -DCMAKE_BUILD_TYPE=Release "-DPython3_EXECUTABLE=$PWD\.venv\Scripts\python.exe"` |
 | 构建 | `cmake --build build\av1cuda` |
-| GPU 编码 | `build\av1cuda\av1cuda.exe -i in.y4m -o out.ivf --q 120 --gpu --no-psnr --timing`（`--bitrate 6000` 代替 `--q` 是平均码率模式；`--preset fastest\|fast\|balanced\|quality\|max` 选速度和压缩效率的档位，默认 `balanced`，`max` 是压缩优先；`--nvdec h264\|hevc` 时输入是 Annex B 流，由 GPU 解码；线程数和 tile 数自动取；`-i -`、`-o -` 走管道；不带参数运行会列出全部选项） |
+| GPU 编码 | `build\av1cuda\av1cuda.exe -i in.y4m -o out.ivf --q 120 --gpu --no-psnr --timing`（`--bitrate 6000` 代替 `--q` 是平均码率模式；`--preset fastest\|fast\|balanced\|small\|smallest` 选档位，从最快到文件最小，默认 `balanced`，五档的决策都在显卡上；`--nvdec h264\|hevc` 时输入是 Annex B 流，由 GPU 解码；线程数和 tile 数自动取；`-i -`、`-o -` 走管道；不带参数运行会列出全部选项） |
 | 任意视频转 AV1（带音频） | `scripts\transcode.ps1 -In a.mp4 -Out b.mkv -Bitrate 6000`（或 `-Q 120`；H.264 / HEVC 源自动由 GPU 解码；`-EncoderArgs` 把选项传给 `av1cuda`） |
 | GPU 与 CPU 逐帧对比 | 同上，把 `--gpu --no-psnr` 换成 `--gpu-check` |
 | 一致性测试 | `.venv\Scripts\python.exe tests\conformance.py`，加 `--gpu` 时每组同时做 GPU/CPU 对比，`--quick` 只跑一部分，`--only 文本` 只跑名字含这段文本的，`--enc 路径` 测另一份可执行文件（边构建边测时用拷贝） |
@@ -68,14 +68,15 @@
 |---|---|
 | M1 全帧内码流 | 完成 |
 | M2 帧间帧 + GPU 像素阶段 | 完成 |
-| M3 压缩效率 | 去块滤波、CDF 继承、块大小规则、宽范围搜索、码控、场景切换、CDEF、长期参考帧、帧间帧里的帧内块、按率失真量化（像素阶段的，和 CPU 上编的关键帧的）、B 帧（含 compound 预测）已完成；只在 `max` 预设里开的：运动决策按代价、第二参考的完整搜索、B 帧金字塔、关键帧按率失真决策、按超级块定 q（带前瞻和 1/2 分辨率的分析）、时域向量预测（order hint）、帧间变换类型、可选插值滤波、1/8 像素向量、环路恢复滤波、熵编码器按真实比特定帧间帧里的帧内块（`--intra-rd`）、帧间块在 CPU 上重新量化并按真实代价重选变换类型和尺寸（`--inter-rdoq`、`--inter-tx-rd`，含一维类 `--tx-1d`）、帧内块的变换类型试编和 CfL、帧间块由熵编码器按真实比特重决策（`--inter-rd`：主机上的运动补偿，换向量和参考、合并、再分，OBMC `--obmc`，2:1 矩形块 `--rect`，带遮罩的 compound `--masked-comp`）、7 个 B 帧的三层金字塔、filter-intra、去块强度逐帧搜索（`--lf-search`）；做了但量到没有收益、默认关的：skip mode、四层金字塔（`--bframes 15`）、时域滤波（`--tf`）、帧内边缘滤波（`--intra-edge`）、P 帧的 compound（`--p-compound`）；未做：4x4 块、4:1 的块和三分的划分，两个以上的参考、全局和仿射运动，帧内块的变换再分 |
+| M3 压缩效率 | 去块滤波、CDF 继承、块大小规则、宽范围搜索、码控、场景切换、CDEF、长期参考帧、帧间帧里的帧内块、按率失真量化（像素阶段的，和 CPU 上编的关键帧的）、B 帧（含 compound 预测）已完成；`small` 和 `smallest` 开的：3 个 B 帧的金字塔、块大小和 compound 按代价决策、1/8 像素向量、时域向量预测（order hint）、关键帧按率失真决策（含 CfL、filter-intra）、没有帧引用的 B 帧少算一些（`--leaf-light`）；`smallest` 再加：向量复用和细化按代价、帧间变换类型、按超级块定 q（带前瞻）、tile 数减半；没有预设开、要用选项单独开的（全部打开时 1080p 约 1 fps，文档里叫「全开配置」，即 `tests/conformance.py` 的 `ALL_TOOLS`）：第二参考的完整搜索、1/2 分辨率的前瞻分析、可选插值滤波、环路恢复滤波、熵编码器按真实比特定帧间帧里的帧内块（`--intra-rd`）、帧间块在 CPU 上重新量化并按真实代价重选变换类型和尺寸（`--inter-rdoq`、`--inter-tx-rd`，含一维类 `--tx-1d`）、帧内块的变换类型试编和 CfL、帧间块由熵编码器按真实比特重决策（`--inter-rd`：主机上的运动补偿，换向量和参考、合并、再分，OBMC `--obmc`，2:1 矩形块 `--rect`，带遮罩的 compound `--masked-comp`）、7 个 B 帧的三层金字塔、去块强度逐帧搜索（`--lf-search`）；做了但量到没有收益、默认关的：skip mode、四层金字塔（`--bframes 15`）、时域滤波（`--tf`）、帧内边缘滤波（`--intra-edge`）、P 帧的 compound（`--p-compound`）；未做：4x4 块、4:1 的块和三分的划分，两个以上的参考、全局和仿射运动，帧内块的变换再分 |
 | M4 接入 ffmpeg / OBS | 管道输入输出、转码脚本、GPU 解码输入（NVDEC）已完成；ffmpeg 编码器插件、OBS 未做 |
 
-- 一致性：CPU 1139/1139，GPU 1156/1156（多出的是 NVDEC 输入和分段并行）。
-- 速度：默认预设 1080p 267–295 fps，4K 93–111 fps；`--preset fastest` 是 322–348 fps 和 106–112 fps；NVDEC 输入时 1080p 默认 312–315 fps，`fastest` 388–396 fps；`--preset max` 是 1080p 0.8–1.6 fps、4K 0.6 fps（瓶颈是 CPU 上的决策：帧间块逐个试编候选、重新量化和重选变换、按真实比特定帧内块）。目标是 1080p ≥ 400 fps、4K ≥ 120 fps。
+- 一致性：CPU 1172/1172，GPU 1189/1189（多出的是 NVDEC 输入和分段并行）。
+- 速度：默认预设 1080p 267–295 fps，4K 93–111 fps；`--preset fastest` 是 322–348 fps 和 106–112 fps；NVDEC 输入时 1080p 默认 312–315 fps，`fastest` 388–396 fps；`small` 是默认预设的 0.81–0.88 倍，`smallest` 是 0.56–0.68 倍（1080p 138–167 fps、4K 47–61 fps，那一轮里默认预设是 238–265 和 84–101）；全开配置是 1080p 0.8–1.6 fps、4K 0.6 fps（瓶颈是 CPU 上的决策：帧间块逐个试编候选、重新量化和重选变换、按真实比特定帧内块）。目标是 1080p ≥ 400 fps、4K ≥ 120 fps。
 - 压缩效率（默认预设，6 个片段各 60 帧的平均，同 PSNR 的码率）：比本卡 hevc_nvenc p5 无 B 帧多 16%、带 B 帧多 23%，和 SVT-AV1 preset 10、x264 medium 持平（各少 2%），比 preset 12 少 10%。强烈依赖内容和片段长度：crowd_run 比 SVT-AV1 p10 少 14%，pedestrian_area 多 17%（240 帧时多 28%）。按 VMAF（4 个高清片段）差距更大：比 SVT-AV1 p10 多 20%，比带 B 帧的 hevc_nvenc 多 11%。
-- `--preset max`（同样的口径）：比默认预设少 41%；比 SVT-AV1 p10 少 43%、p12 少 48%、p8 少 25%、p6 少 14%、p4 少 3%，比带 B 帧的 hevc_nvenc p5 少 29%、x265 medium 少 31%。按 VMAF 比 SVT-AV1 p10 少 33%、p8 少 20%、p6 少 7%，比 p4 多 5%。240 帧的两个 1080p 片段上对 p6 少 8.5%（VMAF 少 3.5%），对 p4 多 5%（VMAF 多 9%）：pedestrian_area 在长片段上是弱项。速度比 SVT-AV1 p4 慢二三十倍。
-- 对 RTX 40/50 原生 AV1 的差距是用公开数据推算的：默认预设同 VMAF 多用约 35–60% 码率，同 PSNR 多用约 35–65%；`max` 按 VMAF 比它省约 18–25%，按 PSNR 省约 12–25%。
+- `--preset smallest`（同样的口径）：比默认预设少 15%；比 SVT-AV1 p10 少 17%、p12 少 24%，比 p8 多 12%、p6 多 27%，和 x265 medium、本卡的 hevc_nvenc p5 持平（带 B 帧的多 5%，无 B 帧的少 1%）。按 VMAF 比 p10 多 5%、p8 多 26%。差距在 pedestrian_area 这类内容上：对 p8 多 22%（240 帧时多 33%），crowd_run 只多 4%。速度（同一轮的整个进程）：1080p 154 / 132 fps，SVT-AV1 p8 是 166 / 84；4K 44 fps，p8 是 23。`small` 在它和默认预设之间：比默认预设少 7%，比 p10 少 9%，比 p8 多 23%。
+- 全开配置（不是预设；同样的口径）：比默认预设少 41%；比 SVT-AV1 p10 少 43%、p12 少 48%、p8 少 25%、p6 少 14%、p4 少 3%，比带 B 帧的 hevc_nvenc p5 少 29%、x265 medium 少 31%。按 VMAF 比 SVT-AV1 p10 少 33%、p8 少 20%、p6 少 7%，比 p4 多 5%。240 帧的两个 1080p 片段上对 p6 少 8.5%（VMAF 少 3.5%），对 p4 多 5%（VMAF 多 9%）：pedestrian_area 在长片段上是弱项。速度比 SVT-AV1 p4 慢二三十倍。
+- 对 RTX 40/50 原生 AV1 的差距是用公开数据推算的：默认预设同 VMAF 多用约 35–60% 码率，同 PSNR 多用约 35–65%；`smallest` 同 VMAF 多用约 20–30%，同 PSNR 多用约 13–27%；全开配置按 VMAF 比它省约 18–25%，按 PSNR 省约 12–25%。
 - 只支持 8-bit 4:2:0。
 
 ## 专题文档

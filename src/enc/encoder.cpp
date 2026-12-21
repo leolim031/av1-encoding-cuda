@@ -4982,60 +4982,63 @@ static_assert(INTER_PICS == 7, "Encoder::hpic_ has one picture per picture of a 
 bool apply_preset(EncoderConfig& cfg, const char* name) {
   const EncoderConfig d;
   const std::string p = name;
-  if (p != "fastest" && p != "fast" && p != "balanced" && p != "quality" && p != "max") return false;
+  if (p != "fastest" && p != "fast" && p != "balanced" && p != "small" && p != "smallest") return false;
   const bool fastest = p == "fastest";
-  // max: the smallest files. Decisions by what they cost to code, a search
-  // in both references, a pyramid of seven B frames, key frames decided by
-  // rate and distortion, quantizers per superblock from a lookahead, vectors
-  // predicted from the motion field, transform types, interpolation filters,
-  // 1/8-sample vectors, loop restoration, and one tile, which the entropy
-  // coder works through alone: it decides the inter blocks too, by the bits
-  // it writes, predicting them itself - with blocks cut in two, overlapped
-  // and masked prediction - and picks the deblocking levels by trial.
-  const bool max = p == "max";
+  // small and smallest spend the time of the GPU where it buys the most bits:
+  // a pyramid of three B frames, a wider search, 1/8-sample vectors, vectors
+  // predicted from the motion field, two sets of CDEF strengths, block sizes
+  // and compound prediction decided by what they cost to code, and key frames
+  // decided by rate and distortion. smallest adds: every vector decision by
+  // that cost, transform types, quantizers per superblock from a lookahead,
+  // and fewer tiles.
+  const bool smallest = p == "smallest";
+  const bool small = p == "small" || smallest;
   cfg.cdef = !fastest;
-  cfg.cdef_bits = max ? 2 : d.cdef_bits;
+  cfg.cdef_bits = small ? 2 : d.cdef_bits;
   cfg.refs = fastest ? 1 : 2;
-  cfg.bframes = fastest ? 0 : (max ? 7 : 1);
-  cfg.intra_in_inter = p == "balanced" || p == "quality" || max;
-  cfg.intra_rounds = max ? 3 : (p == "quality" ? 2 : 1);
-  cfg.intra_waves = p == "quality" || max ? 15 : 2;
-  cfg.rd_decide = max ? 15 : 0;
-  cfg.ref2_search = max;
-  cfg.share_passes = max ? 4 : d.share_passes;
-  cfg.b_share_passes = max ? 2 : 0;
-  cfg.b_pyramid = max;
-  cfg.b_scene_max = max ? 1e9f : d.b_scene_max;
-  cfg.key_rd = max ? 8 : 0;
-  cfg.intra_rd = max ? 3 : 0;
-  cfg.intra_rd_lambda = max ? 0.10f : d.intra_rd_lambda;
-  cfg.inter_rd = max ? 2 : 0;
-  cfg.obmc = max;
-  cfg.rect = max ? 2 : 0;
-  cfg.masked_comp = max ? 2 : 0;
-  cfg.filter_intra = max ? 1 : 0;
-  cfg.lf_search = max ? 1 : 0;
-  cfg.top_range = max ? 16 : d.top_range;
+  cfg.bframes = fastest ? 0 : (small ? 3 : 1);
+  cfg.intra_in_inter = p == "balanced" || small;
+  cfg.intra_rounds = d.intra_rounds;
+  cfg.intra_waves = d.intra_waves;
+  cfg.rd_decide = smallest ? 15 : (small ? 9 : 0);
+  cfg.leaf_light = small ? 1 : 0;
+  cfg.b_pyramid = small;
+  cfg.b_scene_max = small ? 1e9f : d.b_scene_max;
+  cfg.key_rd = small ? 2 : 0;
+  cfg.filter_intra = small ? 1 : 0;
+  cfg.cfl = small;
+  cfg.top_range = small ? 16 : d.top_range;
+  cfg.order_hint = cfg.ref_mvs = small;
+  cfg.hp_mv = small ? 128 : 0;
+  cfg.hp_bias = small ? 1.0f : d.hp_bias;
+  cfg.tx_types = smallest ? 5 : 0;
+  cfg.sb_q = smallest;
+  cfg.lookahead = smallest ? 16 : 0;
+  // Tiles cost bits: smallest takes half as many each way as the cores could use.
+  cfg.tile_cols_log2 = cfg.tile_rows_log2 = smallest ? -2 : -1;
+  // What no preset turns on: the search in the second reference and the
+  // decisions the entropy coder makes on the CPU by the bits it writes.
+  cfg.ref2_search = false;
+  cfg.share_passes = d.share_passes;
+  cfg.b_share_passes = 0;
+  cfg.intra_rd = 0;
+  cfg.intra_rd_lambda = d.intra_rd_lambda;
+  cfg.inter_rd = 0;
+  cfg.obmc = false;
+  cfg.rect = 0;
+  cfg.masked_comp = 0;
+  cfg.lf_search = 0;
   cfg.intra_rdoq = 1.0f;
-  cfg.intra_tx_search = max ? 1 : 0;
-  cfg.cfl = max;
-  cfg.inter_rdoq = max ? 1.0f : 0;
-  cfg.sb_q = max;
-  cfg.sb_q_analysis = max ? 1 : 0;
-  cfg.lookahead = max ? 16 : 0;
-  // The tools of the format that only max uses.
-  cfg.order_hint = cfg.ref_mvs = max;
-  cfg.restoration = max ? 1 : 0;
-  cfg.tx_types = max ? 5 : 0;
-  cfg.inter_tx_rd = max ? 2 : 0;
-  cfg.tx_1d = max ? 2 : 0;
-  cfg.interp = max ? 4 : 0;
-  cfg.interp_search = max ? 2 : 0;
-  cfg.interp_bias = max ? 8.0f : d.interp_bias;
-  cfg.hp_mv = max ? 128 : 0;
-  cfg.hp_bias = max ? 1.0f : d.hp_bias;
-  cfg.tile_cols_log2 = cfg.tile_rows_log2 = max ? 0 : -1;
-  cfg.key_tile_cols_log2 = cfg.key_tile_rows_log2 = max ? -2 : -1;
+  cfg.intra_tx_search = 0;
+  cfg.inter_rdoq = 0;
+  cfg.sb_q_analysis = 0;
+  cfg.restoration = 0;
+  cfg.inter_tx_rd = 0;
+  cfg.tx_1d = 0;
+  cfg.interp = 0;
+  cfg.interp_search = 0;
+  cfg.interp_bias = d.interp_bias;
+  cfg.key_tile_cols_log2 = cfg.key_tile_rows_log2 = -1;
   return true;
 }
 
@@ -5778,6 +5781,11 @@ void Encoder::run_job(Job& j) {
     ip.ref2_scale = (int)std::min<uint64_t>(index - gold_index_, 64);
     ip.ref2_den = j.span;
     ip.ref2_bias = cfg_.ref2_bias;
+  }
+  // A B frame that nothing refers to: what it decides stays in it.
+  if (bframe && !j.kept && cfg_.leaf_light) {
+    ip.share_passes = av1c_min(ip.share_passes, 1);
+    ip.rd_decide &= ~4;  // IK_RD_REFINE
   }
   if (cfg_.ref_mvs) {
     plan_motion_field(c.fp, c.slot_hint, ip);
